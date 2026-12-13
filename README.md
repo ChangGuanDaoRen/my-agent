@@ -21,8 +21,10 @@ node server/index.mjs
 
 浏览器打开 `http://127.0.0.1:8790`。首次启动会在 `data/members/` 下创建两个中央委员。
 
-`MY_AGENT_PANEL_PORT` 换端口（默认 8790）；`MY_AGENT_HOST` 换绑定地址（默认 `0.0.0.0`）。
-可选侧车（远程入口、隧道）默认不启动：要用就设 `MY_AGENT_REMOTE_HOME`、`MY_AGENT_CLOUDFLARED`、`MY_AGENT_TUNNEL_NAME`；`MY_AGENT_NO_SIDECARS=1` 可以强制只起面板。
+`MY_AGENT_PANEL_PORT` 换端口（默认 8790）。面板**默认只监听 `127.0.0.1`**：它能改委员、起进程、读密钥，默认不该开给整个局域网。
+手机要走同一 WiFi 直连时才设 `MY_AGENT_HOST=0.0.0.0`，并且**必须**同时设 `MY_AGENT_TOKEN=<足够长的随机串>`，否则启动直接退出；
+走远程入口（可选侧车）隧道不受影响：它从本机回环连进来，不需要令牌。
+`MY_AGENT_NO_SIDECARS=1` 只起面板本身，不随面板拉起远程入口（8789）与 cloudflared 隧道——拿别的端口起一个实例做验证时用。
 
 ## 一次消息发生了什么
 
@@ -176,6 +178,19 @@ data/preferences.md    用户级偏好（所有委员共享，紧跟人格之后
 
 2026-12-12 实测：`read` 能读任意路径；`write` 写 `C:/Windows/...` 返回 `WRITE_OUTSIDE`，写授权目录成功（`tests/tools.test.mjs`）。
 
+2026-12-13 加固：判断「在不在授权目录里」不再比字符串前缀，而是先把存在部分的真实路径展开（Windows 的 junction、符号链接、reparse point），再按真实路径比较。在授权目录里放一个指向外面的目录链接，写入同样被拒（`tests/tools-junction.test.mjs`，建的真是 junction）。这只是路径校验，不是操作系统沙箱：检查与写入之间仍有 TOCTOU 窗口，真要隔离得靠系统账号。
+
+## 网络暴露与访问控制
+
+- 默认绑定 `127.0.0.1`。`MY_AGENT_HOST` 改绑定地址；只要绑的不是回环地址，没有 `MY_AGENT_TOKEN` 就拒绝启动（这个面板没有账号体系，不能裸着开给别的机器）。
+- 令牌来源四种都认：`Authorization: Bearer <token>`、`X-My-Agent-Token`、cookie `my-agent-token`、`?token=`（SSE 用）。浏览器首次访问会看到一张最小的令牌登录页，提交后种 cookie。
+- 本机来源（含远程入口隧道）不要求令牌，一键启动的流程不变。
+- 所有写请求校验 `Origin` 与 `Host` 同源，跨站表单拿不到写口子；没有 `Origin` 的客户端（curl、内核）照常放行。
+- `GET /api/mcp` 不再回 `env` 的值：只给命令、参数、工作目录与变量名（`envKeys`），值一律不出。
+- 检索与抓取（`mcp/search.mjs`）只放行公网 http/https：域名先解析，落在回环、内网、链路本地就拒；重定向每一跳重新校验。走代理那条兜底路径只校验首跳，这是已知的残留风险。
+- 文件写入按真实路径判边界（见「权限」），目录链接带不出去。
+- 这些改动都不改变「面板只在本机用」时的启动方式。
+
 ## 模型
 
 `models.json` 是唯一模型目录（provider / model / keyEnv），不含密钥。
@@ -184,6 +199,27 @@ data/preferences.md    用户级偏好（所有委员共享，紧跟人格之后
 - 委员默认模型：面板「模型」页保存到 `member.json`。
 - 会话内切换：当前内核没有 `select_model` 工具；`plugins/select-model.mjs` 是旧运行时的参考实现，不会被加载。要切换模型在委员页底部的下拉里改。
 - 密钥：`kernel/main.mjs` 按 `models.json` 的 `keyEnv`，从环境变量或密钥库（`MY_KEY_DIR` 下的 `vault.json`）取，注入内核进程环境。设置页新建提供方时可以把密钥写进 vault（只写一次、不回显）；`models.json` 里只留 `keyEnv`，不存密钥。
+- 思考档位：由 provider 类型决定发什么，不按模型名到处判断。
+  - DeepSeek（provider 名、baseURL 或模型 id 里带 deepseek，或 provider 显式写 `thinkingMode: "deepseek"`）：开时发 `thinking: {type:"enabled"}` 与 `reasoning_effort`（low/high/max，minimal 归 low，xhigh 归 max），关时只发 `thinking: {type:"disabled"}`；`reasoning_content` 随助手历史原样回传。档位以模型的 `thinkingLevelMap` 为准，`null` 表示该档不提供。
+  - 本地 llama（provider 写了 `forward`，或显式 `thinkingMode: "llama"`）：关思考发 `chat_template_kwargs.enable_thinking=false`。
+  - 其他网关（默认）：只发 `reasoning_effort`，按 `thinkingLevelMap` 映射。
+  - `provider.reasoningContent` 可覆盖「是否回传推理内容」；新增提供方默认不猜，只有认得出 DeepSeek 才开。
+  - DeepSeek 思考模式下 `temperature` 不起作用，不要拿它当确定性保障；要可复核的判定用结构化输出加 verify 校验。
+- 上下文压缩：阈值按模型 `contextWindow` 算，默认触发点是「可用量（扣掉 maxTokens 与 20% 余量）的一半」；例如 1M 上下文、128K 输出的模型在约 349K token 才压，不再写死 12K。保留最近约 15%。可按模型或 provider 覆盖：`compactAtTokens`（绝对阈值）、`compactRatio`、`keepRecentRatio`。没有 `contextWindow` 的端点仍用旧的 80KB / 12K token 兜底。压缩前原文备份到 `kernel/<sid>.jsonl.before-compact-<时间>.bak`；总结失败就保持原样并报 `compact_failed`，不静默丢历史。
+- 长历史换模型：历史里带 `reasoning_content` 时，切到不认这个字段的 provider 会在发请求前统一摘掉，避免严格的上游 400。
+
+## 附件
+
+上传存到 `data/uploads/<id>.<ext>`，模型能拿到什么取决于格式：
+
+| 类型 | 处理 |
+|---|---|
+| 图片（png / jpeg / webp / gif） | 按 `image_url` 传给支持视觉的模型；一次最多送 4 张，多出来的会明确告诉模型「后 N 张没送」，由它转告用户 |
+| TXT / MD / CSV / JSON / 代码等文本 | 直接把文件内容拼进请求（单个超过 200KB 截断并注明），不再走「原文件名.txt」那条错路 |
+| PDF | 上传时用 `pdftotext` 转一份 `.txt`；转不出来会说明是扫描件或缺工具 |
+| DOCX / XLSX / DOC / XLS 等 | 目前不能可靠提取文字：上传时返回说明、界面 toast 当场讲清，模型侧也被告知「不要假装读过」 |
+
+上传成功与「模型读得到」是两件事：界面上的提示以后者为准。
 
 ## MCP
 

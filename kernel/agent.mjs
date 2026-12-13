@@ -91,6 +91,31 @@ function wireToolName(server, tool) {
   return `mcp__${server}__${tool}`;
 }
 
+/**
+ * 给 assistant 消息补 reasoning_content（只在 provider 需要时）。
+ * 空串也要带上：DeepSeek 在带 tools 的轮次里认这个字段，缺了与空串不是一回事。
+ * 这条字段只写进 kernel 的模型历史，不进 sessions/ 的 transcript。
+ */
+function withReasoning(message, reasoning, llm) {
+  if (!llm?.reasoningContent) return message;
+  if (!Array.isArray(message.tool_calls) && message.content === null) return message;
+  return { ...message, reasoning_content: reasoning ?? '' };
+}
+
+/**
+ * 发给上游前按当前 provider 修剪历史：
+ * DeepSeek 要 reasoning_content，别的提供方多数不认识这个字段（严格的会直接 400）。
+ * 会话中途换模型时，历史里可能还留着上一个模型写下的字段，发之前统一摘掉。
+ */
+function messagesForWire(messages, llm) {
+  if (llm?.reasoningContent) return messages;
+  return messages.map((message) => {
+    if (!message || typeof message !== 'object' || !('reasoning_content' in message)) return message;
+    const { reasoning_content: _drop, ...rest } = message;
+    return rest;
+  });
+}
+
 function parseArgs(raw) {
   if (typeof raw !== 'string' || raw.trim() === '') return {};
   try {
@@ -250,7 +275,10 @@ async function prefetchMemory(runtime, text) {
 // 2026-12-12 的教训：缺声明时按名字猜（deepseek 不在关键词里）会把图默默丢掉，
 // 还注入一句「你看不到图」，模型于是以为自己真看不到。宁可让上游报 400，也不要骗自己。
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
-const ROOT_DIR = pathMod.dirname(pathMod.dirname(fileURLToPath(import.meta.url)));
+// 项目根：优先 MY_AGENT_HOME（run.mjs 与测试都靠它指向一份独立副本），否则是本仓库。
+const ROOT_DIR = process.env.MY_AGENT_HOME
+  ? pathMod.resolve(process.env.MY_AGENT_HOME)
+  : pathMod.dirname(pathMod.dirname(fileURLToPath(import.meta.url)));
 
 function imageAttachments(text) {
   const out = [];
@@ -269,17 +297,51 @@ function imageAttachments(text) {
   return out;
 }
 
-function fileTextNote(extra) {
+// 能直接当文本读的扩展名。PDF 走 pdftotext 生成的 .txt，Office 系列目前提不出文字。
+const TEXT_ATTACHMENT_EXT = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'jsonl', 'log', 'yml', 'yaml', 'xml', 'html', 'htm', 'ini', 'toml', 'js', 'ts', 'mjs', 'cjs', 'py', 'css', 'sh', 'bat', 'ps1']);
+const OFFICE_ATTACHMENT_EXT = new Set(['docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt']);
+// 单个附件最多塞这么多字符进上下文；超了截断并写明，别让一份日志把一轮撑爆。
+const ATTACHMENT_TEXT_MAX = 200 * 1024;
+
+/**
+ * 把非图片附件变成给模型看的文字说明。
+ * 以前读的是 `${原文件名}.txt`（例如 报告.md.txt），而上传存的是 file-xxx.md，
+ * 所以所有 TXT、MD、CSV、JSON 都被当成「没有可提取的文字」——模型根本没看到内容。
+ * 现在按存储名找：文本直接读，PDF 读 pdftotext 的 .txt，Office 明确说提不出来。
+ * 导出是为了测试能直接验「文件真的进了模型请求」。
+ */
+export function fileTextNote(extra) {
   const dir = pathMod.join(ROOT_DIR, 'data', 'uploads');
   const items = [];
   for (const item of extra.filter((it) => !it.isImage)) {
-    let extracted = '';
-    try {
-      extracted = fs.readFileSync(pathMod.join(dir, `${item.name}.txt`), 'utf8').trim();
-    } catch { /* 没有对应的 .txt 就退回提示 */ }
-    items.push(extracted !== ''
-      ? `【附件 ${item.name} 的文字内容】${String.fromCharCode(10)}${extracted}`
-      : `- ${item.name}（没有可提取的文字；不要尝试读它的二进制）`);
+    const stored = String(item.name ?? '').replace(/^\/uploads\//, '');
+    if (stored === '') continue;
+    const ext = pathMod.extname(stored).slice(1).toLowerCase();
+    const pathOf = (file) => pathMod.join(dir, file);
+    let source = '';
+    if (TEXT_ATTACHMENT_EXT.has(ext)) source = pathOf(stored);
+    else if (ext === 'pdf') source = pathOf(`${stored}.txt`);
+    let text = '';
+    let failure = '';
+    if (source !== '') {
+      try {
+        const raw = fs.readFileSync(source, 'utf8');
+        text = raw.trim();
+        if (text === '') failure = '文件是空的';
+        else if (text.length > ATTACHMENT_TEXT_MAX) {
+          text = `${text.slice(0, ATTACHMENT_TEXT_MAX)}\n（后略：附件超过 ${Math.round(ATTACHMENT_TEXT_MAX / 1024)}KB，只送前半段）`;
+        }
+      } catch {
+        failure = ext === 'pdf' ? 'PDF 没有转出文字（可能没有 pdftotext，或这份 PDF 是扫描件）' : '文件读不出来';
+      }
+    } else if (OFFICE_ATTACHMENT_EXT.has(ext)) {
+      failure = '这种 Office 格式目前不能可靠提取文字，模型看不到它的内容';
+    } else {
+      failure = '这种格式不能当文本读';
+    }
+    items.push(text !== ''
+      ? `【附件 ${stored} 的文字内容】${String.fromCharCode(10)}${text}`
+      : `- ${stored}：${failure}。不要假装读过它，也不要去读它的二进制。`);
   }
   if (items.length === 0) return '';
   return `${String.fromCharCode(10, 10)}（附件：${String.fromCharCode(10)}${items.join(String.fromCharCode(10, 10))}）`;
@@ -314,6 +376,10 @@ function withVision(text, model, attachmentList, declared) {
       } catch {}
     }
   }
+  const dropped = Math.max(0, images.length - 4);
+  const dropNote = dropped > 0
+    ? `${String.fromCharCode(10, 10)}（这次附了 ${images.length} 张图，只能送前 4 张；后 ${dropped} 张没有送。请告诉用户这一点。）`
+    : '';
   if (images.length === 0 && extra.length === 0) return null;
   // input 声明里显式写了没有 image 才当不支持；其余（true 或没声明）一律当支持。
   const supportsVision = declared !== false;
@@ -324,11 +390,11 @@ function withVision(text, model, attachmentList, declared) {
       .map((item) => `（用户附了一张图，文件在 ${pathMod.join(ROOT_DIR, 'data', 'uploads', item.name)}；当前模型不支持看图，看不到图的内容。请直接告诉用户这一点，不要为了找它去读盘或 ls）`)
       .join(String.fromCharCode(10));
     const extraNote = fileTextNote(extra);
-    return { text: `${text}${String.fromCharCode(10, 10)}${note}${extraNote}` };
+    return { text: `${text}${String.fromCharCode(10, 10)}${note}${extraNote}${dropNote}` };
   }
   return {
     parts: [
-      { type: 'text', text: `${text}${fileTextNote(extra)}` },
+      { type: 'text', text: `${text}${fileTextNote(extra)}${dropNote}` },
       ...images.slice(0, 4).map((item) => ({ type: 'image_url', image_url: { url: `data:${item.mime};base64,${item.base64}` } })),
     ],
   };
@@ -336,11 +402,50 @@ function withVision(text, model, attachmentList, declared) {
 
 // ---------------- 上下文自动压缩 ----------------
 // 为什么需要：这一版把整轮消息（含工具调用结果）都落盘了，会话一长就会把上下文撑爆。
-// 规则：历史超过 80KB 就把较老的一段压成要点，只留最近 24KB；原文先备份，不丢。
-const COMPACT_TRIGGER_BYTES = 80 * 1024;
-// 字节不是成本单位：同样 80KB，中文约 4 万 token、英文约 2 万。再用一个粗估的 token 阈值兼管。
-const COMPACT_TRIGGER_TOKENS = 12000;
-const KEEP_RECENT_BYTES = 24 * 1024;
+// 规则：按模型真实 contextWindow 算预算，超过比例就压较老的一段，只留最近一段；原文先备份，不丢。
+// 以前写死 12K token：1M 上下文的模型还没用上一成就在压，每压一次多花一次模型调用。
+const COMPACT_FALLBACK_TRIGGER_TOKENS = 12000;
+const COMPACT_FALLBACK_TRIGGER_BYTES = 80 * 1024;
+const COMPACT_FALLBACK_KEEP_BYTES = 24 * 1024;
+
+function clampRatio(value, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0 || num >= 1) return fallback;
+  return num;
+}
+
+/**
+ * 压缩预算：触发阈值、保留量都从模型声明来。
+ *   contextWindow  模型声明的上下文（tokens）
+ *   maxTokens      输出预留（tokens）
+ *   compactAtTokens 绝对阈值（可选，按模型或 provider 配）
+ *   compactRatio   触发比例（默认 0.5，作用在扣掉输出与 20% 余量后的可用量上）
+ *   keepRecentRatio 保留最近一段的比例（默认 0.15）
+ * 没有 contextWindow 时退回老的字节、token 阈值（手机上的小模型、未声明的自定义端点）。
+ */
+export function compactBudget(llm = {}) {
+  const context = Number(llm.contextWindow);
+  const maxOut = Number(llm.maxTokens);
+  const usable = Number.isFinite(context) && context > 0
+    ? Math.max(0, Math.floor((context - (Number.isFinite(maxOut) && maxOut > 0 ? maxOut : 0)) * 0.8))
+    : 0;
+  const ratio = clampRatio(llm.compactRatio, 0.5);
+  const keepRatio = clampRatio(llm.keepRecentRatio, 0.15);
+  const absolute = Number(llm.compactAtTokens);
+  const triggerTokens = Number.isFinite(absolute) && absolute > 0
+    ? Math.floor(absolute)
+    : (usable > 0 ? Math.floor(usable * ratio) : COMPACT_FALLBACK_TRIGGER_TOKENS);
+  const keepTokens = Math.max(6000, Math.floor(triggerTokens * keepRatio));
+  return {
+    contextWindow: Number.isFinite(context) && context > 0 ? context : null,
+    usable,
+    triggerTokens,
+    keepTokens,
+    // 没有 contextWindow 的模型仍用字节兜底：字节比 token 估得准一点
+    triggerBytes: usable > 0 ? null : COMPACT_FALLBACK_TRIGGER_BYTES,
+    keepBytes: usable > 0 ? null : COMPACT_FALLBACK_KEEP_BYTES,
+  };
+}
 
 /** 粗估 token：中文约 2 字/token，英文约 4 字符/token，混排取 2.5 作除数。 */
 function estimateTokens(messages) {
@@ -422,25 +527,37 @@ async function compactHistory({ memberDir, sessionId, history, llm, emit, signal
   }
   const bytes = sizeOf(history);
   const tokens = estimateTokens(history);
-  if (bytes < COMPACT_TRIGGER_BYTES && tokens < COMPACT_TRIGGER_TOKENS) return history;
+  const budget = compactBudget(llm);
+  if (tokens < budget.triggerTokens) return history;
+  if (budget.triggerBytes !== null && bytes < budget.triggerBytes) return history;
 
-  // 从尾部往前保留最近的一段，切分点不要落在一半的工具调用上
+  // 从尾部往前保留最近的一段；切分点不要落在一半的工具调用上
   let keep = [];
+  let keepTokens = 0;
   let keepBytes = 0;
   for (let index = history.length - 1; index >= 0; index -= 1) {
+    const messageTokens = estimateTokens([history[index]]);
     const size = sizeOf(history[index]);
-    if (keep.length >= 4 && keepBytes + size > KEEP_RECENT_BYTES) break;
+    const tooBig = budget.keepBytes === null
+      ? (keep.length >= 4 && keepTokens + messageTokens > budget.keepTokens)
+      : (keep.length >= 4 && keepBytes + size > budget.keepBytes);
+    if (tooBig) break;
     keep.unshift(history[index]);
+    keepTokens += messageTokens;
     keepBytes += size;
   }
+  // 切分点后面紧跟 tool 结果时，把它连同前面的 assistant(tool_calls) 一起交给摘要那一段，
+  // 否则保留区会以一条孤立的 tool 消息开头，下一轮请求直接被上游拒。
+  while (keep.length > 0 && keep[0].role === 'tool') keep.shift();
   const older = history.slice(0, history.length - keep.length);
-  if (older.length < 4) return history;
+  if (older.length < 4 || keep.length === 0) return history;
 
-  emit?.({ type: 'status', phase: 'compacting', olderMessages: older.length, bytesBefore: bytes, tokensBefore: tokens });
+  emit?.({ type: 'status', phase: 'compacting', olderMessages: older.length, bytesBefore: bytes, tokensBefore: tokens, triggerTokens: budget.triggerTokens, keepTokens: budget.keepTokens });
   const summary = await summarizeOlder(older, llm, signal, emit, onUsage);
   if (summary === '') {
-    emit?.({ type: 'status', phase: 'compact_failed' });
-    return history; // 总结失败就保持原样，宁可撑爆也不丢信息
+    // 总结失败（或返回空）：保持原样，并把原因明确报出来，不静默丢历史
+    emit?.({ type: 'status', phase: 'compact_failed', reason: 'empty_summary' });
+    return history;
   }
 
   const merged = [
@@ -589,16 +706,20 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
 
       const calls = new Map();
       let stepText = '';
+      // 推理内容单独累积：DeepSeek 思考模式要求下一轮把 assistant 的 reasoning_content
+      // 原样带回去（带 tools 时缺了直接 400）。只进模型历史，不进界面 transcript。
+      let stepReasoning = '';
 
       for await (const chunk of streamChat({
         baseUrl: llm.baseUrl,
         apiKey: llm.apiKey,
         model: llm.model,
-        messages,
+        messages: messagesForWire(messages, llm),
         tools: chatTools,
         temperature: llm.temperature ?? 0,
         maxTokens: llm.maxTokens,
         reasoningEffort: llm.reasoningEffort,
+        thinkingType: llm.thinkingType,
         thinking: llm.thinking,
         timeoutMs: llm.timeoutMs,
         signal,
@@ -610,6 +731,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           }
         }
         if (chunk.type === 'thinking') {
+          stepReasoning += chunk.text;
           emit({ type: 'thinking', text: chunk.text });
           continue;
         }
@@ -643,7 +765,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       if (calls.size === 0) {
         // 交回正文的这一轮也要进历史，否则下一轮模型看不到自己上次回答了什么
         if (stepText !== '') {
-          const reply = { role: 'assistant', content: stepText };
+          const reply = withReasoning({ role: 'assistant', content: stepText }, stepReasoning, llm);
           messages.push(reply);
           appendHistory(memberDir, sessionId, [reply]);
         }
@@ -659,11 +781,11 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           function: { name: call.name, arguments: call.args || '{}' },
         });
       }
-      const assistantMessage = {
+      const assistantMessage = withReasoning({
         role: 'assistant',
         content: stepText === '' ? null : stepText,
         tool_calls: assistantCalls,
-      };
+      }, stepReasoning, llm);
       messages.push(assistantMessage);
       appendHistory(memberDir, sessionId, [assistantMessage]);
       pendingToolCalls = new Set(assistantCalls.map((call) => call.id));

@@ -36,12 +36,7 @@ export function loadModel(member) {
   const live = readJson(path.join(ROOT, 'data', 'models-live.json'), null);
   const liveInfo = live?.[chosen.provider]?.[chosen.model] ?? null;
   const levelMap = liveInfo?.thinkingLevelMap ?? model.thinkingLevelMap ?? {};
-  let effort;
-  if (level && level !== 'off') {
-    effort = levelMap[level] === undefined ? level : levelMap[level];
-  } else {
-    effort = typeof levelMap.off === 'string' ? levelMap.off : undefined;
-  }
+  const wire = resolveThinking({ provider, providerName: chosen.provider, model, level, levelMap });
   return {
     baseUrl: provider.baseURL,
     apiKey,
@@ -53,8 +48,72 @@ export function loadModel(member) {
     maxSteps: model.maxSteps ?? provider.maxSteps,
     forward: provider.forward,
     input: model.input,
-    thinking: model.thinking === false ? false : (provider.forward && level === 'off' ? false : undefined),
-    reasoningEffort: provider.forward ? undefined : (typeof effort === 'string' && effort !== '' ? effort : undefined),
+    // 思考档位最终怎么发：由 provider 类型与它自己的声明决定，不按模型名字到处 if。
+    thinkingType: wire.thinkingType,
+    thinking: wire.thinking,
+    reasoningEffort: wire.reasoningEffort,
+    // 这一家要不要在 assistant 历史里回传 reasoning_content（DeepSeek 思考模式必需）。
+    reasoningContent: wire.reasoningContent,
+    // 压缩预算：模型声明优先，其次 provider，最后按 contextWindow 的比例算。
+    compactAtTokens: model.compactAtTokens ?? provider.compactAtTokens,
+    compactRatio: model.compactRatio ?? provider.compactRatio,
+    keepRecentRatio: model.keepRecentRatio ?? provider.keepRecentRatio,
+  };
+}
+
+// 思考档位 → 上游参数。三种机制，按 provider 类型分，不按模型名散落判断：
+//   deepseek：thinking.type = enabled/disabled，档位走 reasoning_effort（none/low/high/max）
+//   llama   ：chat_template_kwargs.enable_thinking（本地推理模型）
+//   effort  ：只发 reasoning_effort（OpenAI 兼容网关）
+// 档位本身的含义仍由模型的 thinkingLevelMap 声明（null = 这一档不提供）。
+const DEEPSEEK_EFFORT = { minimal: 'low', low: 'low', medium: 'high', high: 'high', max: 'max', xhigh: 'max' };
+
+// 认 DeepSeek 只看三个地方：provider 名、baseURL、模型 id。中转站常把 deepseek 挂在
+// 自己名下（例如 openai），单看 provider 名会漏；但显式写了 thinkingMode 就以它为准。
+function deepseekLike(provider, providerName, model) {
+  const text = `${providerName} ${provider?.baseURL ?? ''} ${model?.id ?? ''}`.toLowerCase();
+  return text.includes('deepseek');
+}
+
+function resolveThinking({ provider, providerName, model, level, levelMap }) {
+  const deepseek = deepseekLike(provider, providerName, model);
+  const mode = typeof provider.thinkingMode === 'string'
+    ? provider.thinkingMode
+    : (deepseek ? 'deepseek' : (provider.forward ? 'llama' : 'effort'));
+  const reasoningContent = provider.reasoningContent === true
+    || provider.capabilities?.reasoningContent === true
+    || (provider.reasoningContent !== false && deepseek);
+  if (mode === 'deepseek') {
+    if (level === '') return { thinkingType: undefined, thinking: undefined, reasoningEffort: undefined, reasoningContent };
+    if (level === 'off') return { thinkingType: 'disabled', thinking: undefined, reasoningEffort: undefined, reasoningContent };
+    // 档位以模型声明为准；没声明或是 null（表示这一档不提供）时退回 DeepSeek 的标准映射
+    const mapped = levelMap[level];
+    const effort = typeof mapped === 'string' && mapped !== '' ? mapped : (DEEPSEEK_EFFORT[level] ?? 'high');
+    return {
+      thinkingType: 'enabled',
+      thinking: undefined,
+      reasoningEffort: typeof effort === 'string' && effort !== '' ? effort : undefined,
+      reasoningContent,
+    };
+  }
+  if (mode === 'llama') {
+    const off = level === 'off';
+    return {
+      thinkingType: undefined,
+      thinking: model.thinking === false ? false : (off ? false : undefined),
+      reasoningEffort: undefined,
+      reasoningContent,
+    };
+  }
+  // effort 模式：只发 reasoning_effort；off 按模型的 off 映射发，没写就不发。
+  let effort;
+  if (level && level !== 'off') effort = levelMap[level] === undefined ? level : levelMap[level];
+  else effort = typeof levelMap.off === 'string' ? levelMap.off : undefined;
+  return {
+    thinkingType: undefined,
+    thinking: undefined,
+    reasoningEffort: typeof effort === 'string' && effort !== '' ? effort : undefined,
+    reasoningContent,
   };
 }
 

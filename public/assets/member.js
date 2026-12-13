@@ -1482,7 +1482,8 @@ async function uploadAttachment(file) {
     renderAttachmentTray();
     savePendingAttachments();
     syncSendState();
-    toast(`已添加 ${data.name}`);
+    // 上传成功不代表模型读得到：不能提取文字时当场说清楚，别让用户以为它看过
+    toast(data.note ? `${data.name}：${data.note}` : `已添加 ${data.name}`);
   } catch (error) {
     toast(`上传失败：${error.message}`);
   }

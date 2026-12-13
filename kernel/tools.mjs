@@ -24,11 +24,43 @@ const SKIP_DIRS = new Set([
   '.cache', '.venv', 'venv', '__pycache__', '.idea', '.vscode', 'coverage', '.turbo',
 ]);
 
+// 把路径解析成「真实路径」：存在的部分走 realpath（Windows 上会把 junction、符号链接、
+// reparse point 展开成真实目标），不存在的尾巴原样接回去——新建文件时目标还不存在。
+function realResolve(target) {
+  let current = path.resolve(target);
+  const tail = [];
+  for (;;) {
+    try {
+      current = fs.realpathSync.native(current);
+      break;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      tail.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+  return tail.length > 0 ? path.join(current, ...tail) : current;
+}
+
+function normalizedReal(target) {
+  let out;
+  try {
+    out = fs.realpathSync.native(target);
+  } catch {
+    out = realResolve(target);
+  }
+  while (out.length > 1 && (out.endsWith(path.sep) || out.endsWith('/'))) out = out.slice(0, -1);
+  return process.platform === 'win32' ? out.toLowerCase() : out;
+}
+
+// 用真实路径判断在不在授权目录里：只比字符串前缀的话，在授权目录里放一个指向 C:\Windows
+// 的 junction，写 C:/agent\link\evil 就会被当成「在 C:/agent 里面」。
+// 这不是完整沙箱：检查与写入之间仍有 TOCTOU 窗口，真正的隔离要靠操作系统账号。
 function inside(target, root) {
-  const a = path.resolve(target);
-  const b = path.resolve(root);
-  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
-  return norm(a) === norm(b) || norm(a).startsWith(norm(b) + path.sep);
+  const a = normalizedReal(target);
+  const b = normalizedReal(root);
+  return a === b || a.startsWith(b + path.sep);
 }
 
 function byteLength(text) {

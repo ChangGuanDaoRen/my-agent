@@ -5,6 +5,8 @@
 // 解析逻辑（Bing / DuckDuckGo 的取结果、去标签、解实体）借鉴自 pi 的 web-search 脚本，
 // 已按本工程重写：零依赖、纯 Node、失败就报失败，不编造结果。
 import readline from 'node:readline';
+import net from 'node:net';
+import dns from 'node:dns/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -18,28 +20,90 @@ function note(text) {
   process.stderr.write(`${text}\n`);
 }
 
+/** 私有、本机、链路本地地址：委员不该借检索工具去摸内网服务或面板自己。 */
+export function isPrivateAddress(address) {
+  const family = net.isIP(String(address ?? ''));
+  if (family === 4) {
+    const [a, b] = String(address).split('.').map(Number);
+    return a === 0 || a === 10 || a === 127
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || a >= 224;
+  }
+  if (family === 6) {
+    const lower = String(address).toLowerCase();
+    return lower === '::1' || lower === '::' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('::ffff:127.');
+  }
+  return false;
+}
+
+/**
+ * 只放行公网 http/https。解析到内网就拒——否则一句「抓取 http://127.0.0.1:8790/api/state」
+ * 就能把面板的管理接口读出来。重定向每一跳都重新校验（见 get）。
+ */
+export async function assertPublicUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw ?? ''));
+  } catch {
+    throw new Error(`URL 不合法：${raw}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error(`只允许 http 或 https：${parsed.protocol}`);
+  if (parsed.username !== '' || parsed.password !== '') throw new Error('URL 里不要带用户名或密码');
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) {
+    if (isPrivateAddress(host)) throw new Error(`拒绝访问内网或本机地址：${host}`);
+    return parsed;
+  }
+  let records = [];
+  try {
+    records = await dns.lookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new Error(`域名解析失败：${host}`);
+  }
+  const bad = records.find((record) => isPrivateAddress(record.address));
+  if (bad) throw new Error(`拒绝访问内网或本机地址：${host} → ${bad.address}`);
+  return parsed;
+}
+
+const MAX_REDIRECTS = 5;
+
 async function get(url, { viaProxy = false } = {}) {
   if (!viaProxy) {
     try {
-      const response = await fetch(url, {
-        headers: {
-          'user-agent': UA,
-          accept: 'text/html,application/xhtml+xml',
-          'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        },
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        redirect: 'follow',
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const declared = Number(response.headers.get('content-length') ?? 0);
-      if (declared > MAX_BYTES) throw new Error(`响应太大：${declared} 字节`);
-      const buffer = await response.arrayBuffer();
-      if (buffer.byteLength > MAX_BYTES) throw new Error(`响应太大：${buffer.byteLength} 字节`);
-      return new TextDecoder().decode(buffer);
+      let current = String(url);
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+        await assertPublicUrl(current);
+        const response = await fetch(current, {
+          headers: {
+            'user-agent': UA,
+            accept: 'text/html,application/xhtml+xml',
+            'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          },
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+          // 自己跟跳转：每一跳都要重新过公网校验，不能让 fetch 把内网地址带进来
+          redirect: 'manual',
+        });
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          if (!location) throw new Error(`跳转没有 Location：HTTP ${response.status}`);
+          current = new URL(location, current).toString();
+          continue;
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const declared = Number(response.headers.get('content-length') ?? 0);
+        if (declared > MAX_BYTES) throw new Error(`响应太大：${declared} 字节`);
+        const buffer = await response.arrayBuffer();
+        if (buffer.byteLength > MAX_BYTES) throw new Error(`响应太大：${buffer.byteLength} 字节`);
+        return new TextDecoder().decode(buffer);
+      }
+      throw new Error('跳转次数太多');
     } catch (error) {
       note(`[warn] 直连失败：${error.message}，改用代理`);
     }
   }
+  await assertPublicUrl(url);
   const args = ['-4', '-sS', '-L', '-m', String(Math.ceil(TIMEOUT_MS / 1000)), '-A', UA, '-x', PROXY, url];
   const { stdout } = await execFileP('curl', args, { maxBuffer: MAX_BYTES });
   return stdout;

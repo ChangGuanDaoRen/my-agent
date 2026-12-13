@@ -71,10 +71,14 @@ async function* readSse(response, signal) {
  * 一次流式调用。返回异步生成器，调用方按需消费。
  * messages 用 OpenAI 形状：{ role, content, tool_calls?, tool_call_id? }
  */
+/**
+ * temperature 在 DeepSeek 思考模式下不起作用（上游忽略），所以它不能当确定性保障；
+ * 要可重复的判定就让模型输出结构化结果再用 verify 校验，不要靠 temperature=0。
+ */
 export async function* streamChat(options) {
   const {
     baseUrl, apiKey, model, messages, tools = [], temperature = 0, maxTokens, signal,
-    timeoutMs = DEFAULT_TIMEOUT_MS, reasoningEffort, thinking,
+    timeoutMs = DEFAULT_TIMEOUT_MS, reasoningEffort, thinking, thinkingType,
   } = options;
 
   const controller = new AbortController();
@@ -106,6 +110,8 @@ export async function* streamChat(options) {
     temperature,
     ...(Number.isInteger(maxTokens) ? { max_tokens: maxTokens } : {}),
     // 思考档位的实际值由模型声明（thinkingLevelMap）映射后传入，不直接把档位名发给上游。
+    // DeepSeek：thinking.type 控制开关，reasoning_effort 控制档位（none/low/high/max）。
+    ...(thinkingType === 'enabled' || thinkingType === 'disabled' ? { thinking: { type: thinkingType } } : {}),
     ...(typeof reasoningEffort === 'string' && reasoningEffort !== '' ? { reasoning_effort: reasoningEffort } : {}),
     ...(tools.length > 0 ? { tools: toWireTools(tools), tool_choice: 'auto' } : {}),
     // 本地推理模型（如 本地模型）默认把 token 耗尽在思考上；模型声明 thinking:false 时按 llama-server 约定关掉

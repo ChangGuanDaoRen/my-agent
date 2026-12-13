@@ -9,6 +9,7 @@ import { handleApi } from './api.mjs';
 import { attachEvents, poke } from './events.mjs';
 import { MEMBERS, MCP_FILE, ensureDir, writeJson, createMember } from './store.mjs';
 import { refreshModelCapabilities } from './models-live.mjs';
+import { remoteIsLoopback, tokenFrom, tokenMatches, sameOrigin } from './auth.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -30,11 +31,22 @@ function cssBundle() {
   });
   return { body: parts.join('\n'), etag: `"b${Buffer.from(stamp).toString('base64').replace(/[^a-z0-9]/gi, '').slice(0, 24)}"` };
 }
-// 默认监听所有网卡：手机在同一 WiFi 下可以直接访问 http://<电脑局域网 IP>:8790，
-// 不必绕 remote + cloudflared（那个是给「出门以后」用的）。
-// 只想本机访问就设 MY_AGENT_HOST=127.0.0.1。
-const HOST = process.env.MY_AGENT_HOST || '0.0.0.0';
+// 默认只监听本机：面板能改委员、跑命令、读密钥，默认开给整个局域网等于把管理口交出去。
+// 手机要走同一 WiFi 直连时，显式设 MY_AGENT_HOST=0.0.0.0 并且必须配 MY_AGENT_TOKEN；
+// 走远程入口隧道不受影响（它从本机 127.0.0.1 连进来）。
+const HOST = process.env.MY_AGENT_HOST || '127.0.0.1';
 const PORT = Number(process.env.MY_AGENT_PANEL_PORT ?? 8790);
+const TOKEN = String(process.env.MY_AGENT_TOKEN ?? '').trim();
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+const BOUND_LOCAL = LOOPBACK_HOSTS.has(HOST);
+if (!BOUND_LOCAL && TOKEN === '') {
+  console.error(
+    `[security] MY_AGENT_HOST=${HOST} 会把这个面板暴露给局域网，但没有配 MY_AGENT_TOKEN。\n` +
+    '           这个面板没有登录体系，不能裸着开给别的机器。\n' +
+    '           要么去掉 MY_AGENT_HOST（只给本机用），要么设一个足够长的 MY_AGENT_TOKEN 再启动。',
+  );
+  process.exit(1);
+}
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -107,8 +119,63 @@ function sendFile(res, file, req, options = {}) {
   }
 }
 
+/* ---------------- 访问控制 ---------------- */
+// 只有「非本机来源 + 配了 TOKEN」才要令牌；本机（含远程入口隧道）不需要，保持一键启动不变。
+function authorized(req, url) {
+  if (TOKEN === '' || remoteIsLoopback(req.socket?.remoteAddress)) return true;
+  return tokenMatches(tokenFrom(req, url), TOKEN);
+}
+
+// 局域网访问时的最小登录页：POST 令牌 → 种 cookie → 回首页。没有额外依赖，也没有前端框架。
+const LOGIN_PAGE = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>my-agent 登录</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#efebe0;color:#1f1e1b;font:16px/1.6 "SimSun","宋体",serif}
+form{background:#fff;border-radius:16px;padding:24px 26px;box-shadow:0 0 0 .5px #d5cfbc,0 8px 30px rgba(31,30,27,.1);width:360px;max-width:calc(100vw - 32px)}
+h1{font-size:18px;margin:0 0 6px}p{color:#87847a;font-size:13px;margin:0 0 16px}
+input{width:100%;box-sizing:border-box;padding:9px 12px;border:1px solid #c5bfab;border-radius:10px;font:inherit}
+button{margin-top:14px;width:100%;height:38px;border:0;border-radius:10px;background:#a14427;color:#fff;font:inherit;cursor:pointer}
+.err{color:#b5473b;font-size:13px;margin-top:10px;min-height:18px}</style></head>
+<body><form method="post" action="/api/login"><h1>my-agent 面板</h1><p>这台面板开了局域网访问，需要访问令牌。</p>
+<input name="token" type="password" placeholder="MY_AGENT_TOKEN" autofocus autocomplete="current-password"><button type="submit">进入</button><div class="err"></div></form></body></html>`;
+
+function sendLogin(res) {
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(LOGIN_PAGE);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
+  // 登录请求本身不能要求令牌
+  if (req.method === 'POST' && url.pathname === '/api/login') {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const token = new URLSearchParams(raw).get('token') ?? '';
+    if (tokenMatches(token, TOKEN)) {
+      res.writeHead(303, {
+        location: '/',
+        'set-cookie': `my-agent-token=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
+        'cache-control': 'no-store',
+      });
+      res.end();
+    } else {
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('令牌不对');
+    }
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !sameOrigin(req.headers)) {
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('跨站请求被拒');
+    return;
+  }
+  if (!authorized(req, url)) {
+    if (url.pathname.startsWith('/api/')) {
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: '需要访问令牌（MY_AGENT_TOKEN）' }));
+      return;
+    }
+    return sendLogin(res);
+  }
   // 全局实时通道：一条 SSE，所有页面共用。
   if (req.method === 'GET' && url.pathname === '/api/events') return attachEvents(req, res, url);
   if (await handleApi(req, res, url)) {
@@ -268,6 +335,7 @@ function openBrowser(url) {
 
 server.listen(PORT, HOST, () => {
   console.log(`my-agent panel: http://${HOST}:${PORT}`);
+  if (!BOUND_LOCAL) console.log('[security] 局域网模式：非本机访问需要 MY_AGENT_TOKEN');
   const shown = HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST;
   console.log(`[browser] 端口已就绪，打开 http://${shown}:${PORT}`);
   openBrowser(`http://${shown}:${PORT}`);

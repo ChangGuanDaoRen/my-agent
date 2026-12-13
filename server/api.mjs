@@ -37,6 +37,18 @@ function removeKernelHistory(memberId, sessionId) {
   } catch { /* 没有历史文件就不用删 */ }
 }
 
+/** 给浏览器看的 MCP 目录：命令与参数照给（要能看清跑的是什么），env 的值一律不出。 */
+export function redactMcpCatalog(catalog) {
+  const out = {};
+  for (const [name, spec] of Object.entries(catalog ?? {})) {
+    if (!spec || typeof spec !== 'object') continue;
+    const env = spec.env && typeof spec.env === 'object' ? spec.env : {};
+    const { env: _env, ...rest } = spec;
+    out[name] = { ...rest, envKeys: Object.keys(env), ...(Object.keys(env).length > 0 ? { envMasked: true } : {}) };
+  }
+  return out;
+}
+
 function sendJson(res, code, value) {
   if (res.writableEnded) return;
   try {
@@ -571,6 +583,12 @@ export async function handleApi(req, res, url) {
       const stored = `${id('file')}.${ext}`;
       fs.writeFileSync(path.join(dir, stored), buffer);
 
+      // 能不能提取文字：上传成功不等于模型读得到，把结果一起告诉前端。
+      const TEXT_EXT = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'jsonl', 'log', 'yml', 'yaml', 'xml', 'html', 'htm', 'ini', 'toml', 'js', 'ts', 'mjs', 'cjs', 'py', 'css', 'sh', 'bat', 'ps1']);
+      const OFFICE_EXT = new Set(['docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt']);
+      let extractable = TEXT_EXT.has(ext);
+      let note = '';
+      if (OFFICE_EXT.has(ext)) note = '这种 Office 格式目前不能提取文字，模型看不到内容';
       // PDF 顺手转一份文本：委员只有文本通道，不转就只能回「读不了」。
       // pdftotext 在 Scoop 的 shims 里；没装或转换失败都不影响上传本身。
       if (mime === 'application/pdf') {
@@ -581,8 +599,13 @@ export async function handleApi(req, res, url) {
           });
           if (typeof stdout === 'string' && stdout.trim() !== '') {
             fs.writeFileSync(path.join(dir, `${stored}.txt`), stdout, 'utf8');
+            extractable = true;
+          } else {
+            note = 'PDF 没有转出文字（可能是扫描件）';
           }
-        } catch { /* 转不出来就保留原提示 */ }
+        } catch {
+          note = 'PDF 没转成文字（可能没装 pdftotext，或这是扫描件）';
+        }
       }
       sendJson(res, 200, {
         url: `/uploads/${stored}`,
@@ -590,6 +613,8 @@ export async function handleApi(req, res, url) {
         type: mime,
         size: buffer.length,
         isImage: /^image\/(png|jpeg|webp|gif)$/.test(mime),
+        extractable,
+        ...(note ? { note } : {}),
       });
       return true;
     }
@@ -676,7 +701,7 @@ export async function handleApi(req, res, url) {
         return true;
       }
       if (req.method === 'GET' && parts.length === 2) {
-        sendJson(res, 200, { mcp: mcpCatalog() });
+        sendJson(res, 200, { mcp: redactMcpCatalog(mcpCatalog()) });
         return true;
       }
       if (req.method === 'POST' && parts.length === 2) {
@@ -704,7 +729,7 @@ export async function handleApi(req, res, url) {
         const catalog = mcpCatalog();
         catalog[body.name] = config;
         writeJson(MCP_FILE, catalog);
-        sendJson(res, 200, { mcp: catalog });
+        sendJson(res, 200, { mcp: redactMcpCatalog(catalog) });
         return true;
       }
       if (req.method === 'DELETE' && parts.length === 3) {
@@ -722,7 +747,7 @@ export async function handleApi(req, res, url) {
           }
         }
         invalidateCaches();
-        sendJson(res, 200, { mcp: catalog });
+        sendJson(res, 200, { mcp: redactMcpCatalog(catalog) });
         return true;
       }
     }
