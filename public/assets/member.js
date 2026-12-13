@@ -2,6 +2,7 @@
 // 过程（思考 / 工具调用 / 工具结果）都渲染成可展开的 details。
 
 import { renderMarkdown } from './markdown.js';
+import { workshopReceiptOf, workshopArtifacts, workshopAcceptance, workshopProgress, workshopUsage, summarizeWorkshopStep } from './workshop-card.js';
 import { connectLive, debounce } from './live.js';
 
 const $ = (id) => document.getElementById(id);
@@ -22,6 +23,8 @@ const PLAN_KEY = `my-agent:plan-mode:${memberId}`;
 let planMode = false;
 try { planMode = localStorage.getItem(PLAN_KEY) === '1'; } catch { /* 隐私模式 */ }
 let composerKey = '';
+// 运行中队列：steer（下一轮请求前注入）与 followup（这一轮结束后执行）
+let queueItems = [];
 
 // 把当前会话写进地址栏：刷新、复制链接、从概览点进来都回到同一段对话。
 function setSessionInUrl(session) {
@@ -172,6 +175,7 @@ async function load({ transcript = true, state: refreshState = true } = {}) {
   else updateBusy();
   restoreDraft();
   restorePendingAttachments();
+  await loadQueue();
   if (!streaming && !live) setStatus(member.status === 'running' ? 'run' : 'idle', member.status === 'running' ? '运行中' : '空闲');
   // 轮次结束时只刷新外壳；重画 transcript 会把已展开的工具步骤折回去并闪一下。
   if (transcript) renderTranscript();
@@ -559,6 +563,133 @@ function ensureLiveTicker() {
 
 /* ---------------- 过程条目 ---------------- */
 
+/* my-workshop 回执：不丢进 pre 里让人自己读 JSON，做成一张卡（状态、逐步、用量、产物、验收）。
+   数据只来自这一次工具结果，不额外轮询；面板链接由 MY_AGENT_WORKSHOP_URL 配置，没配就不显示。 */
+function copyText(value, label) {
+  const text = String(value ?? '');
+  if (!text) return;
+  const done = () => toast(`${label ?? '已复制'}`);
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(done, () => toast('复制失败'));
+    return;
+  }
+  toast('这个浏览器不支持剪贴板');
+}
+
+function workshopCard(text) {
+  const parsed = workshopReceiptOf(text);
+  if (!parsed) return null;
+  const { summary, receipt } = parsed;
+  const card = el('div', 'wcard');
+
+  const head = el('div', 'wcard-head');
+  head.append(el('span', 'wcard-tag', 'workshop'));
+  head.append(el('span', 'wcard-prog', String(summary.programId)));
+  const status = String(summary.status ?? '');
+  head.append(el('span', `wcard-status ${status}`, statusTextOf(status)));
+  head.append(el('span', 'wcard-run', String(summary.runId)));
+  const copyButton = el('button', 'wcard-copy', '复制 runId');
+  copyButton.type = 'button';
+  copyButton.onclick = () => copyText(summary.runId, 'runId 已复制');
+  head.append(copyButton);
+  if (receipt.timedOut === true) head.append(el('span', 'wcard-wait', '还在跑，已经先回来了'));
+  card.append(head);
+
+  const progress = workshopProgress(summary);
+  if (progress) {
+    card.append(el('div', 'wcard-line', `批量进度：已完成 ${progress.done}/${progress.total}（成功 ${progress.succeeded}，失败 ${progress.failed}${progress.running ? `，正在跑 ${progress.running}` : ''}）`));
+  }
+
+  const steps = el('div', 'wcard-steps');
+  for (const [index, raw] of (summary.steps ?? []).entries()) {
+    const step = summarizeWorkshopStep(raw);
+    const row = el('div', `wcard-step ${step.status}`);
+    row.append(el('span', 'wcard-idx', String(index + 1).padStart(2, '0')));
+    row.append(el('span', 'wcard-name', step.id));
+    if (step.capability && step.capability !== step.id) row.append(el('span', 'wcard-cap', step.capability));
+    if (step.mapped && step.count !== null) row.append(el('span', 'wcard-arg', `×${step.count}`));
+    if (step.attempts > 1) row.append(el('span', 'wcard-arg', `试了 ${step.attempts} 次`));
+    if (step.progress) row.append(el('span', 'wcard-arg', `${step.progress.done}/${step.progress.total}`));
+    row.append(el('span', 'grow'));
+    if (step.durationMs !== null) row.append(el('span', 'wcard-tag', `${(step.durationMs / 1000).toFixed(1)}s`));
+    row.append(el('span', `wcard-tag ${step.status}`, statusTextOf(step.status)));
+    if (step.error) row.title = step.error;
+    steps.append(row);
+    if (step.error) steps.append(el('div', 'wcard-error', step.error));
+  }
+  card.append(steps);
+
+  const usage = workshopUsage(summary);
+  if (usage) card.append(el('div', 'wcard-line', `模型用量：输入 ${usage.prompt} · 输出 ${usage.completion} · 合计 ${usage.total} token`));
+
+  const acceptance = workshopAcceptance(summary);
+  if (acceptance) {
+    card.append(el('div', `wcard-line ${acceptance.passed ? 'ok' : 'bad'}`, acceptance.passed
+      ? `验收通过（${acceptance.total} 项）`
+      : `验收未过：${acceptance.failed.map((item) => `${item.step} ${item.error}`.trim()).join('；')}`));
+  }
+
+  const artifacts = workshopArtifacts(summary);
+  if (artifacts.length > 0) {
+    const box = el('div', 'wcard-files');
+    box.append(el('div', 'wcard-label', '产物'));
+    for (const item of artifacts) {
+      const row = el('div', 'wcard-file');
+      row.append(el('span', `wcard-kind ${item.kind}`, item.kind === 'delivered' ? '交付' : '暂存'));
+      row.append(el('code', 'wcard-path', item.path));
+      if (item.bytes !== null) row.append(el('span', 'wcard-tag', item.bytes < 1024 ? `${item.bytes}B` : `${(item.bytes / 1024).toFixed(1)}KB`));
+      if (item.sha256) row.append(el('span', 'wcard-tag', item.sha256.slice(0, 12)));
+      if (item.renamed) row.append(el('span', 'wcard-tag', '重名，已改名'));
+      const copy = el('button', 'wcard-copy', '复制路径');
+      copy.type = 'button';
+      copy.onclick = () => copyText(item.path, '路径已复制');
+      row.append(copy);
+      // 文本类产物给一个面板预览入口（内容仍在 my-workshop 那边，不搬进对话）
+      const ext = String(item.path).toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? '';
+      if (state?.workshopUrl && ['svg', 'json', 'md', 'txt', 'csv', 'html', 'js', 'mjs', 'py'].includes(ext)) {
+        const preview = el('a', 'wcard-copy', '预览');
+        preview.href = workshopRunUrl(summary.runId, summary.programId);
+        preview.target = '_blank';
+        preview.rel = 'noreferrer';
+        row.append(preview);
+      }
+      box.append(row);
+      if (item.backup) box.append(el('div', 'wcard-line', `旧文件已备份：${item.backup}`));
+    }
+    card.append(box);
+  }
+
+  if (typeof state?.workshopUrl === 'string' && state.workshopUrl !== '') {
+    const link = el('a', 'wcard-link', '在 my-workshop 面板里打开');
+    link.href = workshopRunUrl(summary.runId, summary.programId);
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    card.append(link);
+  }
+
+  return card;
+}
+
+/** 面板链接：MY_AGENT_WORKSHOP_URL 配到车间一级（…/w/<车间>）才带得上工序与 run；
+ *  只配到根就只能落到控制台——不猜工作区，免得点开是别人的车间。 */
+function workshopRunUrl(runId, programId) {
+  const base = String(state?.workshopUrl ?? '').replace(/\/+$/, '');
+  const query = `?run=${encodeURIComponent(runId)}`;
+  if (/\/w\/[^/]+$/.test(base)) return `${base}/p/${encodeURIComponent(programId)}${query}`;
+  return `${base}/${query}`;
+}
+
+function statusTextOf(status) {
+  if (status === 'succeeded') return '成功';
+  if (status === 'failed') return '失败';
+  if (status === 'cancelled') return '已取消';
+  if (status === 'running') return '运行中';
+  if (status === 'skipped') return '跳过';
+  if (status === 'pending') return '待跑';
+  if (status === 'abandoned') return '中断';
+  return status || '—';
+}
+
 function runCard(text) {
   let data = null;
   try { data = JSON.parse(String(text ?? '')); } catch { return null; }
@@ -608,10 +739,14 @@ function stepRow(step, result) {
   const args = el('pre', '', argText);
   wrap.append(args);
   if (result) {
-    const card = runCard(result.result);
-    if (card) wrap.append(card);
-    const text = result.result || '（空）';
-    wrap.append(step.tool === 'edit' && /@@|^[-+] /m.test(text) ? diffPre(text) : el('pre', '', text));
+    const card = workshopCard(result.result) ?? runCard(result.result);
+    if (card) {
+      // 已经画成卡片就别再贴一遍原始 JSON
+      wrap.append(card);
+    } else {
+      const text = result.result || '（空）';
+      wrap.append(step.tool === 'edit' && /@@|^[-+] /m.test(text) ? diffPre(text) : el('pre', '', text));
+    }
   }
   return wrap;
 }
@@ -914,6 +1049,16 @@ function renderComposer() {
   const primary = el('button', 'send');
   primary.id = 'primary';
   primary.onclick = () => { if (streaming) stopTurn(); else sendTurn(); };
+  // 运行中：发送键仍是停止；另外给两个明确的动作，手机上没有 Alt 键也能用。
+  if (streaming) {
+    const steer = el('button', 'pill queue-add', '追加指令');
+    steer.title = '在当前工具结束后、下一次模型请求前注入';
+    steer.onclick = () => queueTurn('steer');
+    const followup = el('button', 'pill queue-add', '排到下一轮');
+    followup.title = '这一轮结束后自动作为新任务执行';
+    followup.onclick = () => queueTurn('followup');
+    right.append(steer, followup);
+  }
   // 规划模式放在发送键左边：它是「这一轮怎么跑」的开关，紧贴发送处更顺手。
   right.append(renderPlanToggle(), primary);
   // 重建发送键后要把图标/禁用状态一起同步；只调 syncSendState 会在运行中显示成箭头。
@@ -1064,7 +1209,7 @@ function updateBusy() {
   if (input) {
     // 运行中不再锁输入框：人可以先把下一句打好，等这一轮结束再发。
     input.disabled = false;
-    input.placeholder = streaming ? '运行中，可以先打字，结束后发送…'
+    input.placeholder = streaming ? '运行中：Enter 追加指令，Alt+Enter 排到下一轮…'
       : planMode ? '规划模式：只调查与设计，产出一份规划文件…' : '给委员发消息…';
   }
 }
@@ -1091,8 +1236,73 @@ async function markSessionRead(sessionId) {
   } catch { /* 标记失败不影响对话 */ }
 }
 
+function renderQueueRow() {
+  const row = $('queueRow');
+  if (!row) return;
+  row.innerHTML = '';
+  if (queueItems.length === 0) { row.classList.add('hidden'); return; }
+  row.classList.remove('hidden');
+  row.append(el('span', 'queue-label', '排队'));
+  for (const item of queueItems) {
+    const chip = el('span', `queue-chip ${item.kind}`);
+    chip.append(el('span', 'queue-kind', item.kind === 'steer' ? '指令' : '下一轮'));
+    const body = el('span', 'queue-text', String(item.text).slice(0, 40));
+    chip.title = item.text;
+    chip.append(body);
+    const remove = el('button', 'queue-del', '×');
+    remove.type = 'button';
+    remove.title = '撤掉这条';
+    remove.setAttribute('aria-label', '撤掉这条');
+    remove.onclick = async () => {
+      if (!currentSession) return;
+      try {
+        const out = await api(`/api/members/${member.id}/sessions/${currentSession.id}/queue/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+        queueItems = Array.isArray(out?.items) ? out.items : [];
+        renderQueueRow();
+        toast('已撤掉');
+      } catch (error) { toast(`撤不掉：${error.message}`); }
+    };
+    chip.append(remove);
+    row.append(chip);
+  }
+}
+
+async function loadQueue() {
+  if (!member || !currentSession) { queueItems = []; renderQueueRow(); return; }
+  try {
+    const out = await api(`/api/members/${member.id}/sessions/${currentSession.id}/queue`);
+    queueItems = Array.isArray(out?.items) ? out.items : [];
+  } catch { queueItems = []; }
+  renderQueueRow();
+}
+
+/** 运行中把这句话放进队列：steer 在下一轮模型请求前注入，followup 等这一轮结束再跑。 */
+async function queueTurn(kind) {
+  const input = $('input');
+  const text = String(input?.value ?? '').trim();
+  if (!text) { toast('先写一句要追加的话'); return; }
+  try {
+    if (!currentSession) await ensureSession();
+    if (!currentSession) return toast('先建一个会话');
+    const out = await api(`/api/members/${member.id}/sessions/${currentSession.id}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ text, role: kind }),
+    });
+    input.value = '';
+    input.style.height = '';
+    clearDraft(currentSession.id);
+    syncSendState();
+    if (out?.duplicate) toast('这句话已经在队列里了，没有重复排');
+    else toast(kind === 'steer' ? '已追加：下一轮模型请求前生效' : '已排到下一轮，当前这轮结束就执行');
+    await loadQueue();
+  } catch (error) {
+    toast(`没排进去：${error.message}`);
+  }
+}
+
 async function sendTurn(payload) {
-  if (streaming) return;
+  // 运行中还点发送：不丢这句话，也不假装能打断正在执行的工具——收进队列
+  if (streaming) return queueTurn('steer');
   closeCommandMenu();
   const input = $('input');
   const text = String(payload?.text ?? input.value).trim();
@@ -1172,6 +1382,7 @@ async function sendTurn(payload) {
     $('input')?.focus();
     // 只刷新侧栏/头部（标题可能变了），不重建 transcript：
     // 重建会闪一下，并把已经展开的工具步骤全部折回去。
+    await loadQueue();
     if (!document.hidden) await markSessionRead(currentSession?.id);
     live = null;
     // 正常收尾时只刷新侧栏/头部；中途断流才重画 transcript 补上真实状态。
@@ -1530,6 +1741,17 @@ function sessionMenu(session, anchor) {
   };
   menu.append(
     mk('改名', () => renameInline(session)),
+    mk('复制为分支', async () => {
+      try {
+        const out = await api(`/api/members/${member.id}/sessions/${session.id}/fork`, { method: 'POST', body: '{}' });
+        if (out?.session?.id) {
+          currentSession = out.session;
+          setSessionInUrl(currentSession);
+          await load({ state: false });
+          toast('已复制成新会话，原会话没动');
+        }
+      } catch (error) { toast(`复制失败：${error.message}`); }
+    }),
     mk('导出 Markdown', () => {
       window.location.href = `/api/members/${member.id}/sessions/${session.id}/export?format=md`;
     }),
@@ -1877,8 +2099,15 @@ $('input').addEventListener('keydown', (event) => {
   }
   if (event.key !== 'Enter') return;
   // 手机上回车 = 换行（没有 Shift 可用），发送点右侧按钮；
-  // 运行中也只换行，输入框里可以先打下一句。
-  if (COARSE_POINTER || event.shiftKey || streaming) return;
+  // 手机上回车是换行；桌面 Shift+Enter 换行。
+  if (COARSE_POINTER || event.shiftKey) return;
+  if (streaming) {
+    // 运行中 Enter=追加指令，Alt+Enter=排到下一轮；都不打断正在执行的工具
+    event.preventDefault();
+    queueTurn(event.altKey ? 'followup' : 'steer');
+    return;
+  }
+  if (event.altKey) return;
   event.preventDefault();
   sendTurn();
 });

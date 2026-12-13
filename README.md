@@ -24,6 +24,7 @@ node server/index.mjs
 `MY_AGENT_PANEL_PORT` 换端口（默认 8790）。面板**默认只监听 `127.0.0.1`**：它能改委员、起进程、读密钥，默认不该开给整个局域网。
 手机要走同一 WiFi 直连时才设 `MY_AGENT_HOST=0.0.0.0`，并且**必须**同时设 `MY_AGENT_TOKEN=<足够长的随机串>`，否则启动直接退出；
 走远程入口（可选侧车）隧道不受影响：它从本机回环连进来，不需要令牌。
+`MY_AGENT_WORKSHOP_URL=http://127.0.0.1:8791` 让任务卡片带「在 my-workshop 面板里打开」的链接（不配就不显示；链接只拼 `?run=<runId>`，不猜工作区）。
 `MY_AGENT_NO_SIDECARS=1` 只起面板本身，不随面板拉起远程入口（8789）与 cloudflared 隧道——拿别的端口起一个实例做验证时用。
 
 ## 一次消息发生了什么
@@ -72,6 +73,62 @@ node server/index.mjs
 | `mcp/base.mjs` | my-agent-base MCP：提供 `briefing` 与文件工具 |
 | `mcp/base-prompt.mjs` | briefing 的段落拼装（环境、技能、车间、规则、输出格式、偏好） |
 | `machine` 说明服务不在本仓库 | `machine` MCP 由外部服务提供（可选） |
+
+## 会话分支与基准
+
+- **复制为分支**：会话菜单里的「复制为分支」把当前会话完整复制成新会话（标题带「（分支）」），原会话文件一字不动；换模型或换方案时先复制，再在新会话里试。接口 `POST /api/members/<id>/sessions/<sid>/fork`。没有做多级会话树与并排对比，分支就是一次独立复制。
+- **离线基准**：`npm run benchmark`（`benchmarks/run.mjs`）用假模型与假工具跑内核真实循环，覆盖单轮、工具、并行、追加指令、后续任务、交接、工具失败、多轮八个场景；输出通过数、耗时、模型请求、工具调用、token，明细在 `benchmarks/last-run.json`（不入库）。改代码前 `node benchmarks/run.mjs --save` 存基线，改完再跑一次，`node benchmarks/compare.mjs` 打逐场景差异（耗时、请求、工具、token，以及通过变失败的回归）。真实模型评测按 `benchmarks/manual.md` 手动跑，不进 CI。
+
+## 长任务交接
+
+长任务不靠聊天记录硬撑：每个会话可以有一份交接记录 `data/members/<id>/handoff/<sessionId>.json`。
+
+- 字段：目标、当前状态、验收、已核实的事实（带来源）、已完成、产物路径、失败与踩坑、未决、下一步；推断标 `verified:false`，与核实过的事实分开。
+- 每轮开头由内核读进系统提示词（`## 任务交接`），换模型、刷新会话、历史压缩之后都能接上；记录为空就不占位置。
+- 模型用内置工具 `handoff_update` 更新（默认追加去重，`replace:true` 才整段替换），`handoff_read` 读全文；工具与 MCP 无关，规划模式也不挡。
+- 只存结论与指针（路径、runId），不复制大段正文；合并按事实文本与产物路径去重，先推断后核实会升级为已核实。
+- 写盘是临时文件加 rename 的原子写；坏文件当没有，不会让一轮起不来。
+
+## 工具并行
+
+模型一条回复里给出多个工具调用时，不再一律按顺序 `await`：
+
+- **整批都是可信只读**才并行：内置 `read`、`ls`、`grep`、`glob`、`search_sessions`、`memory_context`、`memory_search`、`memory_get`、`memory_recall`；MCP 的只读动词按后缀认——`__list`、`__inspect`、`__status`、`__stats`、`__result`、`__wait`、`__validate_program`。
+- **只要有一条写、记忆修改、`run_*`、`cancel`、`resume` 或未知 MCP，整批串行**：读可能依赖同一批里刚写的东西，不能为了快把顺序拆了。
+- 安全属性只看本地白名单（`kernel/agent.mjs` 的 `isParallelReadOnly`），**不采信外部 MCP 自报的 `readOnlyHint`**。
+- 结果按模型原始 `tool_call` 顺序回填：先按顺序发 `tool_call` 事件，执行完再按顺序写 `tool` 消息；一条失败只影响它自己的状态，不丢其他结果。
+- 停止时：还没开始的调用直接中止（补齐占位结果，保持 `tool_calls` 与结果成对）；已经在跑的工具按它自己的 `AbortSignal` 合作取消。
+
+## 表现统计
+
+面板右上角「表现统计」（`/stats`，接口 `GET /api/stats?days=7`）从会话 jsonl 的 `turn/end` 与 `tool/result` 聚合，不新开账本、不自动刷新：
+
+- 按模型：轮数、失败数、平均耗时、首 token 平均、输入／输出／缓存／推理／合计 token；模型在 `models.json` 里配了 `pricing: { input, output }`（每百万 token 的价格）才算费用，没配显示「未配价格」，不拿 0 冒充免费。
+- 按工具：调用次数、失败数、失败率、平均耗时、返回字节；按天：轮数、失败、token；错误码按前缀归类（如 `LLM_HTTP_500`）。
+- 数据来源只有已有事件：`turn/end` 带 `model`、`role`、`usage`、`durationMs`、`firstTokenMs`、`mcpMs`；`tool/result` 带工具名、状态、耗时、字节。坏行跳过，不影响整份统计。
+- 窗口默认 7 天，可调 30、90；这是查询范围，不是对任务加限制。
+
+## 运行中追加指令与后续任务
+
+一轮还在跑的时候发消息不再被丢掉（以前输入框提示「结束后发送」，实际代码直接 return）。现在收进会话级队列 `data/members/<id>/sessions/<sessionId>.queue.json`：
+
+- **追加指令（steer）**：在「当前工具执行完、下一轮模型请求开始前」注入。不假装能打断正在跑的工具；注入时上一轮的 `tool_calls` 与工具结果已经成对，不会破坏配对。
+- **后续任务（followup）**：等这一轮正文交回之后，按队列顺序自动再开一轮；队列里的顺序就是执行顺序。
+- 面板：运行中按 Enter 是追加指令，Alt+Enter（或右侧「排到下一轮」胶囊）是后续任务；队列贴在输入卡上方，能逐条撤掉，刷新页面不会丢；停止这一轮不会清空队列。同一句话 5 秒内连发两次只排一条。
+- 内核每轮开始与交回正文时各查一次队列；`steer/applied`、`followup/start` 事件写进会话 jsonl，面板能看到注入过什么。
+
+## Workshop 任务卡片
+
+my-agent 调 my-workshop 的 `run_program`、`run_inline`、`wait` 后，工具结果里有 `{state, live, summary}`（wait 还多 `waitedMs`、`timedOut`）。面板不再把这段 JSON 原样贴出来，而是画成一张卡片：
+
+- 工序名、runId（可复制）、状态（成功／失败／已取消／运行中，超时先说「还在跑」）；
+- 逐步：步骤 id 与能力、耗时、试了几次、批量进度（已完成／总数、成功、失败）、失败原因；
+- 模型用量：输入、输出、合计 token；
+- 验收：`judge` 与 `verify-data` 这类步骤全过才显示「验收通过」，没过指出是哪一步；
+- 产物：交付（`promote-file`）与暂存（`write-file`）分开，带大小、sha256 前 12 位、重名改名标记，路径可复制；覆盖过旧文件时给出备份路径；
+- 配了 `MY_AGENT_WORKSHOP_URL` 才有「在面板里打开」的链接；把它配到车间一级（如 `http://127.0.0.1:8791/w/我的车间`）才会带上工序与 `?run=`，只配到根就只落到控制台——不猜工作区。文本类产物还多一个「预览」入口，点开就是那条运行的面板页。
+
+卡片只读这一次工具结果，不额外轮询；没有 `runId` 与 `steps` 的工具结果仍走原来的通用渲染。解析逻辑在 `public/assets/workshop-card.js`（纯函数，可在 node 里测试）。
 
 ## 面板
 
@@ -199,6 +256,13 @@ data/preferences.md    用户级偏好（所有委员共享，紧跟人格之后
 - 委员默认模型：面板「模型」页保存到 `member.json`。
 - 会话内切换：当前内核没有 `select_model` 工具；`plugins/select-model.mjs` 是旧运行时的参考实现，不会被加载。要切换模型在委员页底部的下拉里改。
 - 密钥：`kernel/main.mjs` 按 `models.json` 的 `keyEnv`，从环境变量或密钥库（`MY_KEY_DIR` 下的 `vault.json`）取，注入内核进程环境。设置页新建提供方时可以把密钥写进 vault（只写一次、不回显）；`models.json` 里只留 `keyEnv`，不存密钥。
+- 任务级模型角色（2026-12-13）：`models.json` 顶层加 `roles`，按活挑模型而不是按厂商排列：
+  `"roles": { "reasoning": { "provider": "p1", "model": "think-m" }, "judge": { "provider": "p2", "model": "judge-m" } }`。
+  七个角色：`general`、`reasoning`、`coding`、`vision`、`long_context`、`extraction`、`judge`。
+  优先级：委员自己的 `roles.<角色>` > `models.json` 的 `roles` > 委员当前模型（仅 general）> 全局默认。
+  角色只做默认值与建议，不自动路由：没配就报 `MODEL_ROLE_UNSET`，能力不符（例如 vision 配了不吃图的模型）报 `MODEL_ROLE_UNCAPABLE` 并列出可用候选，绝不静默替换。
+  字段归一：`maxOutput` 按 `maxTokens` 处理，`vision: true` 按 `input` 含 `image` 处理，`input` 写字符串会包成数组；显式 `maxTokens` 优先于 `maxOutput`。
+  每一步的事件里记 `model` 与 `role`（`turn/end`、`final`），事后能查「这活是谁干的」。
 - 思考档位：由 provider 类型决定发什么，不按模型名到处判断。
   - DeepSeek（provider 名、baseURL 或模型 id 里带 deepseek，或 provider 显式写 `thinkingMode: "deepseek"`）：开时发 `thinking: {type:"enabled"}` 与 `reasoning_effort`（low/high/max，minimal 归 low，xhigh 归 max），关时只发 `thinking: {type:"disabled"}`；`reasoning_content` 随助手历史原样回传。档位以模型的 `thinkingLevelMap` 为准，`null` 表示该档不提供。
   - 本地 llama（provider 写了 `forward`，或显式 `thinkingMode: "llama"`）：关思考发 `chat_template_kwargs.enable_thinking=false`。

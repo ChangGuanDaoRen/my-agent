@@ -7,11 +7,13 @@ import {
   ROOT, DATA, MEMBERS, MCP_FILE, MODELS, mcpCatalog, memberDir,
   readJson, writeJson, readText, writeText, readInbox, invalidateCaches,
   createMember, loadMember, saveMember, dispatchMember, revertMember, createSession, sessionFile,
-  readTranscript, memberShell, memberStatus, memberDetail, modelCatalog, modelConfigs, state, allSessions, skillsCatalog, saveSkillsCatalog, id,
+  readTranscript, memberShell, memberStatus, memberDetail, modelCatalog, modelConfigs, state, allSessions, skillsCatalog, saveSkillsCatalog, id, forkSession,
   searchSessions, exportSessionMarkdown,
 } from './store.mjs';
 
-import { runTurn, streamTurn, stopSession } from './runner.mjs';
+import { runTurn, streamTurn, stopSession, isRunning } from './runner.mjs';
+import { appendQueue, readQueue, removeQueueItem, queueFileOf } from '../kernel/queue.mjs';
+import { collectStats } from './stats.mjs';
 import { serverInfo, latestLog } from './info.mjs';
 import { mcpCosts } from './mcp-cost.mjs';
 import { refreshModelCapabilities } from './models-live.mjs';
@@ -396,7 +398,20 @@ export async function handleApi(req, res, url) {
     const parts = url.pathname.split('/').filter(Boolean);
 
     if (req.method === 'GET' && url.pathname === '/api/state') { sendJson(res, 200, state()); return true; }
-    if (req.method === 'GET' && url.pathname === '/api/models') { sendJson(res, 200, { models: modelCatalog() }); return true; }
+    if (req.method === 'GET' && url.pathname === '/api/stats') {
+      // 表现统计：只读会话记录；days 默认 7，上限 365（这里只是查询范围，不是对任务加限制）
+      const asked = Number(url.searchParams.get('days'));
+      const days = Number.isFinite(asked) && asked >= 1 ? Math.min(365, Math.floor(asked)) : 7;
+      const data = await collectStats({ dataDir: DATA, modelsFile: path.join(ROOT, 'models.json'), days });
+      sendJson(res, 200, data);
+      return true;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/models') {
+      // workshopUrl 给面板用：没配就不显示「在面板里打开」，宁缺勿错链
+      sendJson(res, 200, { models: modelCatalog(), workshopUrl: String(process.env.MY_AGENT_WORKSHOP_URL ?? '') });
+      return true;
+    }
     if (req.method === 'GET' && url.pathname === '/api/doctor') { sendJson(res, 200, doctorReport()); return true; }
     // 一次拿全：首页原来 5 秒发三个请求，手机上等于三次隧道往返，合并成一个
     if (req.method === 'GET' && url.pathname === '/api/bootstrap') {
@@ -880,8 +895,33 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
+      if (req.method === 'POST' && parts[3] === 'sessions' && parts[5] === 'fork') {
+        // 复制成新会话：原会话文件不动，分支里带着完整历史，适合换模型再试一遍
+        const body = await readBody(req);
+        const session = forkSession(member, parts[4], String(body.title ?? ''));
+        sendJson(res, 200, { session });
+        return true;
+      }
+
       if (req.method === 'POST' && parts[3] === 'sessions' && parts[5] === 'stop') {
         sendJson(res, 200, stopSession(member.id, parts[4]));
+        return true;
+      }
+
+      // 运行中队列：面板刷新或换页后还能看到排着的指令，并能撤掉
+      if (req.method === 'GET' && parts[3] === 'sessions' && parts[5] === 'queue') {
+        const session = member.sessions.find((item) => item.id === parts[4]);
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        const items = await readQueue(queueFileOf(memberDir(member.id), session.id));
+        sendJson(res, 200, { items, running: isRunning(member.id, session.id) });
+        return true;
+      }
+
+      if (req.method === 'DELETE' && parts[3] === 'sessions' && parts[5] === 'queue' && parts[6]) {
+        const session = member.sessions.find((item) => item.id === parts[4]);
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        const out = await removeQueueItem(queueFileOf(memberDir(member.id), session.id), decodeURIComponent(parts[6]));
+        sendJson(res, 200, { removed: out.removed, items: out.items });
         return true;
       }
 
@@ -901,6 +941,17 @@ export async function handleApi(req, res, url) {
             isImage: item.isImage === true,
           }));
         if (!text && attachments.length === 0) { sendJson(res, 400, { error: '消息不能为空' }); return true; }
+
+        // 一轮还在跑：不再直接丢消息，也不假装能打断正在执行的工具。
+        // 收进队列，内核在回合边界取走：steer 在下一轮请求前注入，followup 等这一轮结束再跑。
+        if (isRunning(member.id, session.id)) {
+          const kind = body.role === 'followup' ? 'followup' : 'steer';
+          const attached = attachments.length > 0 ? attachments : undefined;
+          const queued = await appendQueue(queueFileOf(memberDir(member.id), session.id), { kind, text, attachments: attached }, { windowMs: 5000 });
+          sendJson(res, 202, { queued: queued.added, duplicate: !queued.added, kind, item: queued.item });
+          return true;
+        }
+
         if (String(req.headers.accept ?? '').includes('text/event-stream')) {
           // 面板走这条：一轮的所有事件边跑边推，前端不用轮询。
           res.writeHead(200, {

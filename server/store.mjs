@@ -314,6 +314,20 @@ export function createSession(member, title = '') {
   saveMember(member);
   return session;
 }
+/** 复制一个会话到新会话（分支）：原文件不动，新会话带一份完整副本。 */
+export function forkSession(member, sessionId, title = '') {
+  const source = member.sessions.find((item) => item.id === sessionId);
+  if (!source) throw new Error('会话不存在');
+  const session = createSession(member, String(title || '').trim() || `${source.title}（分支）`);
+  const from = sessionFile(member.id, sessionId);
+  const to = sessionFile(member.id, session.id);
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  if (fs.existsSync(from)) fs.copyFileSync(from, to);
+  session.updatedAt = now();
+  saveMember(member);
+  return session;
+}
+
 export function sessionFile(memberId, sessionId) {
   const safeId = String(sessionId ?? '');
   if (!/^[A-Za-z0-9._-]{1,128}$/.test(safeId)) throw new Error(`BAD_SESSION_ID:${safeId}`);

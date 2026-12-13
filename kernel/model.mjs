@@ -17,10 +17,89 @@ function readJson(file, fallback = null) {
   }
 }
 
+/** 任务级模型角色：按任务挑模型，而不是按厂商排列。
+ *  general 一般工作 / reasoning 复杂推理 / coding 代码 / vision 视觉材料 /
+ *  long_context 长文档 / extraction 结构化抽取 / judge 验收评审。
+ *  角色只是「建议 + 默认」，不自动路由：不可用时给候选，不静默换成能力不兼容的模型。 */
+export const MODEL_ROLES = ['general', 'reasoning', 'coding', 'vision', 'long_context', 'extraction', 'judge'];
+
+// 角色对模型能力的硬要求：vision 必须能吃图；其余暂不强制（写在这里，将来加就有地方加）。
+const ROLE_REQUIREMENTS = {
+  vision: (model) => Array.isArray(model?.input) && model.input.includes('image'),
+};
+
+export function normalizeModelFields(raw = {}) {
+  const notes = [];
+  let maxTokens = raw.maxTokens;
+  if (maxTokens === undefined && raw.maxOutput !== undefined) {
+    maxTokens = raw.maxOutput;
+    notes.push('maxOutput 按 maxTokens 处理');
+  }
+  let input = raw.input;
+  if (typeof input === 'string') input = [input];
+  if (!Array.isArray(input) && raw.vision === true) {
+    input = ['text', 'image'];
+    notes.push('vision:true 按 input 含 image 处理');
+  }
+  if (!Array.isArray(input)) input = undefined;
+  return { maxTokens, input, notes };
+}
+
+function findProviderModel(catalog, chosen) {
+  const provider = catalog.providers?.[chosen.provider];
+  const model = (Array.isArray(provider?.models) ? provider.models : []).find((item) => item.id === chosen.model) ?? null;
+  return { provider, model };
+}
+
+/** 按角色挑模型：委员的 roles 覆盖 > models.json 的 roles > 委员当前模型（仅 general）> 默认。 */
+export function resolveRoleChoice(member, catalog, role) {
+  if (!MODEL_ROLES.includes(role)) {
+    throw new Error(`MODEL_ROLE_UNKNOWN:${role}（可用：${MODEL_ROLES.join('、')}）`);
+  }
+  const fromMember = member?.roles?.[role];
+  if (fromMember?.provider && fromMember?.model) return { ...fromMember, source: 'member' };
+  const fromCatalog = catalog?.roles?.[role];
+  if (fromCatalog?.provider && fromCatalog?.model) return { ...fromCatalog, source: 'models.json' };
+  if (role === 'general' && member?.model?.provider && member?.model?.model) return { ...member.model, source: 'member.model' };
+  if (role === 'general' && catalog?.default?.provider && catalog?.default?.model) return { ...catalog.default, source: 'default' };
+  return null;
+}
+
+/** 角色解析 + 能力校验；不合格就抛 MODEL_ROLE_UNCAPABLE，并把候选列出来，绝不静默替换。 */
+export function resolveRole(member, catalog, role) {
+  const chosen = resolveRoleChoice(member, catalog, role);
+  if (!chosen) {
+    throw new Error(`MODEL_ROLE_UNSET:${role}（在 models.json 的 roles.${role} 或委员的 roles.${role} 指定 provider/model）`);
+  }
+  const { provider, model } = findProviderModel(catalog, chosen);
+  if (!provider) {
+    throw new Error(`MODEL_PROVIDER_UNKNOWN:${chosen.provider}（models.json 里有：${Object.keys(catalog.providers ?? {}).join('、') || '无'}）`);
+  }
+  const capability = normalizeModelFields({ ...(model ?? {}), vision: model?.vision ?? provider.vision, input: model?.input ?? provider.input });
+  const check = ROLE_REQUIREMENTS[role];
+  if (check && !check({ input: capability.input })) {
+    const candidates = [];
+    for (const [providerName, entry] of Object.entries(catalog.providers ?? {})) {
+      for (const item of entry.models ?? []) {
+        const info = normalizeModelFields({ ...item, vision: item.vision ?? entry.vision, input: item.input ?? entry.input });
+        if (check({ input: info.input })) candidates.push(`${providerName}/${item.id}`);
+      }
+    }
+    throw new Error(`MODEL_ROLE_UNCAPABLE:${role}:${chosen.provider}/${chosen.model} 不支持这个角色需要的能力（可用：${candidates.join('、') || '无'}）`);
+  }
+  return { providerName: chosen.provider, modelId: chosen.model, source: chosen.source, provider, model };
+}
+
 /** 解析一位委员当前该用的模型。缺 provider/密钥时抛出 MODEL_* 错误，不带着空值去请求。 */
-export function loadModel(member) {
+export function loadModel(member, options = {}) {
   const catalog = readJson(path.join(ROOT, 'models.json'), { providers: {} });
-  const chosen = member.model?.provider && member.model?.model ? member.model : (catalog.default ?? {});
+  const role = typeof options.role === 'string' && options.role !== '' ? options.role : '';
+  const chosen = role
+    ? (() => {
+      const resolved = resolveRole(member, catalog, role);
+      return { provider: resolved.providerName, model: resolved.modelId };
+    })()
+    : (member.model?.provider && member.model?.model ? member.model : (catalog.default ?? {}));
   const provider = catalog.providers?.[chosen.provider];
   if (!provider) throw new Error(`MODEL_PROVIDER_UNKNOWN:${chosen.provider}（models.json 里有：${Object.keys(catalog.providers ?? {}).join('、') || '无'}）`);
   const vault = readJson(path.join(process.env.MY_KEY_DIR ?? 'C:/agent/key', 'vault.json'), { env: {} });
@@ -30,6 +109,7 @@ export function loadModel(member) {
     : (provider.keyEnv ? vault?.env?.[provider.keyEnv] : '');
   if (!apiKey) throw new Error(`MODEL_KEY_MISSING:${provider.keyEnv ?? provider.displayName ?? 'unknown'}（在 models.json 给 provider 加 apiKey，或把密钥放进 vault）`);
   const model = (Array.isArray(provider.models) ? provider.models : []).find((item) => item.id === chosen.model) ?? { id: chosen.model };
+  const fields = normalizeModelFields({ ...model, vision: model.vision ?? provider.vision, input: model.input ?? provider.input });
   // 思考档位：模型用 thinkingLevelMap 声明支持哪些档位、每个档位发给上游什么值。
   // null 表示该档位不提供；缺省表示用上游默认。规则同 pi 的 models.md。
   const level = typeof chosen.thinkingLevel === 'string' ? chosen.thinkingLevel : '';
@@ -41,13 +121,15 @@ export function loadModel(member) {
     baseUrl: provider.baseURL,
     apiKey,
     model: chosen.model,
-    maxTokens: model.maxTokens ?? provider.maxTokens,
+    maxTokens: fields.maxTokens ?? provider.maxTokens,
     temperature: 0,
     contextWindow: model.contextWindow ?? provider.contextWindow,
     timeoutMs: model.timeoutMs ?? provider.timeoutMs,
     maxSteps: model.maxSteps ?? provider.maxSteps,
     forward: provider.forward,
-    input: model.input,
+    input: fields.input,
+    // 这一轮按哪个角色选的（没有就空）：写进事件与用量，事后能查「这活是谁干的」
+    role: role || null,
     // 思考档位最终怎么发：由 provider 类型与它自己的声明决定，不按模型名字到处 if。
     thinkingType: wire.thinkingType,
     thinking: wire.thinking,

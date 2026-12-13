@@ -489,6 +489,11 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
   });
 }
 
+/** 这个会话此刻有没有一轮在跑（面板据此决定消息是追加还是直接发）。 */
+export function isRunning(memberId, sessionId) {
+  return running.has(`${memberId}/${sessionId}`);
+}
+
 export function stopSession(memberId, sessionId) {
   const host = hosts.get(memberId);
   if (host && host.pending.size > 0) {

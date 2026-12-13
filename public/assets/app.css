@@ -117,3 +117,93 @@
 
 /* 设置页：标题与批量按钮同一行 */
 .sect-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
+/* 运行中队列：贴在输入卡上方，一条一行，能单独撤掉 */
+.queue-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 0 0 6px;
+  font-size: 11.5px;
+}
+.queue-row.hidden { display: none; }
+.queue-label { color: var(--ink-3); }
+.queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink-2);
+}
+.queue-chip.steer { border-color: var(--accent, #b58a4a); }
+.queue-kind { color: var(--ink-3); }
+.queue-text { max-width: 42vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-del {
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 13px;
+  line-height: 1;
+}
+.queue-del:hover { color: var(--bad); }
+.queue-add { height: 26px; padding: 0 10px; font-size: 11.5px; }
+@media (max-width: 640px) {
+  .queue-text { max-width: 30vw; }
+}
+
+/* my-workshop 任务卡片：状态、逐步、用量、产物、验收，一张卡读完 */
+.wcard {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  font-size: 12px;
+}
+.wcard-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.wcard-tag { color: var(--ink-3); letter-spacing: .02em; }
+.wcard-prog { font-weight: 600; }
+.wcard-run { font-family: ui-monospace, Consolas, monospace; color: var(--ink-3); font-size: 11px; }
+.wcard-status { padding: 0 6px; border-radius: 999px; background: var(--line); color: var(--ink-2); }
+.wcard-status.succeeded { background: #e7f1e9; color: #2f6b46; }
+.wcard-status.failed, .wcard-status.abandoned { background: #fbe9e6; color: var(--bad); }
+.wcard-status.running { background: #fdf3e2; color: #8a6224; }
+.wcard-wait { color: var(--ink-3); }
+.wcard-copy, a.wcard-copy {
+  text-decoration: none;
+  margin-left: auto;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-3);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.wcard-steps { margin-top: 6px; display: grid; gap: 2px; }
+.wcard-step { display: flex; align-items: center; gap: 6px; }
+.wcard-idx { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.wcard-name { font-weight: 500; }
+.wcard-cap { color: var(--ink-3); }
+.wcard-arg { color: var(--ink-3); }
+.wcard-tag { padding: 0 5px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-3); font-size: 10.5px; }
+.wcard-tag.succeeded { color: #2f6b46; border-color: #cfe3d6; }
+.wcard-tag.failed { color: var(--bad); border-color: #eccfc9; }
+.wcard-error { color: var(--bad); padding-left: 22px; font-size: 11px; }
+.wcard-line { margin-top: 5px; color: var(--ink-2); }
+.wcard-line.ok { color: #2f6b46; }
+.wcard-line.bad { color: var(--bad); }
+.wcard-files { margin-top: 6px; display: grid; gap: 3px; }
+.wcard-label { color: var(--ink-3); }
+.wcard-file { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.wcard-kind { font-size: 10.5px; padding: 0 5px; border-radius: 999px; background: var(--line); }
+.wcard-kind.delivered { background: #e7f1e9; color: #2f6b46; }
+.wcard-path { font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.wcard-link { display: inline-block; margin-top: 6px; color: var(--accent, #b58a4a); }

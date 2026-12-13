@@ -195,6 +195,7 @@ const server = http.createServer(async (req, res) => {
   if (/^\/member\/[^/]+\/settings\/?$/.test(url.pathname)) return sendFile(res, path.join(PUBLIC, 'member-settings.html'), req);
   if (url.pathname.startsWith('/member/') || url.pathname === '/member') return sendFile(res, path.join(PUBLIC, 'member.html'), req);
   if (url.pathname === '/settings') return sendFile(res, path.join(PUBLIC, 'settings.html'), req);
+  if (url.pathname === '/stats') return sendFile(res, path.join(PUBLIC, 'stats.html'), req);
   if (url.pathname === '/assets/bundle.css') {
     const { body, etag } = cssBundle();
     if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag, 'cache-control': 'no-cache' }); res.end(); return; }

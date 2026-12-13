@@ -226,14 +226,26 @@ export function connect(spec, options = {}) {
   return session;
 }
 
-/** 从 tools/call 的返回里取出文本内容；失败时抛错，让上层看到原因。 */
+/** 从 tools/call 的返回里取出内容；失败时抛错，让上层看到原因。
+ *  服务器给了 structuredContent 就用它（省掉从文本里猜 JSON 结构）；
+ *  没有才退回 text 通道，老服务器照样能接。 */
 export async function textOf(result, options = {}) {
   const parts = Array.isArray(result?.content) ? result.content : [];
   const text = parts.filter((part) => part?.type === 'text').map((part) => part.text).join(String.fromCharCode(10));
-  if (result?.isError) throw new Error(`MCP_TOOL_ERROR:${String(text).slice(0, 500)}`);
+  if (result?.isError) {
+    const payload = result.structuredContent;
+    const detail = payload?.error;
+    if (detail && typeof detail === 'object') {
+      const parts2 = [detail.code, detail.message].filter(Boolean).join('：');
+      throw new Error(`MCP_TOOL_ERROR:${String(parts2).slice(0, 500)}${detail.hint ? `（建议：${detail.hint}）` : ''}`);
+    }
+    throw new Error(`MCP_TOOL_ERROR:${String(text).slice(0, 500)}`);
+  }
 
-  const clipped = clipToBytes(text, RESULT_LIMIT_BYTES);
-  if (!clipped.clipped) return text;
+  const structured = result?.structuredContent;
+  const body = structured && typeof structured === 'object' ? JSON.stringify(structured, null, 2) : text;
+  const clipped = clipToBytes(body, RESULT_LIMIT_BYTES);
+  if (!clipped.clipped) return body;
 
   // 超过上限就落盘全文；写不进去也不能让这次调用失败。
   const name = `${options.serverName ?? 'mcp'}-${options.toolName ?? 'result'}-${Date.now().toString(36)}.txt`
@@ -242,7 +254,7 @@ export async function textOf(result, options = {}) {
   let note = '';
   try {
     await fs.mkdir(RESULT_DIR, { recursive: true });
-    await fs.writeFile(file, text, 'utf8');
+    await fs.writeFile(file, body, 'utf8');
     note = `（完整结果 ${clipped.bytes} 字节，全文在 ${file}；需要时用 read 分段读）`;
   } catch (error) {
     note = `（完整结果 ${clipped.bytes} 字节，落盘失败：${error?.message ?? error}）`;

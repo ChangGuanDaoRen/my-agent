@@ -5,6 +5,8 @@
 import { streamChat } from './llm.mjs';
 import { connect, textOf } from './mcp.mjs';
 import { loadHistory, appendHistory, rewriteHistory, sessionFile, appendEvent } from './session.mjs';
+import { queueFileOf, takeQueue, appendQueueMany } from './queue.mjs';
+import { readHandoff, mergeHandoff, writeHandoff, renderHandoff, emptyHandoff } from './handoff.mjs';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import pathMod from 'node:path';
@@ -16,6 +18,19 @@ const DEFAULT_MAX_STEPS = Infinity;
 // 工具结果不截断（2026-12-13 用户令「不要加限制」）：原来 8000 字符保头保尾，
 // 中间被挖掉，模型看不到全量。设 0 表示不切。
 const RESULT_CLIP_CHARS = 0;
+
+// 可并行的可信只读工具：白名单写在这里，是本地策略。
+// 不读外部 MCP 自报的 readOnlyHint——那是远端自己说的，不能当权限用。
+const PARALLEL_READONLY = new Set(['read', 'ls', 'grep', 'glob', 'search_sessions', 'memory_context', 'memory_search', 'memory_get', 'memory_recall']);
+// MCP 的只读动词按后缀认：list / inspect / status / stats / result / wait / validate_program。
+const PARALLEL_READONLY_SUFFIX = /__(list|inspect|status|stats|result|wait|validate_program)$/;
+
+export function isParallelReadOnly(name) {
+  if (typeof name !== 'string' || name === '') return false;
+  if (PARALLEL_READONLY.has(name)) return true;
+  if (!name.startsWith('mcp__')) return false;
+  return PARALLEL_READONLY_SUFFIX.test(name);
+}
 // 同类调用的防刷阀也关掉（2026-12-13）：用 Infinity 而不是删代码，
 // 哪天真要重新收紧，改这一个数就行。
 const TOOL_CONSECUTIVE_LIMIT = Infinity;
@@ -599,6 +614,8 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   const startedAt = Date.now();
   // 本轮从一开始就建累加器：历史压缩也算钱，压缩请求的 usage 也计进来。
   const turnUsage = newUsageTotal();
+  // 这个会话的运行中队列：服务器写、这里在回合边界取
+  const queuePath = queueFileOf(memberDir, sessionId);
   const planMode = mode === 'plan';
   emit({ type: 'status', phase: 'turn_start', turn: 1, at: startedAt, mode: planMode ? 'plan' : 'normal' });
   appendEvent(memberDir, sessionId, { type: 'turn/start', turn: 1, mode: planMode ? 'plan' : 'normal' });
@@ -657,6 +674,16 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
     emit({ type: 'status', phase: 'plan_mode', blockedTools: tools.length - availableTools.length });
   }
 
+  // 长任务交接：有记录就放进系统提示词（换模型、刷新、压缩之后仍能接上）。
+  const handoff = await readHandoff(memberDir, sessionId);
+  if (handoff) {
+    const text = renderHandoff(handoff);
+    if (text !== '') {
+      system += `${String.fromCharCode(10, 10)}## 任务交接（上次记的；标「未核实」的是推断）${String.fromCharCode(10)}${text}`;
+      emit({ type: 'status', phase: 'handoff_loaded', chars: text.length });
+    }
+  }
+
   const messages = [
     // 系统提示词为空时不要塞一条空 system 消息：多数服务会把它当真，白白占一个位置的解析成本。
     ...(typeof system === 'string' && system.trim() !== '' ? [{ role: 'system', content: system }] : []),
@@ -681,6 +708,48 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   if (memory !== null) hiddenTools.add('mcp__memory__memory_context');
   const chatTools = availableTools.filter((tool) => !hiddenTools.has(tool.name));
 
+  // 交接记录是内核自带工具：和会话绑定，不经 MCP，任何委员都可用（规划模式也不挡）。
+  const handoffTools = [
+    {
+      name: 'handoff_update',
+      description: '更新本会话的长任务交接：目标、验收、已核实事实、已完成、产物、失败、未决、下一步。默认追加去重，replace:true 才整段替换；只记结论与指针，不复制大段正文。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          goal: { type: 'string' },
+          status: { type: 'string' },
+          acceptance: { type: 'array', items: { type: 'string' } },
+          facts: { type: 'array', items: { type: 'object', properties: { text: { type: 'string' }, verified: { type: 'boolean' }, source: { type: 'string' } }, required: ['text'] } },
+          done: { type: 'array', items: { type: 'string' } },
+          files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, note: { type: 'string' }, runId: { type: 'string' } }, required: ['path'] } },
+          failures: { type: 'array', items: { type: 'string' } },
+          open: { type: 'array', items: { type: 'string' } },
+          next: { type: 'array', items: { type: 'string' } },
+          replace: { type: 'boolean' },
+        },
+      },
+      execute: async (args) => {
+        const current = (await readHandoff(memberDir, sessionId)) ?? emptyHandoff();
+        const merged = mergeHandoff(current, args ?? {});
+        await writeHandoff(memberDir, sessionId, merged);
+        emit({ type: 'handoff_updated', at: merged.updatedAt });
+        appendEvent(memberDir, sessionId, { type: 'handoff/update', fields: Object.keys(args ?? {}) });
+        return `已记下交接：${renderHandoff(merged)}`;
+      },
+    },
+    {
+      name: 'handoff_read',
+      description: '读本会话当前的交接记录（JSON）。每轮开头已经自动放进系统提示词，通常不用再调。',
+      parameters: { type: 'object', additionalProperties: false, properties: {} },
+      execute: async () => JSON.stringify((await readHandoff(memberDir, sessionId)) ?? emptyHandoff(), null, 2),
+    },
+  ];
+  for (const tool of handoffTools) {
+    if (!chatTools.some((item) => item.name === tool.name)) chatTools.push(tool);
+  }
+  system += `${String.fromCharCode(10, 10)}长任务（跨多轮、会换模型、中途要停）在阶段完成时用 handoff_update 记一笔：目标、验收、已核实事实（带来源）、已完成、产物路径、失败、未决、下一步；只记结论与指针，推断标 verified:false。`;
+
   let answer = '';
   let lastUsage = null;
   // 单独记「这一步」的 usage：有的提供方在后几个 chunk 里重复上报，
@@ -697,10 +766,32 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   // 必须给它们补一条错误结果，否则历史里会留下没有结果的 tool_calls，下一轮上游直接拒。
   let pendingToolCalls = new Set();
 
+  const drainSteering = async () => {
+    let items = [];
+    try {
+      items = await takeQueue(queuePath, 'steer');
+    } catch {
+      return 0;
+    }
+    if (items.length === 0) return 0;
+    for (const item of items) {
+      const message = { role: 'user', content: `（运行中追加的指令）${item.text}` };
+      messages.push(message);
+      appendHistory(memberDir, sessionId, [message]);
+    }
+    emit({ type: 'steer_applied', count: items.length, ids: items.map((item) => item.id), text: items.map((item) => item.text).join(String.fromCharCode(10)) });
+    appendEvent(memberDir, sessionId, { type: 'steer/applied', count: items.length, ids: items.map((item) => item.id) });
+    return items.length;
+  };
+
   try {
     const maxSteps = Number.isInteger(llm.maxSteps) && llm.maxSteps > 0 ? llm.maxSteps : DEFAULT_MAX_STEPS;
     for (step = 1; step <= maxSteps; step += 1) {
       if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
+      // 回合边界：吃「运行中追加的指令」。上一轮的工具结果都已回填，
+      // assistant(tool_calls) 与 tool 成对，这时插 user 消息不会打断配对。
+      // 放在请求前而不是流式途中：普通工具调用不假装能被打断。
+      await drainSteering();
       emit({ type: 'status', phase: 'step_start', turn: 1, step });
       const stepStartedAt = Date.now();
 
@@ -769,6 +860,28 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           messages.push(reply);
           appendHistory(memberDir, sessionId, [reply]);
         }
+        // 模型刚交回正文时，队列里可能还压着指令（用户在最后一步发的）：
+        // 先补指令/后续任务再收尾，不然这句话要等到下一轮才被看见。
+        const steersApplied = await drainSteering();
+        if (steersApplied > 0) {
+          // 刚补进来的指令还没被模型看见：先让它对这句回话，再考虑后续任务
+          answer = '';
+          step = 0;
+          continue;
+        }
+        const followups = await takeQueue(queuePath, 'followup').catch(() => []);
+        if (followups.length > 0) {
+          const [next, ...rest] = followups;
+          if (rest.length > 0) await appendQueueMany(queuePath, rest);
+          const message = { role: 'user', content: next.text };
+          messages.push(message);
+          appendHistory(memberDir, sessionId, [message]);
+          emit({ type: 'followup_started', id: next.id, text: next.text });
+          appendEvent(memberDir, sessionId, { type: 'followup/start', id: next.id });
+          answer = '';
+          step = 0; // 后续任务是新一轮，重新给足步数
+          continue;
+        }
         completed = true;
         break;
       }
@@ -804,14 +917,20 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         if (consecutiveSameTool > TOOL_CONSECUTIVE_LIMIT) {
           throw new Error(`TOOL_CONSECUTIVE:${call.function.name} 已经连续调用 ${consecutiveSameTool} 次，停下来先汇报进展或换个做法`);
         }
-        const args = parseArgs(call.function.arguments);
-        const toolStartedAt = Date.now();
+      }
+
+      // 把参数解析与「调用开始」事件先按模型给出的顺序做完；执行可以并行，结果回填必须按原顺序。
+      const toolCalls = assistantCalls.map((call) => ({ call, args: parseArgs(call.function.arguments) }));
+      for (const { call, args } of toolCalls) {
         emit({ type: 'tool_call', callId: call.id, tool: call.function.name, input: args });
         appendEvent(memberDir, sessionId, {
           type: 'tool/call', callId: call.id, tool: call.function.name,
           input: JSON.stringify(args).slice(0, 600),
         });
+      }
 
+      const executeToolCall = async ({ call, args }) => {
+        const toolStartedAt = Date.now();
         let resultText = '';
         let status = 'completed';
         const tool = chatTools.find((item) => item.name === call.function.name);
@@ -820,6 +939,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           resultText = `没有这个工具：${call.function.name}`;
         } else {
           try {
+            if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
             // remember 由委员级 MCP 提供，它自己不知道当前会话；这里补给来源会话。
             const toolArgs = tool.name.endsWith('__remember')
               ? { ...args, session_id: sessionId }
@@ -831,16 +951,35 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
             resultText = String(error?.message ?? error);
           }
         }
+        return { call, status, resultText, ms: Date.now() - toolStartedAt };
+      };
+
+      const finishToolCall = (outcome) => {
+        const { call, status, resultText, ms } = outcome;
         const clipped = clipResult(resultText);
-        emit({ type: 'tool_result', callId: call.id, status, result: clipped, ms: Date.now() - toolStartedAt, bytes: Buffer.byteLength(resultText, 'utf8') });
+        emit({ type: 'tool_result', callId: call.id, status, result: clipped, ms, bytes: Buffer.byteLength(resultText, 'utf8') });
         const toolMessage = { role: 'tool', tool_call_id: call.id, content: clipped };
         messages.push(toolMessage);
         appendHistory(memberDir, sessionId, [toolMessage]);
         pendingToolCalls.delete(call.id);
         appendEvent(memberDir, sessionId, {
           type: 'tool/result', callId: call.id, tool: call.function.name, status,
-          ms: Date.now() - toolStartedAt, bytes: Buffer.byteLength(resultText, 'utf8'),
+          ms, bytes: Buffer.byteLength(resultText, 'utf8'),
         });
+      };
+
+      // 整批都是可信只读才并行；只要有一条写/未知 MCP，就整批串行——读可能依赖刚写的东西。
+      // 安全属性只看本地白名单，不看外部 MCP 自报的 readOnlyHint。
+      if (toolCalls.length > 1 && toolCalls.every(({ call }) => isParallelReadOnly(call.function.name))) {
+        const outcomes = await Promise.allSettled(toolCalls.map((item) => executeToolCall(item)));
+        let abortError = null;
+        for (const outcome of outcomes) {
+          if (outcome.status === 'fulfilled') finishToolCall(outcome.value);
+          else if (abortError === null) abortError = outcome.reason;
+        }
+        if (abortError !== null) throw abortError;
+      } else {
+        for (const item of toolCalls) finishToolCall(await executeToolCall(item));
       }
     }
     if (!completed) {
@@ -873,9 +1012,11 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       usage: lastUsage ?? null,
       turnUsage: { ...turnUsage },
       answerChars: answer.length,
+      model: llm.model,
+      role: llm.role ?? null,
     });
   }
 
-  emit({ type: 'final', sessionId, reason: { kind: 'completed' }, text: answer, usage: lastUsage ?? undefined, turnUsage: { ...turnUsage }, durationMs: Date.now() - startedAt, firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null, mcpMs: active.stats?.mcpMs ?? null });
+  emit({ type: 'final', sessionId, reason: { kind: 'completed' }, model: llm.model, role: llm.role ?? null, text: answer, usage: lastUsage ?? undefined, turnUsage: { ...turnUsage }, durationMs: Date.now() - startedAt, firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null, mcpMs: active.stats?.mcpMs ?? null });
   return answer;
 }

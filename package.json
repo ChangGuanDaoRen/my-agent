@@ -7,6 +7,8 @@
   "scripts": {
     "start": "node server/index.mjs",
     "turn": "node run.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "benchmark": "node benchmarks/run.mjs",
+    "ui:check": "node scripts/ui-smoke.mjs"
   }
 }
