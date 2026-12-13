@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/assets/bundle.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>全局设置 · my-agent</title>
+</head>
+<body>
+<div class="settings-bar"><a class="crumb back" href="/">← 委员会控制台</a></div>
+<div class="settings">
+  <header class="settings-head">
+    <div>
+      <h1>全局设置</h1>
+      <div class="sub">模型目录、MCP 目录、技能库与运行日志。委员自己的设置在各自页面里。</div>
+    </div>
+    <div class="grow"></div>
+  </header>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="设置分区">
+    <a class="tab" role="tab" id="tab-model" data-tab="model" href="#model" aria-controls="body">模型</a>
+    <a class="tab" role="tab" id="tab-mcp" data-tab="mcp" href="#mcp" aria-controls="body">MCP</a>
+    <a class="tab" role="tab" id="tab-skills" data-tab="skills" href="#skills" aria-controls="body">技能</a>
+    <a class="tab" role="tab" id="tab-logs" data-tab="logs" href="#logs" aria-controls="body">运行日志</a>
+  </nav>
+  <div id="body" class="form" role="tabpanel" aria-labelledby="tab-model"></div>
+</div>
+<div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+<script type="module" src="/assets/settings.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+data/
+sessions/
+storages/
+logs/
+temp/
+node_modules/
+.env
+models.json
+models.json.bak-*
+.credentials.yaml
+.anonymous-user-id
+.my-workshop/

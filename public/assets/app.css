@@ -1,0 +1,119 @@
+/* ===================================================================
+   概览页（委员会控制台）专属布局
+   token 来自 shell.css，按钮/卡片等组件来自 ui.css。
+   本文件只管「版面」，不再定义颜色和控件。
+   =================================================================== */
+
+.overview { max-width: 1440px; margin: 0 auto; padding: 30px 28px 44px; }
+
+.overview-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 24px; }
+.overview-head h1 { font-size: 26px; line-height: 34px; margin: 0 0 4px; letter-spacing: -.2px; }
+.overview-head .sub { color: var(--ink-3); font-size: 13px; line-height: 20px; }
+.overview-head .grow { flex: 1; }
+
+/* 四格统计 */
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 26px; }
+.stat { background: var(--panel); border-radius: var(--r-lg); box-shadow: var(--shadow-card); padding: 16px 18px; }
+.stat .n { font-size: 28px; font-weight: 650; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.stat .l { font-size: 11px; color: var(--ink-3); margin-top: 3px; }
+.stat.accent .n { color: var(--blue); }
+
+.section-title { display: flex; align-items: baseline; gap: 10px; margin: 0 0 12px; }
+.section-title h2 { font-size: 15px; line-height: 24px; margin: 0; }
+.section-title .hint { margin: 0; }
+.section-title .grow { flex: 1; }
+
+/* 委员卡片 */
+.member-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); gap: 14px; }
+.member-card {
+  position: relative;
+  display: flex; flex-direction: column;   /* 内容纵向排，底部两行才能贴底对齐 */
+  background: var(--panel); border-radius: var(--r-lg);
+  box-shadow: var(--shadow-card);
+  padding: 16px 18px 14px;
+  cursor: pointer;
+  transition: box-shadow .14s, transform .1s;
+}
+/* 没有简介的委员也要占住这一行，否则整张卡会矮一截、两行文字往上跑 */
+.member-card .meta.tagline { min-height: 16px; }
+/* 会话 / 最近 这两行推到卡片底部：不管有没有简介，三张卡的行都在同一水平线上 */
+.member-card .card-rows { margin-top: auto; }
+.member-card:hover { transform: translateY(-1px); box-shadow: 0 0 0 .5px var(--hair-3), 0 6px 22px rgba(31, 30, 27, .09); }
+.member-card .top { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.member-card .name { font-weight: 650; font-size: 15px; line-height: 22px; }
+.member-card .meta { color: var(--ink-3); font-size: 11.5px; line-height: 16px; margin-top: 2px; }
+.member-card .meta.tagline { color: var(--ink-2); }
+/* 左右两列按基线对齐：中英文的字体回退不同，默认的 stretch 会让右边偏上 1-2px */
+.member-card .row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 11.5px; line-height: 16px; color: var(--ink-3); margin-top: 8px; }
+.member-card .row > span { line-height: 16px; }
+.member-card .row > span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.member-card .row b { color: var(--ink); font-weight: 550; }
+.new-card {
+  display: flex; align-items: center; justify-content: center;
+  min-height: 138px; border: 1px dashed var(--hair-3);
+  border-radius: var(--r-lg);
+  background: transparent; color: var(--ink-3); font-size: 13px;
+  cursor: pointer; transition: color .12s, border-color .12s, background-color .12s;
+}
+.new-card:hover { color: var(--ink); border-color: var(--ink-4); background: rgba(255, 255, 255, .4); }
+
+/* 最近活动（跨委员会话流） */
+.feed { background: var(--panel); border-radius: var(--r-lg); box-shadow: var(--shadow-card); overflow: hidden; }
+.feed-item {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 16px; cursor: pointer;
+  border-bottom: 1px solid var(--hair-2);
+}
+.feed-item:last-child { border-bottom: 0; }
+.feed-item:hover { background: var(--hover); }
+.feed-item .who { flex: none; width: 92px; color: var(--ink-2); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feed-item .what { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feed-item .when { flex: none; color: var(--ink-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+
+/* 运行状态 */
+.runtime { background: var(--panel); border-radius: var(--r-lg); box-shadow: var(--shadow-card); padding: 16px 18px; }
+.runtime-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.runtime-item .k { font-size: 10px; color: var(--ink-3); letter-spacing: .06em; }
+.runtime-item .v { font-size: 13px; margin-top: 2px; }
+.note-box {
+  margin-top: 12px; padding: 10px 12px;
+  border-radius: var(--r-sm); background: var(--sidebar-fill);
+  color: var(--ink-3); font-size: 11.5px; line-height: 17px;
+}
+
+@media (max-width: 860px) {
+  .stats, .runtime-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .overview { padding: 14px 12px 28px; }
+  .overview-head { flex-wrap: wrap; }
+  .overview-head h1 { font-size: 22px; line-height: 30px; }
+  .stats { gap: 10px; }
+  .stat { padding: 12px 14px; }
+  .stat .n { font-size: 22px; }
+  .member-grid { grid-template-columns: 1fr; }
+  .feed-item .who { width: 68px; }
+}
+
+
+/* 概览页：手机上小按钮提到可点的尺寸 */
+@media (max-width: 560px) {
+  .member-card .card-actions .btn { height: 32px; padding: 0 12px; font-size: 12.5px; }
+  .overview-head .btn { min-height: 36px; }
+  /* 手机没有 hover：销毁也常显 */
+  .card-del { opacity: 1; }
+}
+
+/* ---------------- 2026-12-12：首页跨会话搜索 ---------------- */
+.search-box { margin: 0 0 18px; }
+.search-box input { width: 100%; height: 40px; padding: 0 14px; border: 0.5px solid var(--hair-3); border-radius: 12px; background: var(--panel); font: inherit; font-size: 14px; color: var(--ink); }
+.search-box input:focus { outline: 2px solid var(--blue); outline-offset: 1px; }
+.search-hits { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow: auto; }
+.search-hit { padding: 8px 12px; border-radius: 10px; background: var(--panel); border: 0.5px solid var(--hair); cursor: pointer; font-size: 13px; }
+.search-hit:hover { background: var(--hover); }
+.search-hit .t { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-hit .s { color: var(--ink-3); font-size: 12px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 560px) { .search-box { margin-bottom: 12px; } }
+
+/* 设置页：标题与批量按钮同一行 */
+.sect-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

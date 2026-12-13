@@ -1,0 +1,22 @@
+{
+  "_说明": "复制成 models.json 再改。这份文件是唯一模型目录；密钥不写在这里，用 keyEnv 指到环境变量或密钥库。",
+  "default": { "provider": "openai", "model": "gpt-4o-mini" },
+  "providers": {
+    "openai": {
+      "displayName": "OpenAI",
+      "baseURL": "https://api.openai.com/v1",
+      "keyEnv": "OPENAI_API_KEY",
+      "models": [
+        { "id": "gpt-4o-mini", "contextWindow": 128000, "maxOutput": 8192, "reasoning": false, "vision": true }
+      ]
+    },
+    "local": {
+      "displayName": "本地服务（OpenAI 兼容）",
+      "baseURL": "http://127.0.0.1:8080/v1",
+      "keyEnv": "LOCAL_API_KEY",
+      "models": [
+        { "id": "local-model", "contextWindow": 32000, "maxOutput": 4096, "reasoning": false, "vision": false }
+      ]
+    }
+  }
+}

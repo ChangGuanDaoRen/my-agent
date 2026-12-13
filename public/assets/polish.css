@@ -1,0 +1,240 @@
+/* ===================================================================
+   界面打磨（2026-12-12）：只调观感——过渡、光效、状态点、气泡、侧栏行。
+   不改布局数值（尺寸在 shell.css 里），不新增颜色 token。
+   加载顺序在 shell.css / ui.css / app.css 之后，同名属性以后写的为准。
+   =================================================================== */
+
+/* 统一过渡：按钮不再「啪」一下变色 */
+.pill, .send, .attach, .side-item, .side-new, .crumb, .select, .step > summary {
+  transition: background-color .14s ease, color .14s ease,
+              box-shadow .14s ease, transform .12s ease, opacity .14s ease;
+}
+
+/* 输入卡：聚焦时一圈柔和的砖红描边，像纸被灯照亮，不是硬边框 */
+.ccard { transition: box-shadow .18s ease; }
+.ccard:focus-within {
+  box-shadow:
+    0 0 0 0.5px var(--hair-3),
+    0 0 0 3px rgba(161, 68, 39, 0.10),
+    0 10px 28px rgba(31, 30, 27, 0.07);
+}
+.ccard textarea { font-size: 15px; line-height: 25px; }
+
+/* 顶部条：半透明毛玻璃，滚动内容从底下穿过去时更干净 */
+.head {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+/* 运行状态点：呼吸而不是静止的红点 */
+@keyframes status-breathe {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(161, 68, 39, 0.35); }
+  50% { box-shadow: 0 0 0 5px rgba(161, 68, 39, 0); }
+}
+.status.run .d { animation: status-breathe 1.9s ease-out infinite; }
+.status { font-variant-numeric: tabular-nums; }
+
+/* 发送键：悬停上浮+阴影，按下回落；禁用时不带影子 */
+.send { box-shadow: 0 1px 2px rgba(161, 68, 39, 0.18); }
+.send:hover:not(:disabled) {
+  background: #8f3a20;
+  box-shadow: 0 4px 12px rgba(161, 68, 39, 0.28);
+  transform: translateY(-1px);
+}
+.send:active:not(:disabled) { transform: translateY(0); box-shadow: 0 1px 2px rgba(161, 68, 39, 0.18); }
+.send:disabled { box-shadow: none; }
+
+/* 计划开关：关着是透明的，开着才有边界，一眼能区分 */
+.plan-toggle { border: 0.5px solid transparent; }
+.plan-toggle.on { border-color: rgba(161, 68, 39, 0.28); }
+
+/* 思考档位挪到左侧后不再需要右边距，靠 .cbar 的 gap 排开 */
+.effort-pill { margin-right: 0; }
+
+/* 用户气泡：暖纸渐变 + 一圈极细内描边，比纯色更有层次 */
+.u-bubble {
+  background: linear-gradient(180deg, #f2ede1, #e9e5d6);
+  box-shadow:
+    0 1px 2px rgba(31, 30, 27, 0.05),
+    inset 0 0 0 0.5px rgba(197, 191, 171, 0.7);
+}
+
+/* 侧栏会话行：圆角块，选中行轻微浮起（原来的左侧色条保留） */
+.side-item { border-radius: 10px; }
+.side-item:hover { background: rgba(255, 255, 255, 0.45); }
+.side-item.on {
+  background: rgba(255, 255, 255, 0.6);
+  box-shadow: inset 2px 0 0 var(--blue), 0 1px 2px rgba(31, 30, 27, 0.06);
+}
+
+/* 工具步骤：悬停整行有底色，展开时更清楚是哪一条 */
+.step > summary { border-radius: 9px; }
+.step[open] > summary { background: var(--hover); }
+
+/* 空状态与占位文字：比正文淡一档，不抢视线 */
+.empty-note { color: var(--ink-3); }
+.ccard textarea::placeholder { color: var(--ink-4); }
+
+/* 移动端：保留原布局，只把过渡关掉（触屏上动画反而拖慢手感） */
+@media (max-width: 760px) {
+  .send:hover:not(:disabled) { transform: none; box-shadow: 0 1px 2px rgba(161, 68, 39, 0.18); }
+  .head { backdrop-filter: none; -webkit-backdrop-filter: none; background: var(--panel); }
+}
+
+/* ===================================================================
+   2026-12-12 委员长四条：一、按钮边框  四、头部三行实时区
+   =================================================================== */
+
+/* 一、按钮没有边框，看着像悬空文字。
+   根因：这些控件的 border 在 shell.css 里被显式写成 0（为了去掉浏览器默认框），
+   背景又透明，所以边界全靠文字本身。这里补一圈 0.5px 内阴影当描边：
+   不占布局、不改原来的 border 值，hover 时换深一档。
+   刻意不补 .send（已有砖红底）和 .step > summary（过程行不该有框）。 */
+.pill, .select, .attach, .side-new, .crumb, .side-item {
+  box-shadow: inset 0 0 0 0.5px var(--hair-2);
+}
+.pill:hover, .select:hover, .attach:hover, .side-new:hover, .crumb:hover {
+  box-shadow: inset 0 0 0 0.5px var(--hair-3);
+}
+/* 选中行要三样并存：左侧蓝条 + 描边 + 投影。单独一条规则写全，
+   否则会被上面那条 .side-item 的描边规则或本文件 69 行那段互相吃掉。 */
+.side-item.on,
+.side-item.on:hover {
+  box-shadow:
+    inset 2px 0 0 var(--blue),
+    inset 0 0 0 0.5px var(--hair-2),
+    0 1px 2px rgba(31, 30, 27, 0.06);
+}
+
+/* 四、实时区从头部搬出来，挂在 header 下方（2026-12-13 委员长要求）：
+   头部只留「名字 / 会话标题 + ☰ + 设置」，右上角不再有状态点；
+   下面这条 .live 常驻，从上到下是：工具流水（滚动）→ 思考（可展开）→ 两行状态。
+   两行＝状态（在干什么、本轮已用多久）、动作（正在跑/刚跑完的工具）。
+   用量只在输入卡下方 .cusage 一处（2026-12-13 去重）。
+   全部由已有事件驱动，不额外发请求；读数存在 liveState 里，重画头部不会丢。 */
+#head { flex-wrap: nowrap; }
+.live {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 28px 8px 20px;
+  border-bottom: var(--hairline) solid var(--hair);
+  background: var(--panel);
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+}
+/* 实时区现在常驻（旁白三行固定视口），不再需要 :empty / .off 两条隐身规则。 */
+
+/* 工具流水：最多露三行，多了自己滚；只在运行时出现，空闲时不留白条 */
+.live-tools { display: none; max-height: 51px; overflow-y: auto; scrollbar-gutter: stable; }
+.live-tools.on { display: block; }
+.live-tools .trow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 17px;
+  color: var(--ink-3);
+}
+.live-tools .dot { flex: none; width: 5px; height: 5px; border-radius: 50%; background: var(--ink-4); }
+.live-tools .name { flex: none; color: var(--ink-2); }
+.live-tools .arg {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "SimSun", "宋体", serif;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.live-tools .tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--chip-on);
+  color: var(--ink-2);
+  font-size: 10.5px;
+  line-height: 15px;
+}
+.live-tools .tag.bad { background: #fdeaea; color: #b42318; }
+
+/* 两行：状态 / 动作 → 2026-12-13 取消：旁白（说人话）替代了状态行，
+   只留「提示行」装异常与阶段性信息。 */
+.live-note { display: none; }
+.live-note.on { display: block; }
+.live-note.bad { color: #b3341f; }
+
+/* 旁白：三行固定视口，常驻（2026-12-13 委员长指正）。
+   pi 的说话插件就是顶上一条固定三行白条：文字写进去往下走，窗口高度不变，
+   所以版式不随「有话说/没话说」上下跳。我们照这个做：高度写死 3 行，溢出自己裁，
+   新句子入场时滚到最底（JS 里做，见 paintLivePanel）。 */
+.live-say {
+  height: calc(3 * 21px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 21px;
+  scrollbar-gutter: stable;
+}
+
+/* 对话框之下那行用量：会话累计 + 缓存命中 + 上下文占用 + 本轮，照 pi 的读法写。
+   2026-12-13 委员长要求：字号加大、信息多一点、在这片区域居中。
+   居中而不是右对齐——它现在是这页唯一的基础读数，不是脚注。 */
+/* 对话框之下那行用量（2026-12-13 委员长指正）：
+   左对齐到输入卡的左端（同一个 max-width + margin auto，不留额外内边距），
+   竖直方向在卡下那块留白里居中；信息全部显示，不截断——宁可折到第二行。 */
+.cusage {
+  max-width: calc(var(--content) + 32px);
+  margin: 0 auto;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  color: var(--ink-3);
+  font-size: 14px;
+  line-height: 20px;
+  letter-spacing: 0.2px;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+  /* 固定一行（用户 2026-12-13）：不折行，真放不下时末尾省略。 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  user-select: text;
+}
+.cusage.on { color: var(--ink-2); }
+
+/* 二、还有几个按钮没框：菜单键与消息下面的「复制/重跑」。
+   和 2026-12-12 那段同一套做法——补 0.5px 内阴影当描边，不占布局。 */
+.menu-btn, .a-copy { box-shadow: inset 0 0 0 0.5px var(--hair-2); }
+.menu-btn:hover, .a-copy:hover { box-shadow: inset 0 0 0 0.5px var(--hair-3); }
+
+/* 过程区：工具多了只在这里滚，不把正文顶走；思考在它最后（见 stepsBlock）。 */
+.steps { max-height: 240px; overflow-y: auto; scrollbar-gutter: stable; }
+
+@media (max-width: 760px) {
+  .live { padding: 6px 16px 8px 14px; font-size: 11.5px; line-height: 16px; }
+  /* 手机上一屏太金贵：工具流水收起来，旁白与提示保留 */
+  .live-tools { display: none !important; }
+  .cusage { min-height: 40px; font-size: 12.5px; line-height: 18px; }
+  .steps { max-height: 168px; }
+}
+
+/* ===================================================================
+   2026-12-13 用户令：屏幕上显示出来的字都能选中、复制。
+   全站放开选中；唯一例外是拖动分栏那一刻（.frame.dragging .side，
+   选中会跟拖动抢手势），那条选择器权重更高，照样生效。
+   =================================================================== */
+* { -webkit-user-select: text; user-select: text; }
+::selection { background: #f2ddcd; color: var(--ink); }

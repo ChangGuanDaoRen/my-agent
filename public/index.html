@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/assets/bundle.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>委员会控制台 · my-agent</title>
+</head>
+<body>
+<div class="overview">
+  <div class="overview-head">
+    <div>
+      <h1>委员会控制台</h1>
+      <div class="sub">委员长，这里是所有 agent 的总览。点委员方框进入单独的委员页面。</div>
+    </div>
+    <div class="grow"></div>
+    <a class="btn ghost" href="/settings" style="text-decoration:none">全局设置</a>
+    <button class="btn ghost" id="refresh">刷新</button>
+    <button class="btn primary" id="newMember">＋ 新建委员</button>
+  </div>
+
+  <div class="stats" id="stats"></div>
+
+  <div class="search-box">
+    <input id="search" type="search" placeholder="搜所有委员的会话（标题和正文）" autocomplete="off" aria-label="搜索所有委员的会话">
+    <div class="search-hits hidden" id="searchHits"></div>
+  </div>
+
+  <div class="section-title"><h2>委员</h2><span class="hint" id="memberHint"></span></div>
+  <div class="member-grid" id="members"></div>
+
+  <div class="section-title" style="margin-top:28px"><h2>最近活动</h2><span class="hint">所有委员的会话，点一条直接进去</span></div>
+  <div class="feed" id="feed"></div>
+
+  <div class="section-title" style="margin-top:28px"><h2>运行状态</h2><span class="hint">面板与所有会话的简要状态</span></div>
+  <div class="runtime" id="runtime"></div>
+</div>
+
+<div class="modal hidden" id="modal">
+  <div class="modal-box form">
+    <h3>新建委员</h3>
+    <p class="hint">中央委员写 C:/agent；特派委员需要指定已存在的工作区。</p>
+    <label>名字</label><input id="mName" placeholder="例如 委员C">
+    <label>一句话简介（可选，显示在卡片和侧栏）</label><input id="mTagline" placeholder="例如 审稿 · 查文献" maxlength="60">
+    <label>类型</label><select id="mKind"><option value="central">中央委员</option><option value="dispatched">特派委员</option></select>
+    <div id="mWorkspaceRow" style="display:none"><label>工作区</label><input id="mWorkspace" placeholder="C:\projects\A"></div>
+    <label>模型</label><select id="mModel"></select>
+    <div class="row"><button class="btn" id="mCancel">取消</button><button class="btn primary" id="mCreate">创建</button></div>
+  </div>
+</div>
+<div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+<script type="module" src="/assets/overview.js"></script>
+</body>
+</html>

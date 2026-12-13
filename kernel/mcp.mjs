@@ -1,0 +1,251 @@
+// 我们自己的 MCP 客户端：起一个 stdio 子进程，按换行分帧的 JSON-RPC 说话。
+// 只实现 agent 需要的四个动作：initialize、tools/list、tools/call、关闭。
+// 不引第三方库。
+//
+// 2026-12-12 A档改造：
+//   1. 断线自动重连（指数退避 500ms 起，最多 3 次），重连后重新 initialize；
+//   2. 超时分级：initialize/tools/list 默认 20s，tools/call 默认 120s，可按 server 覆盖；
+//   3. 工具结果超过 100KB 落盘 temp/mcp-results/，上下文里只留头尾与文件路径；
+//   4. 关闭、超时、服务器错误都带 server 名，便于定位是哪个 MCP 挂了。
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import pathMod from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const PROTOCOL = '2024-11-05';
+// 0 = 不设超时（2026-12-13 用户令「不要加限制」）。等一个慢服务器是正常的；
+// 真卡住了由人来停这一轮，不由定时器替人做决定。
+const DEFAULT_LIST_TIMEOUT = 0;
+const DEFAULT_CALL_TIMEOUT = 0;
+const RECONNECT_BASE_MS = 500;
+const RECONNECT_MAX = 3;
+const RESULT_LIMIT_BYTES = 100 * 1024;
+const ROOT_DIR = pathMod.dirname(pathMod.dirname(fileURLToPath(import.meta.url)));
+const RESULT_DIR = pathMod.join(ROOT_DIR, 'temp', 'mcp-results');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 按 UTF-8 边界裁一段文本：头部约 85%，尾部约 15%。 */
+function clipToBytes(text, limitBytes) {
+  const buf = Buffer.from(String(text ?? ''), 'utf8');
+  if (buf.length <= limitBytes) return { text: String(text ?? ''), clipped: false, bytes: buf.length };
+  const headBytes = Math.floor(limitBytes * 0.85);
+  const tailBytes = limitBytes - headBytes;
+  // toString 遇到被切开的半个字符会出 U+FFFD，去掉首尾那个就行。
+  const head = buf.subarray(0, headBytes).toString('utf8').replace(/\uFFFD+$/, '');
+  const tail = buf.subarray(buf.length - tailBytes).toString('utf8').replace(/^\uFFFD+/, '');
+  return { text: `${head}\n\n…（中间省略 ${buf.length - Buffer.byteLength(head) - Buffer.byteLength(tail)} 字节）…\n\n${tail}`, clipped: true, bytes: buf.length };
+}
+
+/**
+ * 一个 MCP 服务器连接。
+ * spec: { serverName, command, args, env, cwd, timeoutMs?, listTimeoutMs? }
+ */
+export function connect(spec, options = {}) {
+  const callTimeout = Number(spec.timeoutMs) || Number(options.timeoutMs) || DEFAULT_CALL_TIMEOUT;
+  const listTimeout = Number(spec.listTimeoutMs) || Number(options.listTimeoutMs) || DEFAULT_LIST_TIMEOUT;
+
+  let child = null;
+  let rl = null;
+  let nextId = 1;
+  const pending = new Map();
+  let stderrTail = '';
+  let closed = true;
+  let manualClose = false;
+  let attempts = 0;
+  let connecting = null;
+
+  const failAll = (error) => {
+    for (const [, waiter] of pending) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    pending.clear();
+  };
+
+  function spawnChild() {
+    child = spawn(spec.command, spec.args ?? [], {
+      cwd: spec.cwd,
+      env: { ...process.env, ...(spec.env ?? {}) },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    closed = false;
+    stderrTail = '';
+
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      stderrTail = (stderrTail + chunk).slice(-4000);
+    });
+
+    child.on('close', (code) => {
+      closed = true;
+      if (manualClose) return;
+      failAll(new Error(`MCP_CLOSED:${spec.serverName}:${code ?? 'signal'} ${stderrTail.split(String.fromCharCode(10)).slice(-2).join(' ')}`));
+    });
+    child.on('error', (error) => {
+      closed = true;
+      failAll(new Error(`MCP_SPAWN_FAILED:${spec.serverName}:${error.message}`));
+    });
+
+    rl = readline.createInterface({ input: child.stdout });
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      let message;
+      try { message = JSON.parse(line); } catch { return; }
+      if (message.id === undefined) return; // 通知：本版不需要
+      const waiter = pending.get(message.id);
+      if (!waiter) return;
+      pending.delete(message.id);
+      clearTimeout(waiter.timer);
+      if (message.error) waiter.reject(new Error(`MCP_ERROR:${spec.serverName}:${message.error.message ?? 'unknown'}`));
+      else waiter.resolve(message.result);
+    });
+  }
+
+  // 2026-12-12：加 signal。点「停止」时原来只掐了模型请求，卡在工具里的调用要等满
+  // callTimeout（120s）才回来，页面看着像停不掉。现在 abort 会清定时器、从 pending 里
+  // 摘掉这条请求，并给服务器发一条标准取消通知（notifications/cancelled）。
+  function requestRaw(method, params, timeoutMs, signal) {
+    return new Promise((resolve, reject) => {
+      if (closed) { reject(new Error(`MCP_CLOSED:${spec.serverName}`)); return; }
+      if (signal?.aborted) {
+        reject(Object.assign(new Error(`MCP_ABORTED:${spec.serverName}:${method}`), { name: 'AbortError' }));
+        return;
+      }
+      const id = nextId++;
+      const cleanup = () => {
+        clearTimeout(timer);
+        pending.delete(id);
+        signal?.removeEventListener?.('abort', onAbort);
+      };
+      const timer = timeoutMs > 0 ? setTimeout(() => {
+        cleanup();
+        reject(new Error(`MCP_TIMEOUT:${spec.serverName}:${method}:${timeoutMs}ms`));
+      }, timeoutMs) : null;
+      const onAbort = () => {
+        cleanup();
+        try {
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'client aborted' } })}${String.fromCharCode(10)}`);
+        } catch { /* 进程已经退出，通知发不出去也不影响本端立刻收手 */ }
+        reject(Object.assign(new Error(`MCP_ABORTED:${spec.serverName}:${method}`), { name: 'AbortError' }));
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      // 正常回包时也要摘掉 abort 监听：否则这一轮的 signal 上会一直挂着监听，
+      // 之后真 abort 时会多发出一次无关的 cancelled 通知。
+      pending.set(id, {
+        resolve: (value) => { cleanup(); resolve(value); },
+        reject: (error) => { cleanup(); reject(error); },
+        timer,
+      });
+      try {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}${String.fromCharCode(10)}`);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    });
+  }
+
+  async function initialize() {
+    await requestRaw('initialize', {
+      protocolVersion: PROTOCOL,
+      capabilities: {},
+      clientInfo: { name: 'my-agent', version: '0.2.0' },
+    }, listTimeout);
+    try {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}${String.fromCharCode(10)}`);
+    } catch { /* 通知发不出去不影响后续请求 */ }
+  }
+
+  /** 断线后重连；单飞，避免并发请求各起一个进程。 */
+  async function ensureOpen() {
+    if (!closed) return;
+    if (manualClose) throw new Error(`MCP_CLOSED:${spec.serverName}:manual`);
+    if (connecting) return connecting;
+    if (attempts >= RECONNECT_MAX) throw new Error(`MCP_UNAVAILABLE:${spec.serverName}（重连 ${RECONNECT_MAX} 次仍失败）`);
+
+    connecting = (async () => {
+      let lastError = null;
+      while (attempts < RECONNECT_MAX) {
+        const wait = RECONNECT_BASE_MS * 2 ** attempts;
+        attempts += 1;
+        await sleep(wait);
+        try {
+          spawnChild();
+          await initialize();
+          attempts = 0;
+          return;
+        } catch (error) {
+          lastError = error;
+          try { child?.kill(); } catch { /* 已经退出 */ }
+          closed = true;
+        }
+      }
+      throw new Error(`MCP_RECONNECT_FAILED:${spec.serverName}:${lastError?.message ?? 'unknown'}`);
+    })().finally(() => {
+      connecting = null;
+    });
+    return connecting;
+  }
+
+  async function request(method, params, timeoutMs, signal) {
+    if (signal?.aborted) throw Object.assign(new Error(`MCP_ABORTED:${spec.serverName}:${method}`), { name: 'AbortError' });
+    await ensureOpen();
+    return requestRaw(method, params, timeoutMs, signal);
+  }
+
+  const session = {
+    name: spec.serverName,
+    async start() {
+      spawnChild();
+      try {
+        await initialize();
+        const list = await requestRaw('tools/list', {}, listTimeout);
+        return list.tools ?? [];
+      } catch (error) {
+        // initialize 超时/失败时子进程还活着；不关会留一个连不上的服务器进程。
+        session.close();
+        throw error;
+      }
+    },
+    async call(toolName, args, signal) {
+      return request('tools/call', { name: toolName, arguments: args ?? {} }, callTimeout, signal);
+    },
+    close() {
+      manualClose = true;
+      closed = true;
+      try { rl?.close(); } catch { /* 已经关了 */ }
+      try { child?.stdin.end(); } catch { /* 进程可能已退出 */ }
+      try { child?.kill(); } catch { /* 同上 */ }
+      failAll(new Error(`MCP_CLOSED:${spec.serverName}:manual`));
+    },
+  };
+
+  return session;
+}
+
+/** 从 tools/call 的返回里取出文本内容；失败时抛错，让上层看到原因。 */
+export async function textOf(result, options = {}) {
+  const parts = Array.isArray(result?.content) ? result.content : [];
+  const text = parts.filter((part) => part?.type === 'text').map((part) => part.text).join(String.fromCharCode(10));
+  if (result?.isError) throw new Error(`MCP_TOOL_ERROR:${String(text).slice(0, 500)}`);
+
+  const clipped = clipToBytes(text, RESULT_LIMIT_BYTES);
+  if (!clipped.clipped) return text;
+
+  // 超过上限就落盘全文；写不进去也不能让这次调用失败。
+  const name = `${options.serverName ?? 'mcp'}-${options.toolName ?? 'result'}-${Date.now().toString(36)}.txt`
+    .replace(/[^A-Za-z0-9._-]/g, '_');
+  const file = pathMod.join(RESULT_DIR, name);
+  let note = '';
+  try {
+    await fs.mkdir(RESULT_DIR, { recursive: true });
+    await fs.writeFile(file, text, 'utf8');
+    note = `（完整结果 ${clipped.bytes} 字节，全文在 ${file}；需要时用 read 分段读）`;
+  } catch (error) {
+    note = `（完整结果 ${clipped.bytes} 字节，落盘失败：${error?.message ?? error}）`;
+  }
+  return `${clipped.text}\n\n${note}`;
+}

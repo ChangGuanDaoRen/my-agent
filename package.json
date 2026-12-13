@@ -1,0 +1,12 @@
+{
+  "name": "my-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "本地面板 + 委员服务：每个委员独立人格、记忆、模型与 MCP",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "turn": "node run.mjs",
+    "test": "node --test"
+  }
+}

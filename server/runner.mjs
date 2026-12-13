@@ -1,0 +1,509 @@
+// 委员每轮的执行：
+//   常驻路：一个委员一个 kernel/main.mjs --serve 进程，多轮复用（省掉每轮 1.6 秒冷启动）；
+//   一次性路：进程起不来时退回「起一个、跑一轮、退出」，行为与之前一致。
+// 两条路的事件形状、transcript 写法完全相同。
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import {
+  ROOT, memberDir, loadMember, saveMember, now, appendTranscript, suggestTitle,
+} from './store.mjs';
+import { running, children } from './runtime.mjs';
+import { poke } from './events.mjs';
+import { createNarrator, takeNarration } from './narrate.mjs';
+
+const IDLE_MS = 30 * 60 * 1000; // 常驻进程空闲多久回收（不丢活：会话状态在盘上）
+// 单轮不再设时长上限（2026-12-13 用户令「不要加限制」）：原来 4 小时，跑久了会被硬砍。
+// 设 0 表示不装定时器，停不停由人决定。
+const HOST_TIMEOUT_MS = 0;
+
+const hosts = new Map(); // memberId → host
+
+function memberEnv(member) {
+  return {
+    ...process.env,
+    MY_AGENT_HOME: ROOT,
+    MY_AGENT_MEMBER_DIR: memberDir(member.id),
+  };
+}
+
+// 会话记录自己的进程目录；进程目录变了，历史消息仍保留（内核自己存消息）。
+function prepareSession(member, session) {
+  const cwd = member.cwd ?? member.workspace;
+  session.cwd = cwd;
+  return cwd;
+}
+
+function errorOf(stderr, fallback) {
+  const lines = String(stderr ?? '').split(String.fromCharCode(10)).filter((line) => line.trim());
+  const real = lines.filter((line) => !line.trim().startsWith('[mcp-server]'));
+  return [...lines.filter((line) => line.trim().startsWith('[mcp-server]')), ...real].slice(-12).join(String.fromCharCode(10)) || fallback;
+}
+
+function collectSteps(events) {
+  const steps = [];
+  let thinking = '';
+  for (const event of events) {
+    if (event.type === 'thinking' && typeof event.text === 'string') { thinking += event.text; continue; }
+    if (event.type === 'tool_call') steps.push({ kind: 'call', callId: event.callId, tool: event.tool, input: event.input });
+    else if (event.type === 'tool_result') steps.push({ kind: 'result', callId: event.callId, status: event.status, result: String(event.result ?? '') });
+  }
+  if (thinking.trim()) steps.unshift({ kind: 'thinking', text: thinking });
+  return steps;
+}
+
+/** 把常见的底层错误翻成一句人话；原始信息保留在 rawError 里，方便排障。 */
+function friendlyError(error) {
+  if (!error) return null;
+  const raw = String(error);
+  if (/LLM_HTTP_503|rate_limiter|Admission temporarily paused/i.test(raw)) {
+    return '模型服务在排队（503），等一会儿再发一次；不用重复点。';
+  }
+  if (/LLM_HTTP_5\d\d/.test(raw)) {
+    return `模型服务出错（5xx），稍后再试；持续出现就查服务日志。原始信息：${raw}`;
+  }
+  if (/LLM_HTTP_400/.test(raw)) {
+    return `模型拒绝了这次请求（400），可能是上下文太长或参数不支持。原始信息：${raw}`;
+  }
+  if (/LLM_HTTP_401|LLM_HTTP_403|unauthorized|invalid api key/i.test(raw)) {
+    return '模型密钥被拒（401/403），去设置页检查密钥。';
+  }
+  if (/LLM_HTTP_429|too many requests/i.test(raw)) {
+    return '模型服务限流（429），等一会儿再发一次。';
+  }
+  if (/HOST_CLOSED|HOST_SPAWN_FAILED/.test(raw)) {
+    return `内核进程异常退出；面板会重起，连续出现就查日志。原始信息：${raw}`;
+  }
+  if (/MCP_UNAVAILABLE|MCP_RECONNECT_FAILED|MCP_SPAWN_FAILED/.test(raw)) {
+    return `MCP 服务连不上，检查它是否还在运行。原始信息：${raw}`;
+  }
+  if (/MCP_TIMEOUT/.test(raw)) {
+    return `MCP 调用超时，可能是那个服务卡住了。原始信息：${raw}`;
+  }
+  if (/STEP_LIMIT/.test(raw)) {
+    return `这一轮跑满了步数还没交回正文，已经停下；把任务拆小，或让它先汇报当前进展。原始信息：${raw}`;
+  }
+  if (/TOOL_REPEAT|TOOL_CONSECUTIVE/.test(raw)) {
+    return `模型在重复调同一个工具，已经停下；换个说法，或让它先总结再继续。原始信息：${raw}`;
+  }
+  if (/LLM_NETWORK|fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(raw)) {
+    return `连不上模型服务，检查网络、代理或服务是否在跑。原始信息：${raw}`;
+  }
+  // 与「已停止」区分开：这条是模型自己不出字了，不是点停止键的结果。
+  if (/LLM_TIMEOUT/.test(raw)) {
+    return `模型长时间没回任何数据，这一轮自己断了（不是按了停止）；多半是服务卡住或网络断了，确认后重试。原始信息：${raw}`;
+  }
+  if (/LLM_NO_BASE_URL|MODEL_PROVIDER_UNKNOWN|MODEL_KEY_MISSING/.test(raw)) {
+    return `模型配置不完整，去全局设置或委员页检查 provider、model 与密钥。原始信息：${raw}`;
+  }
+  if (/EMPTY_PROMPT/.test(raw)) return '消息是空的，写点内容再发。';
+  return raw;
+}
+
+// 一轮结束时不要拿开头读到的 member 整份覆盖：用户可能在中途改了模型、MCP、名字或车间。
+// 只把这一轮的会话字段写回最新读到的 member.json。
+function saveTurnState(member, session) {
+  session.updatedAt = now();
+  session.unread = true;
+  try {
+    const fresh = loadMember(member.id);
+    const target = (fresh.sessions ?? []).find((item) => item.id === session.id);
+    if (target) {
+      target.title = session.title;
+      target.updatedAt = session.updatedAt;
+      target.unread = true;
+    }
+    fresh.lastActiveAt = now();
+    member.lastActiveAt = fresh.lastActiveAt;
+    saveMember(fresh);
+  } catch {
+    // 委员已被删掉或配置读不出时，不要用旧对象把它写回来。
+  }
+}
+
+// 一轮开始时就把用户消息落盘：中途断线、面板重启、进程被杀都不会丢。
+// 2026-12-12：之前只在轮次结束时成对写入 user+assistant，面板一重启，用户刚发的消息就没了。
+function beginTurn(member, session, text, attachments) {
+  const entry = { role: 'user', text };
+  if (Array.isArray(attachments) && attachments.length) entry.attachments = attachments;
+  appendTranscript(member.id, session.id, entry);
+  saveTurnState(member, session);
+  poke('state', { memberId: member.id, sessionId: session.id });
+}
+
+function finishTurn(member, session, text, answer, error, steps, emit, ok, attachments, meta = {}) {
+  const friendly = friendlyError(error);
+  const assistantEntry = { role: 'assistant', text: answer, error: friendly, steps };
+  if (error && friendly !== String(error)) assistantEntry.rawError = String(error);
+  // 用量与耗时落盘：面板会话记录里能查「这次花了多少、慢在哪」。
+  if (meta.usage) assistantEntry.usage = meta.usage;
+  // 本轮总额（跨步累加）：面板与今日统计读这个；usage 只代表最后一步，用于算上下文占用。
+  if (meta.usageTotal) assistantEntry.usageTotal = meta.usageTotal;
+  if (Number.isFinite(meta.durationMs)) assistantEntry.durationMs = meta.durationMs;
+  if (Number.isFinite(meta.bootMs)) assistantEntry.bootMs = meta.bootMs;
+  if (Number.isFinite(meta.firstTokenMs)) assistantEntry.firstTokenMs = meta.firstTokenMs;
+  if (Number.isFinite(meta.mcpMs)) assistantEntry.mcpMs = meta.mcpMs;
+  // 旁白的花费与最后一句一起落盘：刷新后还能看到那句话，花费单列不并进会话累计。
+  const narration = takeNarration(member, session);
+  if (narration?.usage && Number(narration.usage.total_tokens) > 0) assistantEntry.narrationUsage = narration.usage;
+  if (narration?.text) assistantEntry.narration = narration.text;
+  appendTranscript(member.id, session.id, assistantEntry);
+  if (session.title === '新会话' && (text.trim() || (attachments ?? []).length)) session.title = suggestTitle(text || (attachments?.[0]?.name ?? '附件'));
+  saveTurnState(member, session);
+  emit({ type: 'done', ok, answer, error: friendly, rawError: error && friendly !== String(error) ? String(error) : undefined, usage: meta.usage, usageTotal: meta.usageTotal, durationMs: meta.durationMs, firstTokenMs: meta.firstTokenMs, narrationUsage: narration?.usage });
+  // 一轮结束：广播 state，别的页面据此刷新会话列表与状态。
+  poke('state', { memberId: member.id, sessionId: session.id });
+  return { ok, answer, error: friendly };
+}
+
+/* ---------------- 常驻进程 ---------------- */
+
+function spawnHost(member) {
+  const cwd = member.cwd ?? member.workspace;
+  const child = spawn(process.execPath, [path.join(ROOT, 'kernel', 'main.mjs'), '--serve'], {
+    cwd,
+    env: memberEnv(member),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+
+  const host = {
+    memberId: member.id,
+    child,
+    buffer: '',
+    stderr: '',
+    pending: new Map(),
+    nextId: 1,
+    idleTimer: null,
+    dead: false,
+    // 启动耗时：从 spawn 到第一个事件，用于「连接慢」的拆分。
+    createdAt: Date.now(),
+    readyMs: null,
+  };
+
+  const rejectAll = (message) => {
+    for (const [, waiter] of host.pending) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error(message));
+    }
+    host.pending.clear();
+  };
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    host.buffer += chunk;
+    const lines = host.buffer.split(String.fromCharCode(10));
+    host.buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const waiter = host.pending.get(event.id);
+      if (!waiter) continue;
+      if (host.readyMs === null) host.readyMs = Date.now() - host.createdAt;
+      if (event.type === 'turn_done') {
+        clearTimeout(waiter.timer);
+        host.pending.delete(event.id);
+        waiter.resolve();
+        continue;
+      }
+      try { waiter.onEvent?.(event); } catch {}
+    }
+  });
+
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { host.stderr = `${host.stderr}${chunk}`.slice(-4000); });
+
+  child.on('error', (error) => {
+    host.dead = true;
+    if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
+    rejectAll(`HOST_SPAWN_FAILED:${error.message}`);
+    if (hosts.get(member.id) === host) hosts.delete(member.id);
+  });
+  child.on('close', (code) => {
+    host.dead = true;
+    if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
+    rejectAll(`HOST_CLOSED:${code ?? 'signal'} ${host.stderr.split(String.fromCharCode(10)).slice(-2).join(' ')}`);
+    if (hosts.get(member.id) === host) hosts.delete(member.id);
+  });
+
+  hosts.set(member.id, host);
+  return host;
+}
+
+function ensureHost(member) {
+  const existing = hosts.get(member.id);
+  if (existing && !existing.dead) return existing;
+  return spawnHost(member);
+}
+
+/* ---------------- 一次性进程（回退） ---------------- */
+
+function spawnOnce(member, session, text, mode = '') {
+  const cwd = prepareSession(member, session);
+  const args = [path.join(ROOT, 'kernel', 'main.mjs'), '--json'];
+  if (mode === 'plan') args.push('--mode', 'plan');
+  args.push(text);
+  const child = spawn(process.execPath, args, {
+    cwd,
+    env: { ...memberEnv(member), MY_AGENT_SESSION_ID: session.id },
+    windowsHide: true,
+  });
+  children.set(`${member.id}/${session.id}`, child);
+  return child;
+}
+
+export function runTurn(member, session, text, options = {}) {
+  const attachments = Array.isArray(options.attachments) ? options.attachments : [];
+  const mode = options.mode === 'plan' ? 'plan' : '';
+  const key = `${member.id}/${session.id}`;
+  if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
+  running.add(key);
+  beginTurn(member, session, text, attachments);
+
+  const child = spawnOnce(member, session, text, mode);
+  let buffered = '';
+  let stderr = '';
+  let finalText = '';
+  let lastText = '';
+  const consume = (line) => {
+    if (!line.trim()) return;
+    try {
+      const event = JSON.parse(line);
+      if (event.type === 'text' && typeof event.text === 'string') lastText = event.text;
+      if (event.type === 'final' && typeof event.text === 'string') finalText = event.text;
+      // 非流式路径也要广播 turn，否则旁观页面看不到这一轮在干什么。
+      poke('turn', { memberId: member.id, sessionId: session.id, event });
+    } catch {
+      // 非 JSON 行是内核的意外输出，不拼进回答。
+    }
+  };
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffered += chunk;
+    const lines = buffered.split(String.fromCharCode(10));
+    buffered = lines.pop() ?? '';
+    for (const line of lines) consume(line);
+  });
+  child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-8000); });
+  const timer = HOST_TIMEOUT_MS > 0 ? setTimeout(() => child.kill(), HOST_TIMEOUT_MS) : null;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok, answer, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      running.delete(key);
+      children.delete(key);
+      appendTranscript(member.id, session.id, { role: 'assistant', text: answer, error });
+      if (session.title === '新会话' && (text.trim() || (attachments ?? []).length)) session.title = suggestTitle(text || (attachments?.[0]?.name ?? '附件'));
+      saveTurnState(member, session);
+      poke('state', { memberId: member.id, sessionId: session.id });
+      resolve({ ok, answer, error });
+    };
+
+    child.on('error', (error) => done(false, (finalText || lastText).trim(), error.message));
+    child.on('close', (code) => {
+      if (buffered.trim()) consume(buffered);
+      const answer = (finalText || lastText).trim();
+      const stopped = child.killed || code === null;
+      const error = code === 0 ? null : (stopped ? '已停止' : errorOf(stderr, `exit ${code}`));
+      done(code === 0, answer, error);
+    });
+  });
+}
+
+/* ---------------- 带流的一轮 ---------------- */
+
+function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode = '') {
+  const key = `${member.id}/${session.id}`;
+  // 调用方（streamTurn 的回退路径）已经释放过 running，这里重新占上，
+  // 否则面板会显示空闲，却还有一轮在跑。
+  running.add(key);
+  let child;
+  try {
+    child = spawnOnce(member, session, text, mode);
+  } catch (error) {
+    running.delete(key);
+    throw error;
+  }
+  let buffered = '';
+  let stderr = '';
+  const events = [];
+  let lastText = '';
+
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffered += chunk;
+    const lines = buffered.split(String.fromCharCode(10));
+    buffered = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const event = JSON.parse(line);
+        if (event.type === 'text' && typeof event.text === 'string') lastText = event.text;
+        else events.push(event);
+        emit(event);
+      } catch {
+        emit({ type: 'raw', text: line });
+      }
+    }
+  });
+  child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-8000); });
+  const timer = HOST_TIMEOUT_MS > 0 ? setTimeout(() => { try { child.kill(); } catch {} }, HOST_TIMEOUT_MS) : null;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      running.delete(key);
+      children.delete(key);
+      resolve(finishTurn(member, session, text, lastText, error.message, collectSteps(events), emit, false, attachments));
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      running.delete(key);
+      children.delete(key);
+      const finalEvent = events.find((event) => event.type === 'final');
+      const answer = (finalEvent?.text || lastText || '').trim();
+      const stopped = child.killed || code === null;
+      const error = code === 0 ? null : (stopped ? '已停止' : (finalEvent?.error ?? errorOf(stderr, `exit ${code}`)));
+      // 回退路径也要把用量与耗时带上：以前这里完全不传 meta，
+      // 一退回一次性进程，面板上的「花了多少、慢在哪」就全变空白。
+      resolve(finishTurn(member, session, text, answer, error, collectSteps(events), emit, code === 0, attachments, finalEvent ? {
+        usage: finalEvent.usage,
+        usageTotal: finalEvent.turnUsage,
+        durationMs: finalEvent.durationMs,
+        firstTokenMs: finalEvent.firstTokenMs,
+        mcpMs: finalEvent.mcpMs,
+      } : {}));
+    });
+  });
+}
+
+/**
+ * 带流的一轮：优先走常驻进程；常驻进程起不来就退回一次性进程。
+ * onEvent 收到内核事件原样（status / text / tool_call / tool_result / final）。
+ */
+export function streamTurn(member, session, text, onEvent, options = {}) {
+  const attachments = Array.isArray(options.attachments) ? options.attachments : [];
+  const mode = options.mode === 'plan' ? 'plan' : '';
+  const key = `${member.id}/${session.id}`;
+  if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
+  running.add(key);
+  beginTurn(member, session, text, attachments);
+
+  const emit = (event) => {
+    try { onEvent?.(event); } catch {}
+    // 旁白跟着内核事件走：每次「思考之后调用的那个工具」（tool_call）触发一次。
+    try { narrator?.observe(event); } catch {}
+    // 同一条事件也推给全局总线：页面刷新后能重新接上正在跑的轮次。
+    poke('turn', { memberId: member.id, sessionId: session.id, event });
+  };
+  const narrator = createNarrator({ member, session, text, emit });
+
+  let host;
+  try {
+    host = ensureHost(member);
+  } catch {
+    // 常驻起不来（比如环境被改坏）：退回一次性进程，宁可慢一轮也不断服务。
+    // 注意：running 已经加过，回退时必须释放，否则这个会话永久显示「正在跑」。
+    running.delete(key);
+    return streamTurnOnce(member, session, text, onEvent, emit, attachments, mode);
+  }
+
+  if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
+
+  const id = String(host.nextId++);
+  const events = [];
+  let lastText = '';
+
+  return new Promise((resolve) => {
+    const waiter = {
+      events,
+      // 正文是累计全文，不用把每一帧都留在内存里；只留最后一帧给中断时的回答。
+      onEvent: (event) => {
+        if (event.type === 'text' && typeof event.text === 'string') lastText = event.text;
+        else events.push(event);
+        emit(event);
+      },
+      timer: HOST_TIMEOUT_MS > 0 ? setTimeout(() => {
+        host.pending.delete(id);
+        running.delete(key);
+        try { host.child.stdin.write(`${JSON.stringify({ id, action: 'stop' })}\n`); } catch {}
+        resolve(finishTurn(member, session, text, lastText, '内核超时未回', collectSteps(events), emit, false, attachments));
+      }, HOST_TIMEOUT_MS) : null,
+      reject: (error) => {
+        clearTimeout(waiter.timer);
+        running.delete(key);
+        resolve(finishTurn(member, session, text, lastText, String(error?.message ?? error), collectSteps(events), emit, false, attachments));
+      },
+      resolve: () => {
+        clearTimeout(waiter.timer);
+        running.delete(key);
+        // 只有没有别的轮次在排队时才挂空闲回收定时器；
+        // 定时器触发时也要确认 hosts 里还是这个进程，否则会把新起的进程从表里删掉。
+        if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
+        if (host.pending.size === 0) {
+          host.idleTimer = setTimeout(() => {
+            host.idleTimer = null;
+            if (hosts.get(member.id) !== host) return;
+            hosts.delete(member.id);
+            try { host.child.kill(); } catch {}
+          }, IDLE_MS);
+        }
+        const finalEvent = events.find((event) => event.type === 'final');
+        const ok = finalEvent ? finalEvent.reason?.kind !== 'error' && finalEvent.reason?.kind !== 'stopped' : false;
+        const answer = (finalEvent?.text || lastText || '').trim();
+        resolve(finishTurn(member, session, text, answer, ok ? null : (finalEvent?.error ?? (finalEvent ? '失败' : '内核没有交回 final')), collectSteps(events), emit, ok, attachments, {
+          usage: finalEvent?.usage,
+          usageTotal: finalEvent?.turnUsage,
+          durationMs: finalEvent?.durationMs,
+          bootMs: host.readyMs,
+          firstTokenMs: finalEvent?.firstTokenMs,
+          mcpMs: finalEvent?.mcpMs,
+        }));
+      },
+    };
+
+    waiter.sessionId = session.id;
+    host.pending.set(id, waiter);
+    try {
+      host.child.stdin.write(`${JSON.stringify({ id, sessionId: session.id, text, attachments, ...(mode ? { mode } : {}) })}\n`);
+    } catch {
+      host.pending.delete(id);
+      clearTimeout(waiter.timer);
+      running.delete(key);
+      resolve(streamTurnOnce(member, session, text, onEvent, emit, attachments, mode));
+    }
+  });
+}
+
+export function stopSession(memberId, sessionId) {
+  const host = hosts.get(memberId);
+  if (host && host.pending.size > 0) {
+    // 按会话停，不盲停“最后一个”：否则两个会话同时跑会停错人
+    const hit = [...host.pending.entries()].find(([, waiter]) => waiter.sessionId === sessionId);
+    if (hit) {
+      const [id] = hit;
+      try { host.child.stdin.write(`${JSON.stringify({ id, sessionId, action: 'stop' })}\n`); } catch {}
+      return { stopped: true };
+    }
+  }
+  const child = children.get(`${memberId}/${sessionId}`);
+  if (child) {
+    try { child.kill(); } catch {}
+    return { stopped: true };
+  }
+  return { stopped: false };
+}

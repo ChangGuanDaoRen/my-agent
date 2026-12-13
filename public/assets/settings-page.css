@@ -1,0 +1,310 @@
+/* 设置页专用：左侧分节栏 + 右侧内容，几何沿用 shell.css 的 token。 */
+
+/* 骨架照委员页：左栏通到顶，头部只盖右边内容列，不再横跨整页 */
+.page { display: flex; height: 100vh; overflow: hidden; background: var(--panel, #fff); }
+.main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+
+.rail {
+  flex: none;
+  width: 176px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  /* 分界只由 .rail-handle 那 1px 画，这里不再叠一条，否则线会显粗（委员页同做法） */
+  border-right: 0;
+  overflow-y: auto;
+}
+/* 左栏顶上的身份块：照委员页侧栏的排法（名字 + 一行小字），免得一进页面右上角空一片 */
+.rail-top { display: flex; flex-direction: column; gap: 2px; padding: 8px 8px 12px; }
+.rail-top b { font-size: 14px; line-height: 20px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-top span { color: var(--ink-3); font-size: 11.5px; line-height: 16px; }
+.rail button {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 8px 0 9px;
+  border: 0;
+  border-inline: var(--side-paint) solid transparent;
+  width: 100%;
+  min-width: 0;
+  border-radius: 10px;
+  background: transparent;
+  background-clip: padding-box;
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 20px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+/* 宽度撑满、圆角 10、选中左竖条——和委员页会话行同一套 */
+.rail button:hover { background: rgba(255, 255, 255, 0.45); color: var(--ink); }
+.rail button.on {
+  background: rgba(255, 255, 255, 0.6);
+  color: var(--ink);
+  font-weight: 500;
+  box-shadow: inset 2px 0 0 var(--blue), inset 0 0 0 0.5px var(--hair-2), 0 1px 2px rgba(31, 30, 27, 0.06);
+}
+.rail button:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+
+.body { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 16px 24px 48px; }
+.body .inner { max-width: 720px; margin-inline: auto; }
+
+.sect { margin-bottom: 22px; }
+.sect h2 { margin: 0 0 12px; font-size: 15px; line-height: 24px; font-weight: 600; }
+
+.note { margin-top: 6px; color: var(--ink-3); font-size: 12px; line-height: 18px; }
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 8px;
+  border-radius: var(--r-md);
+}
+.item:hover { background: var(--hover); }
+.item .grow { flex: 1; min-width: 0; }
+.item .t { font-size: 13.5px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 收件箱条目要能读全，不能一行截断；收下/丢弃前得看清内容。 */
+.item .t.wrap, .item .s.wrap { white-space: normal; overflow: visible; text-overflow: clip; }
+.item .s { font-size: 12px; line-height: 17px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .badge { flex: none; padding: 1px 7px; border-radius: 999px; background: var(--chip-on); color: var(--ink-2); font-size: 11px; line-height: 16px; }
+
+.check { display: flex; align-items: center; gap: 8px; font-size: 13.5px; line-height: 20px; }
+.check input { width: auto; margin: 0; }
+
+.kindpick { display: flex; gap: 8px; }
+.kindpick button {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  height: auto;
+  padding: 9px 11px;
+  border: 0;
+  border-inline: 0;
+  border-radius: var(--r-md);
+  background: var(--panel, #fff);
+  box-shadow: inset 0 0 0 var(--hairline) var(--hair-3);
+  text-align: left;
+  cursor: pointer;
+}
+.kindpick button:hover { background: var(--hover); }
+.kindpick button.on { box-shadow: inset 0 0 0 1px var(--ink); }
+.kindpick b { font-size: 12.5px; line-height: 18px; }
+.kindpick span { color: var(--ink-3); font-size: 10.5px; line-height: 15px; }
+
+.kv { display: flex; flex-direction: column; gap: 4px; }
+
+/* 手机端：左栏改成顶部横向标签条 */
+@media (max-width: 760px) {
+  /* 手机上头部先占整行，标签条落到它下面，正文最后 */
+  .page { flex-direction: column; }
+  .main { display: contents; }
+  .page .head { order: -1; padding: 8px 14px 8px 10px; }
+  .rail { order: 0; }
+  .rail {
+    width: 100%;
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 8px 12px;
+    border-right: 0;
+    border-bottom: var(--hairline) solid var(--hair);
+    /* 8 个标签横着滑不好找：手机上换行，全部一眼看到 */
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+  .rail-top { display: none; }
+  .rail button { flex: none; width: auto; white-space: nowrap; height: 34px; }
+  .body { order: 1; padding: 12px 14px 40px; }
+  .body .inner { max-width: none; }
+}
+
+/* ---------- workbuddy 暖色：页面底 / 左导航 / 右内容分开上色 ---------- */
+.page { background: var(--bg, #efebe0); }
+.rail { background: var(--sidebar-fill, #e9e5d6); }
+.body { background: var(--panel, #fff); }
+.head { background: var(--bg, #efebe0); }
+
+/* 按钮统一用 ui.css 的 .btn；这里只留设置页专属的表单宽度与段落节奏 */
+
+.body textarea,
+.body input[type="text"],
+.body input[type="password"],
+.body input[type="number"],
+.body select {
+  box-sizing: border-box;
+  width: 100%;
+  border: var(--hairline) solid var(--hair, #d5cfbc);
+  border-radius: var(--r-md, 12px);
+  background: var(--panel, #fff);
+  color: var(--ink, #1f1e1b);
+  padding: 8px 10px;
+  font: inherit;
+  line-height: 22px;
+}
+.body textarea { min-height: 160px; resize: vertical; }
+.body textarea:focus,
+.body input:focus,
+.body select:focus { outline: 2px solid var(--blue, #a14427); outline-offset: 1px; }
+
+/* 概览：键值两列 */
+.kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 18px; margin: 2px 0 18px; }
+.kv-row { display: flex; gap: 10px; align-items: baseline; padding: 7px 8px; border-radius: var(--r-sm); }
+.kv-row:hover { background: var(--hover); }
+.kv-row .k { flex: none; width: 80px; color: var(--ink-3); font-size: 12px; line-height: 18px; }
+/* 路径这类长值是给人看的，宁可换行也别截成省略号 */
+.kv-row .v { min-width: 0; font-size: 12.5px; line-height: 18px; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .kv-grid { grid-template-columns: 1fr; } }
+
+/* 设置页左栏拖拽：可见的 2px 分隔线 + 10px 热区，和委员页侧栏同一套手感 */
+.rail { width: var(--rail-w, var(--side-w, 280px)); flex: none; }
+/* 手机端左栏是顶部横向标签条：上面的 width:100% 会被这里更靠后的基础规则覆盖，必须再声明一次。 */
+@media (max-width: 760px) { .rail { width: 100%; } }
+.rail-handle {
+  flex: none;
+  width: 10px;
+  margin: 0 -5px;
+  position: relative;
+  z-index: 5;
+  cursor: col-resize;
+  touch-action: none;
+}
+.rail-handle::before {
+  content: '';
+  position: absolute;
+  top: 0; bottom: 0; left: 50%;
+  width: 1px; margin-left: -.5px;
+  background: var(--hair);
+}
+.rail-handle:hover::before { width: 2px; margin-left: -1px; background: var(--hair-3); }
+.rail-handle.dragging::before { width: 2px; margin-left: -1px; background: var(--blue); }
+@media (max-width: 760px) { .rail-handle { display: none; } }
+
+/* ---------- 模型提供方：卡片、状态、增删改弹窗 ---------- */
+.provider-card { cursor: default; }
+.provider-card .provider-key { font-size: 11.5px; }
+.provider-card .provider-key.ok { color: var(--ok); }
+.provider-card .provider-key.bad { color: var(--bad); }
+/* 提供方不是人，卡片不跟委员卡一样拉满一行高：每张按自己内容的实际高度，
+   否则「1 个模型」那张会空出半个卡片，按钮还吊在半空 */
+.provider-grid { align-items: start; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+/* 手机上一列就够，340 的下限会把卡片挤成两列 */
+@media (max-width: 760px) { .provider-grid { grid-template-columns: 1fr; } }
+.provider-card .provider-url { margin-top: 4px; font-size: 11px; color: var(--ink-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 模型全部列出来，不在卡片里再套一层滚动条；字也放大到能读 */
+.provider-card .model-chips { display: flex; flex-wrap: wrap; gap: 3px 0; margin-top: 8px; }
+.provider-card .kbd { font-size: 11px; }
+.provider-card .kbd.default { color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); background: var(--panel); }
+.provider-card .provider-actions { display: flex; gap: 2px; padding-top: 12px; }
+
+.provider-form { width: 660px; }
+.provider-form #pvKeyFields.hidden { display: none; }
+.provider-form .model-head,
+.provider-form .model-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) 88px 96px 58px 52px 52px;
+  gap: 6px;
+  align-items: center;
+}
+.provider-form .model-head {
+  margin-top: 10px;
+  padding: 0 2px;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 16px;
+}
+.provider-form .model-row { margin-top: 5px; }
+.provider-form .model-row input { padding: 6px 8px; font-size: 12.5px; line-height: 18px; }
+.provider-form .model-row .check { margin: 0; font-size: 12px; }
+.provider-form .model-row .check input { width: auto; }
+.provider-form .model-row .btn { padding: 0 6px; }
+.provider-form #pvModels { max-height: 260px; overflow: auto; padding-right: 2px; }
+
+@media (max-width: 760px) {
+  .provider-form { width: calc(100vw - 24px); }
+  .provider-form .model-head { display: none; }
+  .provider-form .model-row {
+    grid-template-columns: 1fr 1fr;
+    padding-top: 8px;
+    border-top: 1px solid var(--hair-2);
+  }
+  .provider-form .model-row input[data-field="id"] { grid-column: 1 / -1; }
+  .provider-form .model-row [data-remove] { grid-column: 2; justify-self: end; }
+}
+
+/* ---------- 全局设置页自己的骨架 ----------
+   以前这里套的是首页 .overview：标题、统计卡、inline 的标签条都是从控制台借来的。
+   设置页只需要「标题 + 分区 + 内容」三层，尺寸按阅读宽度定，不跟首页抢版面。 */
+.settings { max-width: 1180px; margin: 0 auto; padding: 2px 20px 48px; }
+/* 返回键永远在左上角第一项，和委员页、委员设置页同一个位置、同一种形状：
+   不经正文的居中标尺，直接贴页面左边距 */
+.settings-bar { padding: 12px 20px 0; }
+.settings-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 18px; }
+.settings-head h1 { font-size: 24px; line-height: 32px; margin: 0 0 4px; letter-spacing: -.2px; }
+.settings-head .sub { color: var(--ink-3); font-size: 12.5px; line-height: 19px; }
+.settings-head .grow { flex: 1; }
+
+.tabs { display: flex; gap: 2px; margin-bottom: 16px; border-bottom: var(--hairline) solid var(--hair); }
+.tab {
+  display: inline-flex; align-items: center; height: 34px; padding: 0 12px;
+  color: var(--ink-3); font-size: 13px; text-decoration: none;
+  border-bottom: 2px solid transparent; margin-bottom: -0.5px;
+}
+.tab:hover { color: var(--ink); }
+.tab[aria-selected="true"] { color: var(--ink); font-weight: 500; border-bottom-color: var(--ink); }
+.tab:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: var(--r-sm); }
+
+/* 表格：ui.css 的 .table-wrap 只给了圆角，外框在这里补，别再 inline 写 var(--line)（没有这个 token） */
+.settings .table-wrap { border: var(--hairline) solid var(--hair); background: var(--panel); margin-bottom: 14px; }
+.settings .table-wrap td .btn + .btn { margin-left: 2px; }
+.settings .table-wrap td .test-note { display: inline-block; margin-left: 6px; font-size: 11px; line-height: 16px; color: var(--ink-3); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+.settings .table-wrap td .test-note.bad { color: var(--bad); }
+.settings .table-wrap td .test-note.ok { color: var(--ok); }
+
+/* 日志：等宽、可读、自己滚，不跟着页面滚 */
+.raw {
+  margin: 0; padding: 12px 14px;
+  background: var(--bg); border: var(--hairline) solid var(--hair); border-radius: var(--r-md);
+  font-family: var(--mono, ui-monospace, "Cascadia Mono", Consolas, monospace);
+  font-size: 11.5px; line-height: 18px; white-space: pre-wrap; word-break: break-word;
+  max-height: 60vh; overflow: auto;
+}
+
+/* 加载失败：给一条能重试的出路，而不是整页剩一行字 */
+.load-error { display: flex; align-items: center; gap: 12px; padding: 18px; }
+.load-error .t { font-size: 13px; color: var(--ink); }
+.load-error .s { font-size: 12px; color: var(--ink-3); margin-top: 3px; }
+
+/* 确认弹窗（替换原生 confirm）：和新建提供方同一个壳 */
+.confirm-box { width: 400px; }
+.confirm-box .t { font-size: 14px; line-height: 22px; }
+.confirm-box .s { font-size: 12.5px; line-height: 20px; color: var(--ink-3); margin-top: 6px; }
+.confirm-box .row { justify-content: flex-end; }
+.confirm-box .btn.danger.solid { background: var(--bad); color: #fff; box-shadow: none; }
+
+@media (max-width: 760px) {
+  /* 与委员页头部同一套左边距（10px），返回键在两页的 x 才对得上 */
+  .settings { padding: 2px 14px 40px 10px; }
+  .settings-bar { padding: 8px 14px 0 10px; }
+  .settings-head { flex-direction: column; align-items: flex-start; gap: 8px; margin-bottom: 12px; }
+  .settings-head h1 { font-size: 20px; line-height: 28px; }
+  .tabs { position: sticky; top: 0; z-index: 3; background: var(--bg); flex-wrap: wrap; }
+  .raw { max-height: 52vh; }
+}
+
+/* 默认模型那一行：三个控件一组，标签在上文已够浅，这里横向排开省纵向空间 */
+.default-pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.default-pick label { display: inline-block; margin: 0; font-size: 12px; color: var(--ink-3); }
+.default-pick select { width: auto; min-width: 150px; max-width: 260px; flex: 0 1 auto; }
+.default-pick .btn { margin-left: auto; }
+.confirm-box .row { margin-top: 16px; }
+@media (max-width: 760px) { .default-pick .btn { margin-left: 0; } }
+
+.form-actions { display: flex; gap: 8px; margin-top: 14px; }

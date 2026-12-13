@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/assets/bundle.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>委员 · my-agent</title>
+</head>
+<body>
+  <div class="frame" id="frame">
+    <aside class="side" id="side"></aside>
+    <div class="handle" id="handle" title="拖动调侧栏宽"></div>
+    <main class="center">
+      <header class="head" id="head"></header>
+      <div class="live" id="live" aria-live="polite"></div>
+      <div class="cbody">
+        <div class="cscroll" id="scroll">
+          <div class="column" id="transcript"></div>
+          <div class="composer">
+            <div class="ccard">
+              <textarea id="input" rows="1" placeholder="给委员发消息…" aria-label="给委员发消息"></textarea>
+              <div class="cbar">
+                <div class="left" id="cbarLeft"></div>
+                <div class="right" id="cbarRight"></div>
+              </div>
+            </div>
+            <div class="cusage" id="cusage" title=""></div>
+          </div>
+        </div>
+        <button class="tobottom" id="tobottom" title="回到底部">↓</button>
+      </div>
+    </main>
+  </div>
+  <div class="scrim hidden" id="scrim"></div>
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="/assets/member.js"></script>
+</body>
+</html>

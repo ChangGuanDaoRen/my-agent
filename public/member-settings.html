@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/assets/bundle.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>委员设置 · my-agent</title>
+</head>
+<body>
+  <div class="page">
+    <nav class="rail" id="rail"></nav>
+    <div class="rail-handle" id="railHandle" title="拖动调整左栏宽度；双击复位"></div>
+    <div class="main">
+      <header class="head">
+        <div class="titles">
+          <button class="crumb back" id="back">← 委员页</button>
+          <span class="sep">/</span>
+          <span class="crumb now" id="title">委员设置</span>
+        </div>
+        <div class="acts" id="acts"></div>
+      </header>
+      <main class="body" id="body"></main>
+    </div>
+  </div>
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="/assets/member-settings.js"></script>
+</body>
+</html>
