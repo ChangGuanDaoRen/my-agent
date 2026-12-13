@@ -33,6 +33,8 @@ const ctx = decodeContext(process.argv.slice(2));
 const memberDir = String(ctx.memberDir ?? '');
 const writeRoots = Array.isArray(ctx.writeRoots) ? ctx.writeRoots.filter(Boolean) : [];
 const workspace = String(ctx.workspace ?? '');
+const workspaces = Array.isArray(ctx.workspaces) ? ctx.workspaces.filter(Boolean) : [];
+const workshopServers = Array.isArray(ctx.workshopServers) ? ctx.workshopServers.filter((item) => item && item.serverName && item.workspace) : [];
 const cwd = String(ctx.cwd ?? '');
 const mounted = Array.isArray(ctx.mcp) ? ctx.mcp : [];
 const root = String(ctx.root ?? DEFAULT_ROOT);
@@ -58,7 +60,7 @@ const tools = [
     description: '内部使用：返回本委员的基础提示词（运行环境、技能索引、车间说明、remember 规则、memory 规则、工作方式、输出格式、自查、偏好）。内核每轮调用一次。',
     parameters: { type: 'object', properties: {} },
     execute: async () => buildBriefing({
-      member: loadMember(), memberDir, writeRoots, workspace, cwd, mounted, root,
+      member: loadMember(), memberDir, writeRoots, workspace, workspaces, workshopServers, cwd, mounted, root,
     }),
   },
   // 规划模式只出文件（2026-12-13）：写一个专用口子，落在委员目录的 plans/ 下。

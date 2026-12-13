@@ -10,6 +10,9 @@ export const ROOT = path.resolve(HERE, '..');
 export const DATA = path.join(ROOT, 'data');
 export const MEMBERS = path.join(DATA, 'members');
 export const MCP_FILE = path.join(DATA, 'mcp.json');
+// 所有委员的写根只有一个（2026-12-13 用户令）：写文件只认这里，工作区里的成品由
+// my-workshop 的 promote-file 交付，不靠文件工具直写。改这条要同时改 README 与提示词。
+export const WRITE_ROOT = 'C:/agent';
 // models.json 在 .gitignore 里：刚克隆下来、或还没配模型时没有这个文件。
 // 以前这里直接 JSON.parse(readFileSync)，缺文件会让面板连启动都启不成；改成空目录 + 默认模型。
 function loadModelsFile() {
@@ -114,34 +117,38 @@ function autoSkills(mcpName) {
   }
 }
 
-export function createMember({ name, kind = 'central', workspace, persona, tagline, model }) {
+export function createMember({ name, kind = 'central', workspace, workspaces, persona, tagline, model }) {
   const memberId = id('m');
   const central = kind !== 'dispatched';
-  // 特派必须给绝对路径；空字符串会被 path.resolve 成进程 cwd，等于把面板目录当车间。
-  const workspaceText = String(workspace ?? '').trim();
-  if (!central && workspaceText === '') throw new Error('特派委员必须指定工作区');
-  const cwd = central ? 'C:/agent/workspace' : path.resolve(workspaceText);
-  if (!central && !fs.existsSync(cwd)) throw new Error(`workspace 不存在: ${cwd}`);
-  if (!central && !fs.statSync(cwd).isDirectory()) throw new Error(`workspace 不是目录: ${cwd}`);
-  // 中央委员的进程目录是固定的：刚克隆的项目里这个目录还不存在，
-  // 而 spawn 的 cwd 不存在会直接失败（面板看起来像发不出消息）。第一次建委员时顺手建好。
-  if (central) {
-    fs.mkdirSync(cwd, { recursive: true });
-    fs.mkdirSync('C:/agent', { recursive: true });
+  // 工作区可以给多个（一次一个字符串或一个数组）。空字符串会被 path.resolve 成进程 cwd，
+  // 等于把面板目录当工作区，所以先滤掉。
+  const requested = (Array.isArray(workspaces) ? workspaces : [workspace])
+    .map((item) => String(item ?? '').trim())
+    .filter(Boolean)
+    .map((item) => path.resolve(item));
+  if (!central && requested.length === 0) throw new Error('特派委员必须指定至少一个工作区');
+  for (const dir of requested) {
+    if (!fs.existsSync(dir)) throw new Error(`工作区不存在: ${dir}`);
+    if (!fs.statSync(dir).isDirectory()) throw new Error(`工作区不是目录: ${dir}`);
   }
+  // 进程目录固定，和工作区无关：委员自己不施工，工作区只是它的管理范围。
+  // 刚克隆的项目里这些目录可能还不存在，而 spawn 的 cwd 不存在会直接失败，顺手建好。
+  const cwd = 'C:/agent/workspace';
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(WRITE_ROOT, { recursive: true });
   const member = {
     id: memberId,
     // 名字与简介不截断（2026-12-13 用户令「不要加限制」）：面板靠省略号排版，不在存盘时丢字。
     name: String(name || (central ? '委员' : '特派委员')),
     tagline: String(tagline ?? ''),
     kind: central ? 'central' : 'dispatched',
-    // 委员自己不施工：进程目录固定，要干的活由车间（workshop）指过去。
-    // 这样特派只改 workshop，会话不必重开，上下文不丢。
-    cwd: 'C:/agent/workspace',
-    workshop: central ? 'C:/agent' : cwd,
-    workspace: cwd,
-    writeRoot: central ? 'C:/agent' : cwd,
-    writeRoots: [central ? 'C:/agent' : cwd],
+    cwd,
+    // 第一个工作区是主车间（my-workshop 主实例），其余各有一份自己的 my-workshop 工具。
+    workshop: requested[0] ?? WRITE_ROOT,
+    workspace: requested[0] ?? 'C:/agent/workspace',
+    workspaces: requested,
+    writeRoot: WRITE_ROOT,
+    writeRoots: [WRITE_ROOT],
     model: normalizeModel(model) ?? defaultModel(),
     // 只默认挂目录里真实存在的服务器；目录为空时不要给委员一个“已接”的假象。
     // 中央：基础包 + 记忆 + 搜索 + 机器事实；特派再加车间（以及车间相关的技能）。
@@ -209,11 +216,18 @@ export function loadMember(memberId) {
 // 老记录没有 cwd / workshop：就地补默认值，不改盘上的文件
 export function normalizeMember(member) {
   if (!member.cwd) member.cwd = 'C:/agent/workspace';
-  if (!member.workshop) member.workshop = member.writeRoot ?? member.workspace ?? 'C:/agent';
-  // 授权目录集合：老的 member.json 只有单个 writeRoot，这里就地补齐，不写盘
-  if (!Array.isArray(member.writeRoots) || member.writeRoots.length === 0) {
-    member.writeRoots = [member.writeRoot ?? member.workshop ?? member.workspace].filter(Boolean);
+  // 工作区（管理范围，可以多个）：老记录只有单个 workshop，就地补成一条。
+  if (!Array.isArray(member.workspaces)) {
+    const fallback = member.kind === 'dispatched' ? (member.workshop ?? member.workspace) : null;
+    member.workspaces = fallback ? [fallback] : [];
   }
+  member.workspaces = [...new Set(member.workspaces.map((item) => String(item ?? '').trim()).filter(Boolean))];
+  if (!member.workshop) member.workshop = member.workspaces[0] ?? WRITE_ROOT;
+  if (!member.workspace) member.workspace = member.kind === 'central' ? 'C:/agent/workspace' : (member.workshop ?? WRITE_ROOT);
+  // 写根固定：不管中央还是特派，文件工具只能写 C:/agent。老的 member.json 里
+  // 特派可能还记着「写根=工作区」，读的时候一并收回，不靠盘上的旧值。
+  member.writeRoot = WRITE_ROOT;
+  member.writeRoots = [WRITE_ROOT];
   if (!Array.isArray(member.mcp)) member.mcp = [];
   if (!Array.isArray(member.sessions)) member.sessions = [];
   if (!member.model || typeof member.model !== 'object' || !member.model.provider || !member.model.model) {
@@ -221,6 +235,44 @@ export function normalizeMember(member) {
   }
   return member;
 }
+/**
+ * 派遣：把委员挂到一组工作区上（第一个是主车间）。
+ * 只改「管哪些工作区」与类型；写根永远是 WRITE_ROOT，不给工作区开写口子。
+ * 这里就地改对象、返回它，存盘由调用方 saveMember 负责。
+ */
+export function dispatchMember(member, roots, catalog = mcpCatalog()) {
+  const list = [...new Set((Array.isArray(roots) ? roots : []).map((item) => String(item ?? '').trim()).filter(Boolean).map((item) => path.resolve(item)))];
+  if (list.length === 0) throw new Error('至少给一个工作区');
+  for (const dir of list) {
+    if (!fs.existsSync(dir)) throw new Error(`工作区不存在: ${dir}`);
+    if (!fs.statSync(dir).isDirectory()) throw new Error(`工作区不是目录: ${dir}`);
+  }
+  member.kind = 'dispatched';
+  member.workspaces = list;
+  member.workshop = list[0];
+  member.workspace = list[0];
+  member.writeRoot = WRITE_ROOT;
+  member.writeRoots = [WRITE_ROOT];
+  // 派出去就是要管工作区：没挂 my-workshop 的顺手挂上（目录里真有这个服务才挂）。
+  // catalog 可传进来：目录里没有 data/mcp.json 时（例如刚克隆）测试也能覆盖这条规则。
+  if (!Array.isArray(member.mcp)) member.mcp = [];
+  if (Object.prototype.hasOwnProperty.call(catalog, 'my-workshop') && !member.mcp.includes('my-workshop')) {
+    member.mcp = [...member.mcp, 'my-workshop'];
+  }
+  return member;
+}
+
+/** 收回派遣：回到中央委员，工作区清空，写根仍是 WRITE_ROOT。 */
+export function revertMember(member) {
+  member.kind = 'central';
+  member.workspaces = [];
+  member.workshop = WRITE_ROOT;
+  member.workspace = 'C:/agent/workspace';
+  member.writeRoot = WRITE_ROOT;
+  member.writeRoots = [WRITE_ROOT];
+  return member;
+}
+
 export function saveMember(member) {
   writeJson(path.join(memberDir(member.id), 'member.json'), member);
   invalidateCaches();
@@ -303,6 +355,7 @@ export function memberSummary(member) {
     workspace: member.workspace,
     cwd: member.cwd ?? 'C:/agent/workspace',
     workshop: member.workshop ?? member.writeRoot,
+    workspaces: Array.isArray(member.workspaces) ? member.workspaces : [],
     writeRoot: member.writeRoot,
     writeRoots: (member.writeRoots ?? [member.writeRoot]).filter(Boolean),
     model: member.model,

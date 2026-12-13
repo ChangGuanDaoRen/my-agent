@@ -10,6 +10,7 @@ import net from 'node:net';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runTurn, createRuntime } from './agent.mjs';
+import { buildMcpServers } from './mcp-servers.mjs';
 // 模型配置解析搬到 model.mjs（2026-12-13）：服务端旁白也要同一套，留两份会漂。
 import { loadModel } from './model.mjs';
 
@@ -72,6 +73,7 @@ async function serve(memberDir) {
       mcp: member.mcp,
       mcpServers: member.mcpServers,
       workshop: member.workshop,
+      workspaces: member.workspaces,
       writeRoot: member.writeRoot,
       writeRoots: member.writeRoots,
       workspace: member.workspace,
@@ -114,7 +116,7 @@ async function serve(memberDir) {
     const emitTurn = (event) => emit({ id, ...event });
     try {
       const model = await ensureModel(member, emitTurn);
-      member.mcpServers = loadMcpServers(member, memberDir);
+      member.mcpServers = buildMcpServers({ member, memberDir, catalog: readJson(path.join(ROOT, 'data', 'mcp.json'), {}), root: ROOT });
       const active = await runtimeFor(member, emitTurn);
       emit({ id, type: 'session', sessionId, cwd: member.cwd ?? process.cwd() });
       if (text.trim() === '' && attachments.length === 0) throw new Error('EMPTY_PROMPT');
@@ -243,48 +245,6 @@ async function ensureModel(member, emit) {
   return model;
 }
 
-function loadMcpServers(member, memberDir) {
-  const catalog = readJson(path.join(ROOT, 'data', 'mcp.json'), {});
-  const servers = [];
-  for (const name of member.mcp ?? []) {
-    const spec = catalog[name];
-    if (!spec) continue;
-    if (spec.transport !== 'stdio') continue;
-    const args = [...(spec.args ?? [])];
-    const env = { ...(spec.env ?? {}) };
-    // 车间型服务：一个车间一个进程，把委员的车间目录传下去
-    if (spec.workshopArg) {
-      const workshop = member.workshop ?? member.writeRoot ?? member.workspace;
-      if (typeof workshop === 'string' && workshop !== '') {
-        args.push('--workshop', workshop);
-        delete env.MY_WORKSHOP_DATA_DIR;
-      }
-    }
-    // 基础包：把委员目录、可写目录、已挂 MCP 传过去，它据此拼提示词、管写权限。
-    if (spec.contextArg) {
-      const context = {
-        memberDir,
-        writeRoots: member.writeRoots ?? [member.writeRoot ?? member.workshop].filter(Boolean),
-        workspace: member.workshop ?? member.writeRoot ?? member.workspace ?? '',
-        cwd: member.cwd ?? process.cwd(),
-        mcp: Array.isArray(member.mcp) ? member.mcp : [],
-        root: ROOT,
-      };
-      args.push('--context', Buffer.from(JSON.stringify(context), 'utf8').toString('base64'));
-    }
-    servers.push({
-      serverName: name,
-      command: spec.command,
-      args,
-      env,
-      cwd: spec.cwd,
-      // 超时可按服务器覆盖：慢服务器（如浏览器）给长一点，本地脚本给短一点。
-      ...(spec.timeoutMs ? { timeoutMs: spec.timeoutMs } : {}),
-      ...(spec.listTimeoutMs ? { listTimeoutMs: spec.listTimeoutMs } : {}),
-    });
-  }
-  return servers;
-}
 
 async function main() {
   const args = parseArgv(process.argv.slice(2));
@@ -297,7 +257,7 @@ async function main() {
   const sessionId = args.sessionId || `s-${Date.now().toString(36)}`;
   if (!SESSION_ID.test(sessionId)) throw new Error(`BAD_SESSION_ID:${sessionId}`);
   const model = await ensureModel(member, emit);
-  member.mcpServers = loadMcpServers(member, memberDir);
+  member.mcpServers = buildMcpServers({ member, memberDir, catalog: readJson(path.join(ROOT, 'data', 'mcp.json'), {}), root: ROOT });
 
   emit({ type: 'session', sessionId, cwd: member.cwd ?? process.cwd() });
 

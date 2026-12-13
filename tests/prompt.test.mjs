@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildSystemPrompt } from '../kernel/prompt.mjs';
 import { buildBriefing } from '../mcp/base-prompt.mjs';
+import { WRITE_ROOT } from '../server/store.mjs';
 import { buildIdentity } from '../mcp/persona-prompt.mjs';
 
 const dirs = [];
@@ -55,7 +56,8 @@ test('briefing：环境段带时间、系统、可写目录与 MCP 清单', asyn
   assert.match(text, /北京时间/);
   assert.match(text, /系统：/);
   assert.match(text, /进程目录（相对路径的基准）：/);
-  assert.match(text, /车间\/工作区：/);
+  assert.match(text, /工作区：/);
+  assert.match(text, /写文件只允许/);
   assert.match(text, /可写目录：.*second/);
   assert.match(text, /已接的 MCP：my-agent-base/);
 });
@@ -113,6 +115,25 @@ test('briefing：没挂 my-workshop 就不出现派活手册，挂了才出现',
   assert.doesNotMatch(brief(ctx, ['my-agent-base']), /派活顺序/);
   ctx.member.mcp = ['my-workshop'];
   assert.match(brief(ctx, ['my-agent-base', 'my-workshop']), /派活顺序/);
+});
+
+test('briefing：多个工作区各自给出工具前缀，写根仍然只有一个', async () => {
+  const ctx = await fixture();
+  ctx.member.kind = 'dispatched';
+  ctx.member.mcp = ['my-workshop'];
+  const workspaces = [path.join(ctx.root, 'alpha'), path.join(ctx.root, 'beta')];
+  const text = buildBriefing({
+    member: ctx.member, memberDir: ctx.memberDir, writeRoots: [WRITE_ROOT], workspace: workspaces[0],
+    workspaces, workshopServers: [
+      { serverName: 'my-workshop', workspace: workspaces[0] },
+      { serverName: 'my-workshop-beta', workspace: workspaces[1] },
+    ],
+    cwd: ctx.member.cwd, mounted: ['my-agent-base', 'my-workshop'], root: ctx.root,
+  });
+  assert.match(text, /alpha（工具前缀 mcp__my-workshop__）/);
+  assert.match(text, /beta（工具前缀 mcp__my-workshop-beta__）/);
+  assert.match(text, new RegExp(`写文件只允许 ${WRITE_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.match(text, /promote-file/);
 });
 
 test('briefing：没挂 memory 就不教 memory_* 工具，挂了才教', async () => {

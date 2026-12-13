@@ -81,7 +81,8 @@ function planAllows(tool) {
   // 规划模式下只多这一个写口子（写规划文件），其余写类工具一律挡。
   if (shortName === PLAN_WRITE_TOOL) return true;
   if (PLAN_BLOCKED.has(tool.name) || PLAN_BLOCKED.has(shortName)) return false;
-  if (tool.name.startsWith('mcp__my-workshop__')) return false;
+  // my-workshop 可能有多份（一个工作区一份，名字是 my-workshop 或 my-workshop-<目录>）
+  if (/^mcp__my-workshop(__|-)/.test(tool.name)) return false;
   if (/(^|__)memory_(add|supersede)$/.test(tool.name)) return false;
   return true;
 }

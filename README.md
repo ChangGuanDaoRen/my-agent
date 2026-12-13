@@ -5,7 +5,8 @@
 - 面板：`http://127.0.0.1:8790`（`start.cmd` 启动）；打开是「委员会控制台」概览，点委员方框进入单独页面
 - 默认委员：委员A、委员B（首次启动自动创建；你是委员长）
 - 默认工作区：`C:/agent/workspace`
-- 权限：可以读所有文件；中央委员只能写 `C:/agent`；特派委员只能写所在车间
+- 权限：可以读所有文件；**所有委员只能写 `C:/agent`**（特派委员也一样，工作区里的成品由 my-workshop 的 `promote-file` 交付）
+- 工作区：一个委员可以管多个工作区（`member.workspaces`），每个工作区一份 my-workshop 工具；第一个是主车间
 - 模型目录：`models.json`（把 `models.example.json` 复制过去再改；密钥只用环境变量或密钥库，不写在这里）
 - 内核：`kernel/`（自己写的，约 2000 行）：模型客户端、工具、MCP 客户端、会话记录、agent 循环；不依赖任何外部 agent 框架
 
@@ -117,9 +118,11 @@ node server/index.mjs
 在 `/member/<id>/settings` 的「特派」一节里管：
 
 - 中央委员：`kind=central`，进程目录 `C:/agent/workspace`，写根 `C:/agent`。
-- 特派委员：`kind=dispatched`，进程目录仍是 `C:/agent/workspace`（会话历史不因换车间而断），车间与写根是 `workspace` / `writeRoots` 里填的绝对路径；目录必须存在，否则接口直接 400。
-- 切换只改 `member.json` 的 `kind / workspace / workshop / writeRoot / writeRoots`；内核下一轮发现写根变了会重建文件工具，人格、记忆、技能、MCP、会话都保留。
-- 新建委员时也能直接选类型并填工作区。
+- 特派委员：`kind=dispatched`，进程目录仍是 `C:/agent/workspace`（会话历史不因换工作区而断），`workspaces` 里填它负责的工作区（每行一个绝对路径，目录必须存在，否则接口直接 400）。
+- **写根两种委员都是 `C:/agent`**，不会因为派到工作区就获得写权限；工作区里的成品由 my-workshop 的 `promote-file` 交付。老的 `member.json` 里「特派写根=工作区」的旧值在读取时收回。（2026-12-13 按委员长要求改：写根统一 `C:/agent`，工作区可多个。）
+- 工作区可以多个：每个工作区起一份 my-workshop 工具，第一个叫 `my-workshop`（主车间），其余叫 `my-workshop-<目录名>`（撞名加序号）；提示词里逐个列出目录与对应的工具前缀。
+- 切换只改 `member.json` 的 `kind / workspaces / workshop / workspace`（写根固定）；内核下一轮发现工作区变了会重建文件工具与 MCP 连接，人格、记忆、技能、会话都保留。
+- 新建委员时也能直接选类型并填一个工作区；更多工作区在设置页加。
 
 ### 全局设置 `/settings`
 
@@ -138,7 +141,7 @@ node server/index.mjs
 - 系统提示词：`persona` MCP 的人格与核心记忆 + `my-agent-base` MCP 的基础段落（环境、技能、车间、规则、输出格式、偏好）；两个都可以关。
 - 工具集：该委员勾选的 MCP。
 - 模型：该委员的默认模型（在委员页底部下拉里改，下一轮生效）。
-- 权限：该委员的写根（中央 `C:/agent`，特派为车间）。
+- 权限：写根固定 `C:/agent`（两种委员一样）；工作区只是管理范围。
 - 历史：该委员自己的会话与记忆。
 
 所以从模型那一侧看，每个委员收到的 context、可用工具、模型和写权限都不同，等价于不同 agent；只是共用同一套内核代码。
@@ -147,7 +150,7 @@ node server/index.mjs
 
 ```
 data/members/<id>/
-  member.json          {id,name,tagline,kind,workspace,writeRoot,model,mcp,sessions}
+  member.json          {id,name,tagline,kind,workspaces,workshop,writeRoot,model,mcp,sessions}
   persona.md           人格（只由你在面板改）
   memory/core.md       核心记忆（常驻提示词）
   memory/inbox.jsonl   会话用 remember 工具写入的候选
@@ -161,14 +164,14 @@ data/preferences.md    用户级偏好（所有委员共享，紧跟人格之后
 - 技能：技能库是全局的（`data/skills.json`）；委员在设置里勾选。提示词只给名字、用途和全文路径，正文写 `data/skills/<id>.md`，委员需要时自己 read。
 - 会话：`sessions/<sid>.jsonl`，每轮一条 user、一条 assistant（助手那条带 `steps` 工具事件）。
 - `remember` 工具：会话里写入 `memory/inbox.jsonl`；面板「记忆 → 全部转入核心」后才进入常驻提示词。
-- 特派：面板把委员派到一个绝对路径工作区；写根变成该工作区，MCP 仍按委员自己的选择。
+- 特派：面板把委员派到一组绝对路径工作区；写根仍是 `C:/agent`，每个工作区各挂一份 my-workshop，其余 MCP 仍按委员自己的选择。
 
 ## 权限
 
 写权限由 `kernel/tools.mjs` 的 `inside()` 在工具层强制，不靠提示词：
 
 - 读：不受限制。
-- 写：`write` / `edit` 只允许 `member.writeRoots` 里的目录（中央默认 `C:/agent`，特派默认车间目录）。
+- 写：`write` / `edit` 只允许 `member.writeRoots` 里的目录；现在两种委员都只有 `C:/agent`（`store.mjs` 的 `WRITE_ROOT`，读取时强制收回旧值）。
 - 注意：MCP 工具（my-workshop、memory 等）由各自服务执行，不受这层文件工具沙箱约束；给委员挂 MCP 前先确认那个服务自己的边界。
 
 2026-12-12 实测：`read` 能读任意路径；`write` 写 `C:/Windows/...` 返回 `WRITE_OUTSIDE`，写授权目录成功（`tests/tools.test.mjs`）。
@@ -263,7 +266,7 @@ data/                       委员数据（gitignore）
 - **会话菜单**：⋯ 从「输入 rename/clear/delete」改成浮层菜单；改名在侧栏就地输入框，回车保存、Esc 取消。
 - **消息**：助手消息底部加时间戳和「复制」。
 - **概览**：卡片显示 tagline；统计第四格从「MCP 服务器」改成「今日活跃」；新建委员弹窗可填简介、可选模型；状态点颜色与委员页统一（赭红）。
-- **委员设置**：「信息」页改成「概览」键值表（名字/简介/类型/模型/目录/车间/写根/MCP/技能/会话/创建/最近活跃），改名改简介用内联输入框，不再用 `prompt()`。
+- **委员设置**：「信息」页改成「概览」键值表（名字/简介/类型/模型/目录/工作区/写根/MCP/技能/会话/创建/最近活跃），改名改简介用内联输入框，不再用 `prompt()`。
 - **清理**：`app.css` 删掉旧三栏版面的死样式（225 行 → 113 行）。
 
 实测读数（2026-12-10）：
@@ -358,7 +361,8 @@ start.cmd
 - 面板 `/api/state`：`members=3, sessions=3, mcp=3, running=0`；`/`、`/member/<id>`、`/settings` 均 200。
 - `POST /api/members/<id>/sessions/<sid>/messages` 带 `accept: text/event-stream` → 200、`content-type: text/event-stream`；事件顺序 `accepted, session, status×2, text, status×2, final, done`。
 - 流式一轮问「一句话说你是谁、你的写根在哪」→ 回答「我是中央委员 A … 写根在 C:/agent … ok」；transcript 落两行 `user,assistant`。
-- 特派：`POST /dispatch {workspace:C:/agent/workspace}` → `kind=dispatched, writeRoot=C:/agent/workspace`；`POST /revert` → `kind=central, writeRoot=C:/agent`。
+- 特派：`POST /dispatch {workspaces:[...]}` → `kind=dispatched`、`workspaces` 记下全部、写根仍是 `C:/agent`；`POST /revert` → `kind=central`、工作区清空。
+- 多工作区实测（2026-12-13）：派到两个目录后提示词列出两个工作区与各自前缀（`my-workshop`、`my-workshop-<目录名>`），写工作区被 `WRITE_OUTSIDE` 拒，写 `C:/agent` 通过。
 - 技能：「测试技能」→ 返回 `skill-ok`；MCP 测试 my-workshop → 7 个工具；模型 provider/model 保存成功。
 
 ## 边界

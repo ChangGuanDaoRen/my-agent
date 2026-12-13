@@ -271,7 +271,7 @@ $('mCreate').onclick = async () => {
   if (!name) return toast('名字不能为空');
   const kind = $('mKind').value;
   const workspace = $('mWorkspace').value.trim();
-  if (kind === 'dispatched' && !workspace) return toast('特派委员要填一个已存在的工作区');
+  if (kind === 'dispatched' && !workspace) return toast('特派委员要填一个已存在的工作区（写根仍固定 C:/agent）');
   const [provider, model] = String($('mModel').value ?? '').split('\u0000');
   const button = $('mCreate');
   creating = true;

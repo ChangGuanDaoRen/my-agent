@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import {
   ROOT, DATA, MEMBERS, MCP_FILE, MODELS, mcpCatalog, memberDir,
   readJson, writeJson, readText, writeText, readInbox, invalidateCaches,
-  createMember, loadMember, saveMember, createSession, sessionFile,
+  createMember, loadMember, saveMember, dispatchMember, revertMember, createSession, sessionFile,
   readTranscript, memberShell, memberStatus, memberDetail, modelCatalog, modelConfigs, state, allSessions, skillsCatalog, saveSkillsCatalog, id,
   searchSessions, exportSessionMarkdown,
 } from './store.mjs';
@@ -964,36 +964,23 @@ export async function handleApi(req, res, url) {
       if (req.method === 'POST' && parts[3] === 'dispatch') {
         const body = await readBody(req);
         // 两种说法：workspace 单个（老接口） / workspaces 数组（多工作区）。
-        // 第一个是车间（跑 my-workshop 工序的地方），全部都是这个委员可写的目录。
+        // 第一个是主车间（主 my-workshop 实例），其余各有一份；写根不因派遣改变。
         const rawList = Array.isArray(body.workspaces) && body.workspaces.length > 0
           ? body.workspaces
           : (typeof body.workspace === 'string' ? [body.workspace] : []);
-        const list = rawList.map((item) => String(item ?? '').trim()).filter(Boolean);
-        const roots = [];
-        for (const item of list) {
-          const resolved = path.resolve(item);
-          if (!fs.existsSync(resolved)) { sendJson(res, 400, { error: `目录不存在: ${resolved}` }); return true; }
-          if (fs.statSync(resolved).isDirectory() === false) { sendJson(res, 400, { error: `不是目录: ${resolved}` }); return true; }
-          roots.push(resolved);
+        try {
+          dispatchMember(member, rawList);
+        } catch (error) {
+          sendJson(res, 400, { error: String(error?.message ?? error) });
+          return true;
         }
-        if (roots.length === 0) { sendJson(res, 400, { error: '至少给一个工作区' }); return true; }
-        member.kind = 'dispatched';
-        // 只换车间，不动进程目录：会话不必重开，历史消息仍在。
-        member.workshop = roots[0];
-        member.workspace = roots[0];
-        member.writeRoot = roots[0];
-        member.writeRoots = roots;
         saveMember(member);
         sendJson(res, 200, memberDetail(member));
         return true;
       }
 
       if (req.method === 'POST' && parts[3] === 'revert') {
-        member.kind = 'central';
-        member.workshop = 'C:/agent';
-        member.workspace = 'C:/agent/workspace';
-        member.writeRoot = 'C:/agent';
-        member.writeRoots = ['C:/agent'];
+        revertMember(member);
         saveMember(member);
         sendJson(res, 200, memberDetail(member));
         return true;

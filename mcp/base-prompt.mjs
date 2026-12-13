@@ -51,7 +51,7 @@ export function indexSkills({ member, mounted, root }) {
   return out;
 }
 
-function envSection({ workspace, writeRoots, cwd, mounted }) {
+function envSection({ workspaces = [], workspace, writeRoots, cwd, mounted }) {
   const now = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short',
   }).format(new Date());
@@ -60,24 +60,37 @@ function envSection({ workspace, writeRoots, cwd, mounted }) {
     `- 现在：${now}（北京时间）`,
     `- 系统：${os.type()} ${os.release()}（${process.platform}、${os.arch()}）`,
     `- 进程目录（相对路径的基准）：${cwd || '（未配置）'}`,
-    `- 车间/工作区：${workspace || '（未配置）'}`,
+    `- 工作区：${(workspaces.length ? workspaces : (workspace ? [workspace] : [])).join('、') || '（未配置）'}`,
     `- 可写目录：${writeRoots.length ? writeRoots.join('、') : '（未配置，写操作会被拒）'}`,
     `- 已接的 MCP：${mounted.length ? mounted.join('、') : '（无）'}`,
     '机器事实（路径、端口、版本、进程）自己查证，不要猜；查不到就说不确定。',
   ].join(String.fromCharCode(10));
 }
 
-function workshopSection({ member, workspace, mounted }) {
-  const workshop = member.workshop ?? member.writeRoot ?? member.workspace ?? workspace;
-  if (!workshop) return '';
+function workshopSection({ member, workspace, workspaces = [], workshopServers = [], writeRoots = [], mounted }) {
   const kind = member.kind === 'dispatched' ? '特派委员' : '中央委员';
+  const targets = (Array.isArray(workspaces) && workspaces.length > 0)
+    ? workspaces
+    : [member.workshop ?? member.workspace ?? workspace].filter(Boolean);
+  const roots = (Array.isArray(writeRoots) && writeRoots.length > 0)
+    ? writeRoots
+    : (Array.isArray(member.writeRoots) && member.writeRoots.length > 0 ? member.writeRoots : []);
+  const writable = roots.length ? roots.join('、') : '（未配置，写操作会被拒）';
+  const writeRule = `写文件只允许 ${writable}（由文件工具强制，不靠自觉）；工作区里的成品交给 my-workshop 的 promote-file 交付，不要用 write、edit 直接往工作区写。`;
+  if (targets.length === 0) return `${kind}。你还没有被派到工作区；${writeRule}`;
+
   if (!mounted.includes('my-workshop')) {
-    const roots = Array.isArray(member.writeRoots) && member.writeRoots.length ? member.writeRoots : [workshop];
-    return `${kind}。你的车间/工作区：${workshop}；可写目录：${roots.join('、')}；可以读所有文件，写操作只认这些目录（由文件工具强制，不靠自觉）。`;
+    return `${kind}。你负责的工作区：${targets.join('、')}；${writeRule}`;
   }
-  return [
-    `${kind}（车间主任）。你的车间（跑 my-workshop 工序的地方）：${workshop}`,
-    `你能写的目录：${(member.writeRoots ?? [workshop]).join('、')}`,
+
+  const primary = (workshopServers ?? [])[0]?.serverName ?? 'my-workshop';
+  const lines = [
+    `${kind}（车间主任）。你负责 ${targets.length} 个工作区，每个工作区一套 my-workshop 工具：`,
+    ...targets.map((dir) => {
+      const found = (workshopServers ?? []).find((item) => item.workspace === dir);
+      return found ? `- ${dir}（工具前缀 mcp__${found.serverName}__）` : `- ${dir}（未挂工具，只能读）`;
+    }),
+    writeRule,
     '',
     '你不亲自施工：需要模型产出（提炼、成稿、作图、动画）或语义判定时，交给 my-workshop 的工人；你的活是想清楚再派活。',
     '工人五个：extract（提炼、结构化抽取）、draft（成稿）、draw（作图）、animate（动画）、judge（语义验收）。',
@@ -86,14 +99,16 @@ function workshopSection({ member, workspace, mounted }) {
     '派活顺序：',
     '1. 复述任务：要什么产物、什么算做完（验收标准一条一条可判）。',
     '2. 拆中间物：从原始材料到产物要哪些中间数据。',
-    '3. 挑工人：先 mcp__my-workshop__list 看摘要，要完整签名再 list {id}；机械环节直接用 builtins 动作名。名字以 list 的 id 为准，不猜别名。',
+    `3. 挑工人：先 mcp__${primary}__list 看摘要，要完整签名再 list {id}；机械环节直接用 builtins 动作名。名字以 list 的 id 为准，不猜别名。`,
     '4. 写可判的特化参数：「只提炼教材明确写出的条款」「首句给出结论」这种；不写「写得好一点」。要结构化数据就在 extract 给 schema。',
-    '5. 组工序：mcp__my-workshop__run_inline 顺序串，引用写全 $steps.<步骤id>.output.<字段名>（字段名以 outputSchema 为准）；长任务传 waitMs 等一次，不要反复轮询。',
+    `5. 组工序：mcp__${primary}__run_inline 顺序串，引用写全 $steps.<步骤id>.output.<字段名>（字段名以 outputSchema 为准）；长任务传 waitMs 等一次，不要反复轮询。`,
     '6. 验收：字数、包含、文件存在等机械项用 verify-data；要理解的用 judge 并把原文当 reference 传入；结构化验收用 json* 校验。',
     '7. 汇报：做了什么、每步状态、成品在哪、验收结果；失败就改参数重跑，不绕过工人直接写文件。',
     '',
+    '工作区不止一个时，用该工作区那一行给出的前缀调它的 list、run_inline、status；不要把工作区 A 的工序跑到 B 里。',
     '工序是这一次任务临时搭的，不值得存；值得记的是「哪个工人 + 哪组参数」的经验。现有工人表达不了的环节，在汇报里点名缺什么。',
-  ].join(String.fromCharCode(10));
+  ];
+  return lines.join(String.fromCharCode(10));
 }
 
 function rememberSection() {
@@ -161,9 +176,9 @@ function preferencesSection({ memberDir }) {
  * 拼出委员的基础提示词。
  * 挂了 my-agent-base 才有这一段；不挂时内核只注入 persona.md 与 memory/core.md。
  */
-export function buildBriefing({ member = {}, memberDir = '', writeRoots = [], workspace = '', cwd = '', mounted = [], root }) {
+export function buildBriefing({ member = {}, memberDir = '', writeRoots = [], workspace = '', workspaces = [], workshopServers = [], cwd = '', mounted = [], root }) {
   const dataRoot = String(root ?? path.resolve(memberDir, '..', '..'));
-  const sections = [envSection({ workspace, writeRoots, cwd, mounted })];
+  const sections = [envSection({ workspaces, workspace, writeRoots, cwd, mounted })];
   const skills = indexSkills({ member, mounted, root: dataRoot });
   if (skills.length > 0) {
     sections.push([
@@ -171,7 +186,7 @@ export function buildBriefing({ member = {}, memberDir = '', writeRoots = [], wo
       skills.map((skill) => `- ${skill.name}：${skill.description || '（无描述）'}${skill.file ? `（全文：${skill.file}）` : '（无全文文件，按描述理解）'}`).join(String.fromCharCode(10)),
     ].join(String.fromCharCode(10)));
   }
-  const shop = workshopSection({ member, workspace, mounted });
+  const shop = workshopSection({ member, workspace, workspaces, workshopServers, writeRoots, mounted });
   if (shop) sections.push(shop);
   sections.push(rememberSection());
   const mem = memorySection({ mounted });

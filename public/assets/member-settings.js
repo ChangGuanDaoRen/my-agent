@@ -302,19 +302,20 @@ function viewDispatch(box) {
   const central = member.kind === 'central';
   const pick = el('div', 'kindpick');
   const centralBtn = el('button', central ? 'on' : '');
-  centralBtn.append(el('b', '', '中央委员'), el('span', '', '在委员会办公，写根 C:/agent'));
+  centralBtn.append(el('b', '', '中央委员'), el('span', '', '在委员会办公，写根固定 C:/agent'));
   const dispatchedBtn = el('button', central ? '' : 'on');
-  dispatchedBtn.append(el('b', '', '特派委员'), el('span', '', '常驻某个工作区，写根就是那个目录'));
+  dispatchedBtn.append(el('b', '', '特派委员'), el('span', '', '驻一组工作区，写根仍是 C:/agent'));
   pick.append(centralBtn, dispatchedBtn);
   box.append(pick);
 
   const workspace = el('textarea', '');
   workspace.placeholder = 'C:/agent\\projects\\A\nC:/agent\\notes';
   workspace.rows = 3;
-  workspace.value = central ? '' : (member.writeRoots ?? [member.workspace ?? member.writeRoot]).join(String.fromCharCode(10));
+  workspace.value = central ? '' : (member.workspaces ?? []).join(String.fromCharCode(10));
   workspace.style.cssText = 'width:100%;margin-top:12px;padding:8px 12px;border:0.5px solid var(--hair-3);border-radius:var(--r-md);font-size:14px;line-height:22px;resize:vertical';
   const rootsNow = (member.writeRoots ?? [member.writeRoot]).join('、');
-  box.append(workspace, el('div', 'note', `现在：${central ? '中央委员' : '特派委员'}。可写目录：${rootsNow}。第一行是车间（跑 my-workshop 工序的地方），其余是额外的可写目录；每行一个绝对路径。人格、记忆、技能、MCP、会话都保留。`));
+  const workspacesNow = (member.workspaces ?? []).join('、') || '（未派）';
+  box.append(workspace, el('div', 'note', `现在：${central ? '中央委员' : '特派委员'}。工作区：${workspacesNow}。写根固定 ${rootsNow}（文件工具强制，派到工作区也不放开写）。第一行是主车间，其余每个工作区各有一份 my-workshop 工具，按目录名区分；每行一个绝对路径。人格、记忆、技能、MCP、会话都保留。`));
 
   centralBtn.onclick = () => { centralBtn.classList.add('on'); dispatchedBtn.classList.remove('on'); workspace.disabled = true; };
   dispatchedBtn.onclick = () => { dispatchedBtn.classList.add('on'); centralBtn.classList.remove('on'); workspace.disabled = false; workspace.focus(); };
@@ -349,8 +350,8 @@ function viewInfo(box) {
     ['类型', member.kind === 'central' ? '中央委员' : '特派委员'],
     ['模型', `${state.models.providers[member.model.provider]?.displayName ?? member.model.provider} / ${member.model.model}`],
     ['进程目录', member.cwd ?? '—'],
-    ['车间', member.workshop ?? member.writeRoot],
-    ['可写目录', (member.writeRoots ?? [member.writeRoot]).filter(Boolean).join('、') || '—'],
+    ['工作区', (member.workspaces ?? []).join('、') || '—'],
+    ['写根', (member.writeRoots ?? [member.writeRoot]).filter(Boolean).join('、') || '—'],
     ['MCP', (member.mcp ?? []).join('、') || '未挂'],
     ['技能', `${(member.effectiveSkillIds ?? []).length} 个已启用`],
     ['会话', `${member.sessions.length} 个`],
