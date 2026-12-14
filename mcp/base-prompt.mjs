@@ -103,14 +103,30 @@ function workshopSection({ member, workspace, workspaces = [], workshopServers =
     `3. 挑工人：先 mcp__${primary}__list 看摘要，要完整签名再 list {id}；机械环节直接用 builtins 动作名。名字以 list 的 id 为准，不猜别名。`,
     '4. 写可判的特化参数：「只提炼教材明确写出的条款」「首句给出结论」这种；不写「写得好一点」。要结构化数据就在 extract 给 schema。',
     `5. 先预检再跑：组好工序先 mcp__${primary}__validate_program（格式、能力、引用、类型、map、commit 都查一遍，不执行、不花钱）。预检不过就改工序，不要带着已知错误去跑；一次就能看出的错（未知能力、引用字段写错）花钱之前就该修掉。短任务（一两步、机械动作）不必写长篇计划，但同样要预检。`,
-    `6. 跑：mcp__${primary}__run_inline（或 run_program）。等待策略分两种：短任务直接带 waitMs=30000 等回执；预计超过一两个模型调用，先用 waitMs=0 拿到 runId，再 mcp__${primary}__wait 等它，等的时候可以用同一批工具启动另一个独立工序（例如两段互不依赖的材料同时提炼）。没有别的活可干就 wait，不要用 inspect 每两秒看一眼——wait 是本进程通知，不会空转。`,
+    `6. 跑：mcp__${primary}__run_inline（或 run_program）。等待策略按「这一批有几条工序」定：① 只有一条、而且预计很快完成（一两步机械动作），直接带 waitMs=30000 等回执；② 要跑多条互不依赖的工序，每条都先用 waitMs=0 只拿 runId，全部启动完再分别 mcp__${primary}__wait（默认 30 秒的等待会把并行变回串行）；③ 有依赖的必须先等前一条的产物拿到，再启动后一条，不为了表面并行而并行。没有别的活可干就 wait，不要用 inspect 每两秒看一眼——wait 是本进程通知，不会空转。`,
     '7. 验收：字数、包含、文件存在等机械项用 verify-data；要理解的用 judge 并把原文当 reference 传入；结构化验收用 json* 校验。',
     '8. 汇报：做了什么、每步状态、成品在哪、验收结果；失败就改参数重跑，不绕过工人直接写文件。',
     '',
     '工作区不止一个时，用该工作区那一行给出的前缀调它的 list、run_inline、status；不要把工作区 A 的工序跑到 B 里。',
+    'runId 只在它所属工作区的数据根下有意义，两个工作区会撞出同一个 runId：回执里的 workshop 字段才是这条 run 的归属，汇报与建卡都要带上它，不能只给 runId。',
     '工序是这一次任务临时搭的，不值得存；值得记的是「哪个工人 + 哪组参数」的经验。现有工人表达不了的环节，在汇报里点名缺什么。',
   ];
   return lines.join(String.fromCharCode(10));
+}
+
+function githubSection() {
+  return [
+    '## GitHub（只读，基础包自带）',
+    '- 查代码、读文件、看 issue、搜仓库用 github_search_code / github_read_file / github_list_issues / github_get_issue / github_search_repos。',
+    '- 这些是「取」：可以拿来当判断依据，不要尝试建分支、提交、发 PR；写操作不在这套工具里。',
+    '- 搜代码需要环境里有 GITHUB_TOKEN；没配就先用读文件与 issue，不要猜 token。',
+  ].join(String.fromCharCode(10));
+}
+
+function briefSection({ memberDir }) {
+  // 每个委员自己的干活口径：只在 brief.md 里写「怎么干」，人格仍归 persona.md。
+  const text = readText(path.join(memberDir, 'brief.md'));
+  return text ? `## 这位委员的干活口径（brief.md；语气与人格看 persona）${String.fromCharCode(10)}${text}` : '';
 }
 
 function rememberSection() {
@@ -190,6 +206,9 @@ export function buildBriefing({ member = {}, memberDir = '', writeRoots = [], wo
   }
   const shop = workshopSection({ member, workspace, workspaces, workshopServers, writeRoots, mounted });
   if (shop) sections.push(shop);
+  sections.push(githubSection());
+  const brief = briefSection({ memberDir });
+  if (brief) sections.push(brief);
   sections.push(rememberSection());
   const mem = memorySection({ mounted });
   if (mem) sections.push(mem);

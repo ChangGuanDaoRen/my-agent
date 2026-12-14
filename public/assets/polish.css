@@ -177,14 +177,15 @@
    所以版式不随「有话说/没话说」上下跳。我们照这个做：高度写死 3 行，溢出自己裁，
    新句子入场时滚到最底（JS 里做，见 paintLivePanel）。 */
 .live-say {
-  height: calc(3 * 21px);
+  /* 与正文同一字号（正文 17/27）：三行区随之变高，不再是小字窄条 */
+  height: calc(3 * 27px);
   overflow-y: auto;
   overflow-x: hidden;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--ink-2);
-  font-size: 14px;
-  line-height: 21px;
+  font-size: 17px;
+  line-height: 27px;
   scrollbar-gutter: stable;
 }
 

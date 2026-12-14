@@ -203,10 +203,11 @@ function renderSide() {
 
   const list = el('div', 'side-list');
   if (!member.sessions.length) list.append(el('div', 'empty-note', '还没有会话；发第一条消息会自动建一个'));
-  const ordered = [...member.sessions].sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0)
+  const ordered = [...member.sessions].sort((a, b) => ((a.archived ? 1 : 0) - (b.archived ? 1 : 0))
+    || (b.running ? 1 : 0) - (a.running ? 1 : 0)
     || String(b.updatedAt ?? b.createdAt).localeCompare(String(a.updatedAt ?? a.createdAt)));
   for (const session of ordered) {
-    const row = el('button', `side-item${currentSession?.id === session.id ? ' on' : ''}`);
+    const row = el('button', `side-item${currentSession?.id === session.id ? ' on' : ''}${session.archived ? ' archived' : ''}`);
     row.dataset.sid = session.id;
     row.append(el('span', 't', session.title));
     // 一个会话最多一个点：正在跑就显示空心环（这时候「未读」没意义），否则才提示未读实心点。
@@ -524,7 +525,8 @@ function paintLivePanel() {
   // 所以一段话可能比三行长。滚动条只在用户真往上翻了才停手，否则跟着最新一句走。
   const say = $('liveSay');
   if (say) {
-    const text = String(liveState.say ?? '').trim();
+    // 旁白换段不空行：模型可能回两个换行，这里统一压成一个。
+    const text = String(liveState.say ?? '').replace(/\r\n?/g, '\n').replace(/\n\s*\n+/g, '\n').trim();
     const atBottom = say.scrollHeight - say.scrollTop - say.clientHeight < 24;
     if (say.textContent !== text) {
       say.textContent = text;
@@ -572,6 +574,10 @@ function workshopCard(text) {
   const status = String(summary.status ?? '');
   head.append(el('span', `wcard-status ${status}`, statusTextOf(status)));
   head.append(el('span', 'wcard-run', String(summary.runId)));
+  // 多工作区时 runId 会撞号：把工作区根写出来，两张卡才分得清
+  if (typeof summary.workshop === 'string' && summary.workshop !== '') {
+    head.append(el('span', 'wcard-workshop', summary.workshop));
+  }
   const copyButton = el('button', 'wcard-copy', '复制 runId');
   copyButton.type = 'button';
   copyButton.onclick = () => copyText(summary.runId, 'runId 已复制');
@@ -630,9 +636,10 @@ function workshopCard(text) {
       row.append(copy);
       // 文本类产物给一个面板预览入口（内容仍在 my-workshop 那边，不搬进对话）
       const ext = String(item.path).toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? '';
-      if (state?.workshopUrl && ['svg', 'json', 'md', 'txt', 'csv', 'html', 'js', 'mjs', 'py'].includes(ext)) {
+      const previewUrl = workshopRunUrl(summary.runId, summary.programId, summary.workshop);
+      if (previewUrl && ['svg', 'json', 'md', 'txt', 'csv', 'html', 'js', 'mjs', 'py'].includes(ext)) {
         const preview = el('a', 'wcard-copy', '预览');
-        preview.href = workshopRunUrl(summary.runId, summary.programId);
+        preview.href = previewUrl;
         preview.target = '_blank';
         preview.rel = 'noreferrer';
         row.append(preview);
@@ -643,9 +650,10 @@ function workshopCard(text) {
     card.append(box);
   }
 
-  if (typeof state?.workshopUrl === 'string' && state.workshopUrl !== '') {
+  const panelUrl = workshopRunUrl(summary.runId, summary.programId, summary.workshop);
+  if (panelUrl !== '') {
     const link = el('a', 'wcard-link', '在 my-workshop 面板里打开');
-    link.href = workshopRunUrl(summary.runId, summary.programId);
+    link.href = panelUrl;
     link.target = '_blank';
     link.rel = 'noreferrer';
     card.append(link);
@@ -656,8 +664,26 @@ function workshopCard(text) {
 
 /** 面板链接：MY_AGENT_WORKSHOP_URL 配到车间一级（…/w/<车间>）才带得上工序与 run；
  *  只配到根就只能落到控制台——不猜工作区，免得点开是别人的车间。 */
-function workshopRunUrl(runId, programId) {
-  const base = String(state?.workshopUrl ?? '').replace(/\/+$/, '');
+/** 多工作区：按「这条 run 属于哪个工作区」挑面板 URL。
+ *  state.workshopUrls 是 { 工作区路径: 面板 URL }；找不到对应映射就不给链接，
+ *  宁缺勿错链——拿 A 工作区的面板去开 B 的 runId，只会看到别人的任务或者 404。 */
+function workshopBaseFor(workshop) {
+  const wanted = String(workshop ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const map = state?.workshopUrls;
+  if (wanted !== '' && map && typeof map === 'object') {
+    for (const [path, url] of Object.entries(map)) {
+      const normalized = String(path).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (normalized === wanted && typeof url === 'string' && url !== '') return url;
+    }
+  }
+  // 回执里没有工作区（旧数据）或只配了一个 URL 时，退回全局那一个
+  if (wanted === '') return String(state?.workshopUrl ?? '');
+  return '';
+}
+
+function workshopRunUrl(runId, programId, workshop) {
+  const base = workshopBaseFor(workshop).replace(/\/+$/, '');
+  if (base === '') return '';
   const query = `?run=${encodeURIComponent(runId)}`;
   if (/\/w\/[^/]+$/.test(base)) return `${base}/p/${encodeURIComponent(programId)}${query}`;
   return `${base}/${query}`;
@@ -737,10 +763,10 @@ function stepRow(step, result) {
 
 function thinkRow(text) {
   const wrap = el('details', 'step think');
+  // 思考默认展开：只露三行，多了在框里滚；标题仍可点收回。
+  wrap.open = true;
   const summary = el('summary');
   summary.append(el('span', 'caret', '▶'), el('span', 'name', '思考'));
-  const first = String(text || '').split(NL).find((line) => line.trim()) ?? '';
-  summary.append(el('span', 'arg', first.length > 100 ? `${first.slice(0, 100)}…` : first));
   wrap.append(summary, el('div', 'think-body', text ?? ''));
   return wrap;
 }
@@ -841,39 +867,6 @@ function metaRow(item, ctx = {}) {
   if (Number.isFinite(item.firstTokenMs)) bits.push(`首字 ${(item.firstTokenMs / 1000).toFixed(1)}s`);
   if (bits.length) meta.append(el('span', 'a-usage', bits.join(' · ')));
 
-  if (item.text) {
-    const copy = el('button', 'a-copy', '复制');
-    copy.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(item.text);
-        copy.textContent = '已复制';
-        setTimeout(() => { copy.textContent = '复制'; }, 1200);
-      } catch { toast('复制失败'); }
-    };
-    meta.append(copy);
-
-    // 路径按钮：回答里出现绝对路径时，给一个复制入口，最多三个。
-    const seen = new Set();
-    let shown = 0;
-    for (const match of String(item.text).matchAll(/[A-Za-z]:[\\/][^\s"'，。；）)\]]+/g)) {
-      const file = match[0].replace(/[.,;:]+$/, '');
-      if (seen.has(file) || file.length > 200 || shown >= 3) continue;
-      seen.add(file);
-      shown += 1;
-      const pathButton = el('button', 'a-copy', `复制路径：${pathLabel(file)}`);
-      pathButton.title = file;
-      pathButton.onclick = async () => {
-        try { await navigator.clipboard.writeText(file); toast('路径已复制'); } catch { toast('复制失败'); }
-      };
-      meta.append(pathButton);
-    }
-  }
-
-  if (ctx.retry) {
-    const again = el('button', 'a-copy', '重跑');
-    again.onclick = () => { again.disabled = true; ctx.retry(); };
-    meta.append(again);
-  }
   return meta;
 }
 
@@ -1277,14 +1270,21 @@ async function loadQueue() {
 async function queueTurn(kind) {
   const input = $('input');
   const text = String(input?.value ?? '').trim();
-  if (!text) { toast('先写一句要追加的话'); return; }
+  // 只附附件、不写字也是合法的一条消息：附件要跟着队列走，不能只提交正文
+  const attachments = pendingAttachments.slice();
+  if (!text && attachments.length === 0) { toast('先写一句要追加的话，或附一个文件'); return; }
   try {
     if (!currentSession) await ensureSession();
     if (!currentSession) return toast('先建一个会话');
+    const sentAttachKey = attachKeyFor(currentSession.id);
     const out = await api(`/api/members/${member.id}/sessions/${currentSession.id}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ text, role: kind }),
+      body: JSON.stringify({ text, role: kind, ...(attachments.length > 0 ? { attachments } : {}) }),
     });
+    // 入队成功才清本地草稿与附件；失败要留着，用户能直接重试
+    pendingAttachments = [];
+    renderAttachmentTray();
+    clearAttachmentsKey(sentAttachKey);
     input.value = '';
     input.style.height = '';
     clearDraft(currentSession.id);
@@ -1757,6 +1757,13 @@ function sessionMenu(session, anchor) {
     }),
     mk('导出 Markdown', () => {
       window.location.href = `/api/members/${member.id}/sessions/${session.id}/export?format=md`;
+    }),
+    mk(session.archived ? '取消归档' : '归档', async () => {
+      try {
+        await api(`/api/members/${member.id}/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ archived: !session.archived }) });
+        toast(session.archived ? '已取消归档' : '已归档');
+        await load({ state: false });
+      } catch (error) { toast(`操作失败：${error.message}`); }
     }),
     mk('清空记录', () => clearSession(session)),
     mk('删除会话', () => deleteSession(session), true),

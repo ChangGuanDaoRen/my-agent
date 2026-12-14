@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { createFileTools } from '../kernel/tools.mjs';
 import { createHandoffTools } from '../kernel/handoff-tool.mjs';
 import { buildBriefing } from './base-prompt.mjs';
+import { readFile as githubReadFile, listIssues as githubListIssues, getIssue as githubGetIssue, searchRepos as githubSearchRepos, searchCode as githubSearchCode } from './github.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.dirname(HERE);
@@ -93,6 +94,76 @@ const tools = [
       fs.writeFileSync(file, body, 'utf8');
       return `${file}${String.fromCharCode(10)}（${body.split(String.fromCharCode(10)).length} 行）`;
     },
+  },
+  // GitHub 只读：不单独起 HTTP MCP，省掉内核 transport；写操作一律不给。
+  {
+    name: 'github_read_file',
+    description: '读 GitHub 仓库里的文件正文，或列目录。参数 repo=owner/name，path=文件或目录，ref 可选（分支/标签/commit）。只读。',
+    parameters: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: '仓库，写成 owner/name' },
+        path: { type: 'string', description: '文件或目录路径（空表示仓库根）' },
+        ref: { type: 'string', description: '可选：分支、标签或 commit' },
+      },
+      required: ['repo'],
+    },
+    execute: (input) => githubReadFile(input),
+  },
+  {
+    name: 'github_list_issues',
+    description: '列一个 GitHub 仓库的 issue（不含 PR）。只读。',
+    parameters: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: '仓库，写成 owner/name' },
+        state: { type: 'string', enum: ['open', 'closed', 'all'], description: '默认 open' },
+        limit: { type: 'number', description: '最多几条，1–100，默认 20' },
+      },
+      required: ['repo'],
+    },
+    execute: (input) => githubListIssues(input),
+  },
+  {
+    name: 'github_get_issue',
+    description: '读一个 GitHub issue 的正文与评论（默认带评论）。只读。',
+    parameters: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: '仓库，写成 owner/name' },
+        number: { type: 'number', description: 'issue 编号' },
+        comments: { type: 'boolean', description: '是否带评论，默认 true' },
+      },
+      required: ['repo', 'number'],
+    },
+    execute: (input) => githubGetIssue(input),
+  },
+  {
+    name: 'github_search_repos',
+    description: '按关键词搜 GitHub 仓库，返回 full_name、星数和简介。只读。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '搜索词，可用 GitHub 搜索语法' },
+        limit: { type: 'number', description: '最多几条，1–30，默认 10' },
+      },
+      required: ['query'],
+    },
+    execute: (input) => githubSearchRepos(input),
+  },
+  {
+    name: 'github_search_code',
+    description: '搜 GitHub 代码，需要 GITHUB_TOKEN；可限定 repo。只读。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '搜索词，可用 GitHub 搜索语法' },
+        repo: { type: 'string', description: '可选：限定 owner/name' },
+        limit: { type: 'number', description: '最多几条，1–30，默认 10' },
+      },
+      required: ['query'],
+    },
+    execute: (input) => githubSearchCode(input),
   },
   ...fileTools,
   // 长任务交接也挂在这个 MCP 上：内核不保留任何非 MCP 工具

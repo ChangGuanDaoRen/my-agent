@@ -55,7 +55,9 @@ export function normalizeArgs(value, depth = 0) {
 export function callFingerprint(name, rawArgs) {
   // 用哈希而不是截断：长参数（edit 的 oldText、write 的 content）截到 300 字后，
   // 前缀相同但内容不同的两次调用会被误判成重复。
-  const normalized = JSON.stringify(normalizeArgs(parseArgs(rawArgs)));
+  // 参数坏了也要参与指纹：以前坏 JSON 统一变成 {}，不同的坏调用会被当成同一个调用。
+  const parsed = parseArgs(rawArgs);
+  const normalized = parsed.ok ? JSON.stringify(normalizeArgs(parsed.value)) : `INVALID:${String(rawArgs ?? '')}`;
   return `${name}::${crypto.createHash('sha1').update(normalized).digest('hex')}`;
 }
 
@@ -90,16 +92,43 @@ const PLAN_SECTION = [
   '- 写完就停：等委员长点头再动手；非要动手才能验证的，在文件里写清需要做什么。',
 ].join(String.fromCharCode(10));
 
+// 规划模式的工具白名单：只有明确列出的只读/查询工具放行，未知工具、未登记工具一律拒绝。
+// 以前是黑名单（没命中就放行）：新挂一个 MCP 就等于在规划模式下拿到了写权限。
+const PLAN_ALLOWED_SHORT = new Set([
+  // my-agent-base：读与查
+  'read', 'ls', 'glob', 'grep', 'search_sessions', 'handoff_read',
+  // 记忆：只许查不许写
+  'memory_search', 'memory_get',
+  // 联网检索：只读
+  'search', 'fetch',
+  // 本机事实：只读
+  'machine_sections', 'machine_get', 'machine_search',
+  // 人格与简报
+  'identity', 'briefing',
+  // GitHub 只读（基础包）
+  'github_read_file', 'github_list_issues', 'github_get_issue', 'github_search_repos', 'github_search_code',
+  // 规划模式唯一的写口子
+  PLAN_WRITE_TOOL,
+]);
+// 服务级白名单：只有本地可信的这几个 MCP 才可能进白名单。
+// 不读外部 MCP 自报的 readOnlyHint——它只是自述，不是本地策略。
+const PLAN_ALLOWED_SERVERS = new Set(['my-agent-base', 'memory', 'search', 'machine', 'persona']);
+
 function planAllows(tool) {
-  // 本地工具现在都以 mcp__my-agent-base__write 这种名字出现，按最后一段判断。
-  const shortName = tool.name.includes('__') ? tool.name.slice(tool.name.lastIndexOf('__') + 2) : tool.name;
-  // 规划模式下只多这一个写口子（写规划文件），其余写类工具一律挡。
+  const name = String(tool?.name ?? '');
+  if (name === '') return false;
+  let server = '';
+  let shortName = name;
+  if (name.startsWith('mcp__')) {
+    const at = name.indexOf('__', 5);
+    if (at > 0) {
+      server = name.slice(5, at);
+      shortName = name.slice(at + 2);
+    }
+  }
+  if (server === '' || !PLAN_ALLOWED_SERVERS.has(server)) return false;
   if (shortName === PLAN_WRITE_TOOL) return true;
-  if (PLAN_BLOCKED.has(tool.name) || PLAN_BLOCKED.has(shortName)) return false;
-  // my-workshop 可能有多份（一个工作区一份，名字是 my-workshop 或 my-workshop-<目录>）
-  if (/^mcp__my-workshop(__|-)/.test(tool.name)) return false;
-  if (/(^|__)memory_(add|supersede)$/.test(tool.name)) return false;
-  return true;
+  return PLAN_ALLOWED_SHORT.has(shortName);
 }
 
 function wireToolName(server, tool) {
@@ -131,14 +160,29 @@ function messagesForWire(messages, llm) {
   });
 }
 
+/**
+ * 解析工具参数。非法 JSON / 非对象一律算错误：返回 { ok:false, error }，
+ * 由调用方回一条结构化 tool_result 并且不执行——不能像以前那样静默变成空对象继续跑。
+ */
 function parseArgs(raw) {
-  if (typeof raw !== 'string' || raw.trim() === '') return {};
+  if (raw === undefined || raw === null) return { ok: true, value: {} };
+  if (typeof raw !== 'string' || raw.trim() === '') return { ok: true, value: {} };
+  let parsed;
   try {
-    const value = JSON.parse(raw);
-    return value && typeof value === 'object' ? value : {};
-  } catch {
-    return {};
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    return {
+      ok: false,
+      error: `TOOL_ARGS_INVALID:参数不是合法 JSON（${String(error?.message ?? error)}）；按工具签名重新给出一个对象参数`,
+    };
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: `TOOL_ARGS_INVALID:参数必须是对象，收到的是 ${Array.isArray(parsed) ? 'array' : typeof parsed}`,
+    };
+  }
+  return { ok: true, value: parsed };
 }
 
 /**
@@ -737,7 +781,10 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
     }
     if (items.length === 0) return 0;
     for (const item of items) {
-      const message = { role: 'user', content: `（运行中追加的指令）${item.text}` };
+      // 追加的指令也要带附件：以前只取 item.text，用户附的图与文件在模型那一侧根本不存在。
+      const label = `（运行中追加的指令）${item.text}`;
+      const vision = withVision(label, llm.model, item.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
+      const message = { role: 'user', content: vision?.parts ?? vision?.text ?? label };
       messages.push(message);
       appendHistory(memberDir, sessionId, [message]);
     }
@@ -835,7 +882,9 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         if (followups.length > 0) {
           const [next, ...rest] = followups;
           if (rest.length > 0) await appendQueueMany(queuePath, rest);
-          const message = { role: 'user', content: next.text };
+          // 后续任务同样要带附件（与普通消息同一套解析：图片走视觉、文本文件附说明）
+          const vision = withVision(next.text, llm.model, next.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
+          const message = { role: 'user', content: vision?.parts ?? vision?.text ?? next.text };
           messages.push(message);
           appendHistory(memberDir, sessionId, [message]);
           emit({ type: 'followup_started', id: next.id, text: next.text });
@@ -882,7 +931,10 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       }
 
       // 把参数解析与「调用开始」事件先按模型给出的顺序做完；执行可以并行，结果回填必须按原顺序。
-      const toolCalls = assistantCalls.map((call) => ({ call, args: parseArgs(call.function.arguments) }));
+      const toolCalls = assistantCalls.map((call) => {
+        const parsed = parseArgs(call.function.arguments);
+        return parsed.ok ? { call, args: parsed.value } : { call, args: {}, argsError: parsed.error };
+      });
       for (const { call, args } of toolCalls) {
         emit({ type: 'tool_call', callId: call.id, tool: call.function.name, input: args });
         appendEvent(memberDir, sessionId, {
@@ -891,10 +943,15 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         });
       }
 
-      const executeToolCall = async ({ call, args }) => {
+      const executeToolCall = async ({ call, args, argsError }) => {
         const toolStartedAt = Date.now();
         let resultText = '';
         let status = 'completed';
+        // 参数坏了就不执行：回一条结构化 tool_result 让模型自己改，
+        // 而不是把坏参数当空对象跑下去（可能触发工具的默认行为或误操作）。
+        if (argsError) {
+          return { call, status: 'error', resultText: argsError, ms: Date.now() - toolStartedAt };
+        }
         const tool = chatTools.find((item) => item.name === call.function.name);
         if (!tool) {
           status = 'error';

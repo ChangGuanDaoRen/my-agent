@@ -53,7 +53,7 @@ export async function writeQueue(file, list) {
 }
 
 /** 入队；同 kind + 同文本在 windowMs 内重复提交只算一次（连点两次不会排两条）。 */
-export async function appendQueue(file, item, options = {}) {
+async function appendQueueUnlocked(file, item, options = {}) {
   if (!item || !QUEUE_KINDS.has(item.kind) || typeof item.text !== 'string' || item.text.trim() === '') {
     throw new Error('BAD_QUEUE_ITEM');
   }
@@ -77,7 +77,7 @@ export async function appendQueue(file, item, options = {}) {
 }
 
 /** 批量入队（不做去重）：内核把没消费完的 follow-up 写回时用。 */
-export async function appendQueueMany(file, items) {
+async function appendQueueManyUnlocked(file, items) {
   const list = await readQueue(file);
   const nowMs = Date.now();
   const added = [];
@@ -96,7 +96,7 @@ export async function appendQueueMany(file, items) {
 }
 
 /** 取走某一类的全部条目（内核在回合边界调用），剩下的写回。 */
-export async function takeQueue(file, kind) {
+async function takeQueueUnlocked(file, kind) {
   const list = await readQueue(file);
   const taken = list.filter((entry) => entry.kind === kind);
   if (taken.length === 0) return [];
@@ -104,10 +104,99 @@ export async function takeQueue(file, kind) {
   return taken;
 }
 
-export async function removeQueueItem(file, id) {
+async function removeQueueItemUnlocked(file, id) {
   const list = await readQueue(file);
   const next = list.filter((entry) => entry.id !== id);
   if (next.length === list.length) return { removed: false, items: list };
   await writeQueue(file, next);
   return { removed: true, items: next };
+}
+
+/* ---------------- 跨进程互斥 ---------------- */
+
+// 为什么要有它：server 进程与 kernel 进程会同时读写同一个队列文件，
+// 而入队/消费/删除都是「读 JSON → 改 → 写回」。临时文件 + rename 只保证单次写是原子的，
+// 保证不了整个读-改-写窗口，两个进程交错就会互相覆盖、把消息丢掉。
+const LOCK_STALE_MS = 15_000;
+const LOCK_TIMEOUT_MS = 10_000;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isAlivePid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+/**
+ * 文件级互斥：open(lock, 'wx') 原子抢锁，锁里写持有者 pid 与时间；
+ * 抢不到就看是不是陈旧锁（持有者死了 / 超过 15 秒没更新 / 是本进程泄漏的旧锁），收拾掉再抢。
+ */
+async function withFileLock(file, fn) {
+  const lock = `${file}.lock`;
+  const startedMs = Date.now();
+  await fsp.mkdir(path.dirname(lock), { recursive: true });
+  for (;;) {
+    let handle = null;
+    try {
+      handle = await fsp.open(lock, 'wx');
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    if (handle) {
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
+        return await fn();
+      } finally {
+        await handle.close().catch(() => {});
+        await fsp.rm(lock, { force: true }).catch(() => {});
+      }
+    }
+
+    const info = await fsp
+      .readFile(lock, 'utf8')
+      .then((text) => {
+        try {
+          return JSON.parse(text);
+        } catch {
+          return null;
+        }
+      })
+      .catch(() => null);
+    const heldMs = info && Number.isFinite(info.at) ? Date.now() - info.at : LOCK_STALE_MS + 1;
+    // 本进程的锁：说明是上一次操作异常退出留下的，直接收拾
+    const own = info?.pid === process.pid;
+    const holderGone = Number.isInteger(info?.pid) && info.pid > 0 && !isAlivePid(info.pid);
+    if (!info || own || holderGone || heldMs > LOCK_STALE_MS) {
+      await fsp.rm(lock, { force: true }).catch(() => {});
+      continue;
+    }
+    if (Date.now() - startedMs > LOCK_TIMEOUT_MS) {
+      throw new Error(`QUEUE_LOCK_TIMEOUT:${path.basename(file)}（另一个进程持锁超过 ${LOCK_TIMEOUT_MS}ms）`);
+    }
+    await sleepMs(15);
+  }
+}
+
+// 对外仍用原来四个名字：读写窗口全部进锁，调用方不用改
+export async function appendQueue(file, item, options = {}) {
+  return withFileLock(file, () => appendQueueUnlocked(file, item, options));
+}
+
+export async function appendQueueMany(file, items) {
+  return withFileLock(file, () => appendQueueManyUnlocked(file, items));
+}
+
+export async function takeQueue(file, kind) {
+  return withFileLock(file, () => takeQueueUnlocked(file, kind));
+}
+
+export async function removeQueueItem(file, id) {
+  return withFileLock(file, () => removeQueueItemUnlocked(file, id));
 }

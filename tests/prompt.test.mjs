@@ -141,3 +141,14 @@ test('briefing：没挂 memory 就不教 memory_* 工具，挂了才教', async 
   assert.doesNotMatch(brief(ctx, ['my-agent-base']), /mcp__memory__/);
   assert.match(brief(ctx, ['my-agent-base', 'memory']), /mcp__memory__/);
 });
+
+test('briefing：GitHub 只读段常驻；brief.md 只管干活，不混人格', async () => {
+  const ctx = await fixture();
+  await fs.writeFile(path.join(ctx.memberDir, 'brief.md'), '先看证据再下结论。', 'utf8');
+  const text = brief(ctx, ['my-agent-base']);
+  assert.match(text, /## GitHub（只读，基础包自带）/);
+  assert.match(text, /github_read_file/);
+  assert.match(text, /## 这位委员的干活口径/);
+  assert.match(text, /先看证据再下结论/);
+  assert.doesNotMatch(text, /你是一个测试委员/, '人格只由 persona 提供，不进基础提示词');
+});

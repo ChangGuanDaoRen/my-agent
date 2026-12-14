@@ -256,6 +256,8 @@ button, input, select, textarea { font: inherit; }
 }
 .side-item:hover { background: var(--hover); }
 .side-item.on { background: var(--hover); box-shadow: inset 2px 0 0 var(--blue); font-weight: 500; }
+.side-item.archived { opacity: 0.45; }
+.side-item.archived .t { font-style: italic; }
 .side-item:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
 .side-item .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-item .more {
@@ -479,10 +481,9 @@ button, input, select, textarea { font: inherit; }
 .think > summary { color: var(--ink-3); }
 .think-body {
   margin: 2px 0 8px 18px;
-  padding: 8px 12px;
-  /* 展开后只占三行，多了自己滚（2026-12-13 用户令）：原来一展开就是好几屏，
-     正文被顶到看不见。3 行＋上下 padding 16px = 79px。 */
-  max-height: 79px;
+  padding: 2px 0 2px 12px;
+  /* 默认展开三行：3×21px 正文 + 上下 2px 内边距 = 67px，再多就在框里滚。 */
+  max-height: 67px;
   overflow-y: auto;
   scrollbar-gutter: stable;
   border-left: 2px solid var(--hair-2);

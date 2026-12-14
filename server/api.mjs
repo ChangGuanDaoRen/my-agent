@@ -409,7 +409,20 @@ export async function handleApi(req, res, url) {
 
     if (req.method === 'GET' && url.pathname === '/api/models') {
       // workshopUrl 给面板用：没配就不显示「在面板里打开」，宁缺勿错链
-      sendJson(res, 200, { models: modelCatalog(), workshopUrl: String(process.env.MY_AGENT_WORKSHOP_URL ?? '') });
+      // workshopUrls：多工作区映射 { 工作区根: 面板URL }，由 MY_AGENT_WORKSHOP_URLS（JSON）提供。
+      // 只配一个 workshopUrl 时它只代表那一个工作区，不能拿去给别的工作区的任务拼链接。
+      let workshopUrls = {};
+      try {
+        const parsed = JSON.parse(String(process.env.MY_AGENT_WORKSHOP_URLS ?? '{}'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) workshopUrls = parsed;
+      } catch {
+        workshopUrls = {};
+      }
+      sendJson(res, 200, {
+        models: modelCatalog(),
+        workshopUrl: String(process.env.MY_AGENT_WORKSHOP_URL ?? ''),
+        workshopUrls,
+      });
       return true;
     }
     if (req.method === 'GET' && url.pathname === '/api/doctor') { sendJson(res, 200, doctorReport()); return true; }
@@ -868,6 +881,11 @@ export async function handleApi(req, res, url) {
         if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
         const body = await readBody(req);
         if (body.title !== undefined) session.title = String(body.title).slice(0, 80);
+        if (body.archived !== undefined) {
+          const { running } = await import('./runtime.mjs');
+          if (body.archived && running.has(`${member.id}/${parts[4]}`)) { sendJson(res, 409, { error: '这个会话正在跑，先停止或等它结束' }); return true; }
+          session.archived = !!body.archived;
+        }
         saveMember(member);
         sendJson(res, 200, { session });
         return true;

@@ -30,6 +30,12 @@ const longSession = store.createSession(member, '滚动冒烟');
   }
   const longFile = store.sessionFile(member.id, longSession.id);
   fs.mkdirSync(path.dirname(longFile), { recursive: true });
+  lines.push(JSON.stringify({
+    at: new Date().toISOString(),
+    role: 'assistant',
+    text: '这一轮带一段思考。',
+    steps: [{ kind: 'thinking', text: '先确认用户要的是三行高度；再核对字号与行高，最后把默认展开状态写进 details。' }],
+  }));
   lines.push(JSON.stringify({ at: new Date().toISOString(), role: 'user', text: '这一条故意没有回答' }));
   fs.writeFileSync(longFile, `${lines.join('\n')}\n`, 'utf8');
 }
@@ -81,6 +87,18 @@ try {
   if (!shellData.liveSay) failed = true;
   console.log(`${shellData.liveTools || shellData.liveNote ? '失败' : '通过'}  顶部只留旁白（没有工具流水与提示行）`);
   if (shellData.liveTools || shellData.liveNote) failed = true;
+  const liveStyle = JSON.parse(await memberPage.evaluate(`(() => { const box = document.querySelector('#liveSay'); const css = getComputedStyle(box); return JSON.stringify({ font: css.fontSize, height: box.getBoundingClientRect().height, blank: /\\n\\s*\\n/.test(box.textContent ?? '') }); })()`));
+  console.log(`${liveStyle.font === '17px' && liveStyle.height >= 80 ? '通过' : '失败'}  旁白与正文同字号、三行区变高（${liveStyle.font} / ${Math.round(liveStyle.height)}px）`);
+  if (!(liveStyle.font === '17px' && liveStyle.height >= 80)) failed = true;
+  console.log(`${liveStyle.blank ? '失败' : '通过'}  旁白没有空行分段`);
+  if (liveStyle.blank) failed = true;
+  const leftovers = JSON.parse(await memberPage.evaluate(`(() => { const body = document.querySelector('.think-body'); const think = document.querySelector('.think'); return JSON.stringify({ metaButtons: document.querySelectorAll('#transcript .a-meta .a-copy').length, thinkArg: document.querySelectorAll('.think > summary .arg').length, thinkOpen: think ? think.open : null, thinkMax: body ? getComputedStyle(body).maxHeight : 'none' }); })()`));
+  console.log(`${leftovers.metaButtons === 0 ? '通过' : '失败'}  消息底部不再有复制/路径/重跑按钮（${leftovers.metaButtons}）`);
+  if (leftovers.metaButtons !== 0) failed = true;
+  console.log(`${leftovers.thinkArg === 0 ? '通过' : '失败'}  思考标题不再带省略预览`);
+  if (leftovers.thinkArg !== 0) failed = true;
+  console.log(`${leftovers.thinkOpen === true && leftovers.thinkMax === '67px' ? '通过' : '失败'}  思考默认展开三行（open=${leftovers.thinkOpen} / max-height=${leftovers.thinkMax}）`);
+  if (!(leftovers.thinkOpen === true && leftovers.thinkMax === '67px')) failed = true;
   const usage = await memberPage.evaluate(`JSON.stringify({ parts: document.querySelectorAll('#cusage .u').length, hasIn: !!document.querySelector('#cusage .u-in'), hasOut: !!document.querySelector('#cusage .u-out'), hasCtx: !!document.querySelector('#cusage .u-ctx') })`);
   const usageData = JSON.parse(usage);
   console.log(`${usageData.hasIn && usageData.hasOut && usageData.hasCtx && usageData.parts >= 4 ? '通过' : '失败'}  用量行分色（${usageData.parts} 段）`);
