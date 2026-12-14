@@ -367,6 +367,8 @@ button, input, select, textarea { font: inherit; }
 
 /* 条目：进程行距 4，回复之间 12 */
 .turn { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+/* 等首字期间这一轮先不占位（作者样式里的 display:flex 会盖掉浏览器默认的 [hidden]） */
+.turn[hidden] { display: none; }
 .turn:first-child { margin-top: 0; }
 
 /* 用户气泡：右对齐，半径 20，浅蓝底，内边距 10/16，14/22 */

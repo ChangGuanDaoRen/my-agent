@@ -1815,6 +1815,8 @@ async function sendTurn(payload) {
   turn.append(steps, body);
   box.append(turn);
   live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '' };
+  // 等首字期间先不占位（见 ensurePassiveLive 的说明）：有内容再显示这一轮
+  turn.hidden = true;
   // 不替人往下滚：新内容在上方长大，右下角箭头提示还没看
 
   streaming = true;
@@ -1935,6 +1937,7 @@ function repaintStrip(force = false) {
 
 function paintLive(text, force = false) {
   if (!live) return;
+  revealLive();
   const now = Date.now();
   if (!force && now - lastPaint < 80) return;
   lastPaint = now;
@@ -1942,8 +1945,14 @@ function paintLive(text, force = false) {
   follow();
 }
 
+/** 这一轮开始有内容了才让它占位（等首字期间不显示空块）。 */
+function revealLive() {
+  if (live?.turn?.hidden) live.turn.hidden = false;
+}
+
 function handle(event) {
   if (!live) return;
+  revealLive();
   if (event.type === 'thinking') {
     // 思考只往两处放：实时区（尾巴几行，看现在在想什么）+ 回复最下面那个可展开块（全文）。
     live.thinkingText += event.text ?? '';
@@ -2925,8 +2934,10 @@ function ensurePassiveLive() {
   turn.append(steps, body);
   box.append(turn);
   live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '' };
-  // 刷新后内核往往正在等首字（几十秒没有新事件），先给个占位，不然实时区一直是空的。
-  body.append(el('div', 'empty-note', '运行中，等待模型…'));
+  // 等首字的时候不再放「运行中，等待模型…」占位：那是一个 40px 上下留白的块，
+  // 会把整段对话顶开一屏。状态在顶部实时条上已经有了（运行中 + 已跑多久），
+  // 这里先不占位，第一个事件到了再显示这一轮。
+  turn.hidden = true;
   // 不要在这里强制贴底：用户可能正在往上翻，接上实时流时不能把他的视线拽走。
   follow();
 }
