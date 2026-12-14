@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -146,46 +147,39 @@ test('/json/new 只接受连接不回包：报 CDP_HTTP_TIMEOUT，不无限挂',
   assert.ok(Date.now() - started < 3000, `要有界返回，实际 ${Date.now() - started}ms`);
 });
 
-test('/json/close 不回包时，page.close() 也要有界返回', async (t) => {
-  const executable = await availableBrowser();
-  if (!executable) { t.skip('这台机器没有可用浏览器'); return; }
-  const http2 = await import('node:http');
-  const page = http2.createServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'text/html' });
-    res.end('<h1>ok</h1>');
-  });
-  await new Promise((resolve) => page.listen(0, '127.0.0.1', resolve));
-  const url = `http://127.0.0.1:${page.address().port}/`;
-  const browser = await cdp.launchBrowser({ timeoutMs: 20000 });
+test('/json/close 不回包时，关页也要有界返回（不挂死清理路径）', async () => {
+  // 直接测清理用的那个端点：调试口「收连接但不回包」时，关页不能把整次收尾拖住。
+  const server = await fakeCdp({ close: 'hang' });
+  const started = Date.now();
   try {
-    const opened = await cdp.openPage(browser, url, { timeoutMs: 15000 });
-    // 把浏览器的 /json/close 变得很慢：用一个代理端口不可行，这里直接验证时限参数生效
-    const started = Date.now();
-    await opened.close();
-    assert.ok(Date.now() - started < 5000, `关页要有界，实际 ${Date.now() - started}ms`);
-    assert.equal(opened.pendingCount(), 0);
+    await __test.closeTarget({ port: server.port }, 'target-1');
   } finally {
-    await page.close();
-    await browser.close();
+    await server.close();
   }
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 6000, `关页要有界（实测 ${elapsed}ms）`);
 });
 
 /* ---------------- 收尾语义 ---------------- */
 
-test('外部信号结束浏览器后 close()：不误报残留、不空等超时', async (t) => {
-  const executable = await availableBrowser();
-  if (!executable) { t.skip('这台机器没有可用浏览器'); return; }
-  const browser = await cdp.launchBrowser({ timeoutMs: 20000 });
-  const pid = browser.diagnostics().pid;
-  // 从外部杀掉（模拟用户/系统结束进程）
-  try { process.kill(pid, 'SIGKILL'); } catch { /* 已经没了 */ }
-  // 等退出事件真的被记录到
+test('被外部信号结束的进程：close() 不误报残留、不空等超时', async () => {
+  // 用一个真实的长驻进程代表「浏览器」：外部 SIGKILL 之后，收尾必须立刻认出「已经退出」，
+  // 而不是等满超时再强杀一次。用真进程（而不是模拟对象）才测得到 exit/signalCode 的真实行为。
+  const profile = await scratch('cdp-signal-');
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  const exit = __test.trackExit(child);
+  // 等它真的起来
   for (let i = 0; i < 100; i += 1) {
-    if (browser.diagnostics().exited?.settled) break;
-    await sleep(30);
+    try { process.kill(child.pid, 0); break; } catch { await sleep(20); }
+  }
+  // 从外部杀掉（模拟用户/系统结束进程）
+  try { process.kill(child.pid, 'SIGKILL'); } catch { /* 已经没了 */ }
+  for (let i = 0; i < 200; i += 1) {
+    if (exit.state.settled) break;
+    await sleep(20);
   }
   const started = Date.now();
-  const closed = await browser.close();
+  const closed = await __test.finalizeClose({ child, exit, profile, notes: [], describe: () => '假浏览器' });
   const elapsed = Date.now() - started;
   assert.equal(closed.exited, true, `必须识别出进程已经退出：${JSON.stringify(closed)}`);
   assert.equal(closed.closed, true);

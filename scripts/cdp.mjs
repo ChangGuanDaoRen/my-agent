@@ -234,6 +234,9 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
       '--remote-debugging-port=0',
       `--user-data-dir=${profile}`, 'about:blank',
     ], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+    // 不因为「这个浏览器还活着」而拖住事件循环：面板自己有 HTTP 服务撑着，
+    // 而测试/脚本里一个漏关的浏览器会让进程永远退不出去（CI 上表现为作业挂死）。
+    child.unref?.();
 
     // spawn 失败（ENOENT / EACCES / ENOEXEC）是异步事件；不接住会变成未捕获异常把整个进程带走。
     child.once('error', (error) => { spawnError = error; });
@@ -551,4 +554,4 @@ export const waitForText = (selector, timeoutMs = 12000) => `(async () => {
 
 // 仅测试用：暴露进程收尾两个内部步骤，好在不依赖真实「不可杀进程」的情况下断言
 // 「没确认退出就不删 profile」这类不变量。生产代码不引用。
-export const __test = { stopChild, finalizeClose, trackExit, fetchBounded };
+export const __test = { stopChild, finalizeClose, trackExit, fetchBounded, closeTarget };
