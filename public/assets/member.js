@@ -69,30 +69,86 @@ function restoreDraft() {
 }
 
 /* ---------------- 未确认的发送（outbox） ----------------
- * 发消息时先把「这一次要发什么」落一份到 localStorage，再清输入框。之后分三种结局：
- *   accepted           收到服务端的第一条 accepted 事件 → 服务端确实收下了；
- *   not-accepted       请求失败且核对会话记录里没有这条 → 内容放回输入框（附件一起）；
- *   unknown            请求失败、又核对不了会话 → 只保留 outbox，提示人自己决定，绝不自动重发。
- * 这样刷新页面、断网、SSE 中途断掉都不会静默吃掉输入，也不会因为「恢复后自动重发」而重复执行。
+ * 发消息时先把「这一次要发什么」落一份到 localStorage，再动输入框。之后分三种结局：
+ *   accepted        收到服务端 accepted 事件，或会话记录/运行状态证明服务端收下了；
+ *   not-accepted    请求失败且核对确认服务端没有这条 → 内容还给用户（附件一起）；
+ *   unknown         核对不了 → 保留记录，提示人自己决定，绝不自动重发。
+ *
+ * 三条硬约束（这一轮补的）：
+ *   1. 持久化失败必须让调用方知道，且**不能**趁机清空输入框；
+ *   2. 记录按 submissionId 分开存，未确认的提交不会被新提交静默覆盖；
+ *   3. 一切修改/删除都按 id 进行；异步核对期间新起的提交不会被旧流程碰掉。
+ * 旧版存的是单条对象，读的时候自动迁移，不需要用户做任何事。
  */
 const OUTBOX_PREFIX = 'my-agent:outbox';
 function outboxKey() { return `${OUTBOX_PREFIX}:${memberId}`; }
-function readOutbox() {
+
+function outboxStore() {
   try {
     const raw = localStorage.getItem(outboxKey());
-    const parsed = raw ? JSON.parse(raw) : null;
-    return parsed && typeof parsed.text === 'string' ? parsed : null;
-  } catch { return null; }
-}
-function writeOutbox(value) {
-  try {
-    if (!value) localStorage.removeItem(outboxKey());
-    else localStorage.setItem(outboxKey(), JSON.stringify(value));
-  } catch { /* 隐私模式禁 localStorage 就算了 */ }
+    if (!raw) return { v: 2, items: [] };
+    const parsed = JSON.parse(raw);
+    // 兼容上一版：单条 { id, sessionId, text, ... }
+    if (parsed && typeof parsed.text === 'string' && !Array.isArray(parsed.items)) {
+      return { v: 2, items: [parsed] };
+    }
+    if (parsed && Array.isArray(parsed.items)) {
+      return {
+        v: 2,
+        items: parsed.items.filter((item) => item && typeof item.id === 'string' && typeof item.text === 'string'),
+      };
+    }
+    return { v: 2, items: [] };
+  } catch {
+    return { v: 2, items: [] };
+  }
 }
 
-/** 会话记录里有没有这条用户消息：用来判断「服务端到底收没收到」，不靠猜。 */
-async function sessionHasUserMessage(sessionId, text, sinceMs) {
+/** 写回 outbox：成功与否必须让调用方知道（以前是静默吞掉）。 */
+function saveOutboxStore(store) {
+  try {
+    if (!store.items.length) localStorage.removeItem(outboxKey());
+    else localStorage.setItem(outboxKey(), JSON.stringify({ v: 2, items: store.items }));
+    return { ok: true };
+  } catch (error) {
+    const name = String(error?.name ?? '');
+    const message = String(error?.message ?? error);
+    const quota = name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED' || /quota|exceed/i.test(message);
+    return { ok: false, quota, error: message };
+  }
+}
+
+function outboxList() { return outboxStore().items; }
+function outboxFind(id) { return outboxList().find((item) => item.id === id) ?? null; }
+function outboxPut(record) {
+  const store = outboxStore();
+  const at = store.items.findIndex((item) => item.id === record.id);
+  if (at >= 0) store.items[at] = { ...store.items[at], ...record };
+  else store.items.push(record);
+  return saveOutboxStore(store);
+}
+function outboxPatch(id, patch) {
+  const store = outboxStore();
+  const at = store.items.findIndex((item) => item.id === id);
+  if (at < 0) return { ok: true, missing: true };
+  store.items[at] = { ...store.items[at], ...patch };
+  return saveOutboxStore(store);
+}
+/** 只按 id 删一条；绝不「清空全部」（否则可能删掉别人刚起的新提交）。 */
+function outboxDrop(id) {
+  const store = outboxStore();
+  const next = store.items.filter((item) => item.id !== id);
+  if (next.length === store.items.length) return { ok: true, missing: true };
+  return saveOutboxStore({ v: 2, items: next });
+}
+
+/**
+ * 会话记录里有没有这次提交。
+ * 新记录带 submissionId → 精确比对；没有这个字段的旧记录 → 退回「正文 + 时间窗」。
+ * 关键是：正文相同但 submissionId 不同的记录**不算**（那就是另一次提交）。
+ */
+async function sessionHasUserMessage(submission) {
+  const sessionId = submission?.sessionId;
   if (!sessionId) return null;
   let data = null;
   try {
@@ -101,12 +157,17 @@ async function sessionHasUserMessage(sessionId, text, sinceMs) {
     return null;
   }
   const list = Array.isArray(data?.transcript) ? data.transcript : [];
-  const wanted = String(text ?? '').trim();
+  const wanted = String(submission.text ?? '').trim();
+  const since = Number(submission.at);
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const item = list[i];
     if (item?.role !== 'user') continue;
+    if (typeof item.submissionId === 'string' && item.submissionId !== '') {
+      if (item.submissionId === submission.id) return true;
+      continue; // 别人（或别的提交）的同文消息，不算
+    }
     const at = Date.parse(item.at ?? '');
-    if (Number.isFinite(sinceMs) && Number.isFinite(at) && at < sinceMs - 60000) break;
+    if (Number.isFinite(since) && Number.isFinite(at) && at < since - 60000) break;
     if (String(item.text ?? '').trim() === wanted) return true;
   }
   return false;
@@ -163,12 +224,12 @@ async function sessionTurnRunning(sessionId) {
 
 /**
  * 判断一次提交在服务端到底是什么状态，不猜：
- *   accepted      会话记录里已经有这条，或这个会话正在跑（说明服务端收下了）
- *   not-accepted  记录里没有、也没有在跑 → 可以安全放回输入框
- *   unknown       读不到会话状态 → 只保留草稿，绝不自动重发
+ *   accepted      会话记录里已经有这次提交（submissionId 精确比对），或这个会话正在跑；
+ *   not-accepted  记录里没有、也没有在跑 → 可以安全放回输入框；
+ *   unknown       读不到会话状态 → 只保留草稿，绝不自动重发。
  */
 async function resolveSubmission(submission) {
-  const inTranscript = await sessionHasUserMessage(submission.sessionId, submission.text, submission.at);
+  const inTranscript = await sessionHasUserMessage(submission);
   if (inTranscript === true) return { outcome: 'accepted', via: 'transcript' };
   const running = await sessionTurnRunning(submission.sessionId);
   if (running === true) return { outcome: 'accepted', via: 'running' };
@@ -200,9 +261,99 @@ function sendNotice(text, actions = [], { allowEmpty = false } = {}) {
   return bar;
 }
 
+/** 存储写不进去时怎么说：说清「没发出去」和「为什么」，并给出可操作的两条路。 */
+function storageFailureNotice(result) {
+  const why = result?.quota
+    ? '浏览器的存储空间满了（附件或很长的正文占满）'
+    : '这个浏览器禁止了本地存储（隐私模式、站点设置或扩展拦了）';
+  const text = `没法可靠保存这次提交：${why}。消息没有发出去，输入框里的内容原样留着。清理浏览器存储或换一个浏览器再试。`;
+  sendNotice(text, [['知道了', null]]);
+  toast('消息没有发出：无法保存提交记录');
+}
+
 /**
- * 页面加载/切会话时核对 outbox：上次那条到底发出去没有。
- * 只在「同一个提交 + 同一个会话」核对一次（load() 每 15 秒被调一次，不能反复打接口）。
+ * 把一次没发出去的提交还给用户（正文+附件）。
+ * 输入框里已经有用户正在写的内容时**不覆盖**：改成挂起（restore-pending），
+ * 在提示条上给一个「取回上一条」按钮，由人决定什么时候换。
+ */
+function restoreSubmission(submission, note, { force = false } = {}) {
+  const input = $('input');
+  const currentText = String(input?.value ?? '');
+  const hasOwnText = currentText.trim() !== '';
+  const hasOwnAttachments = pendingAttachments.length > 0;
+  if (!force && (hasOwnText || hasOwnAttachments)) {
+    const pending = { ...submission, state: 'restore-pending' };
+    const saved = outboxPut(pending);
+    if (!saved.ok) {
+      // 连挂起都存不下：至少把提示说清楚，内容仍在 outbox 的旧副本里（若之前写成功过）
+      sendNotice('这条没发出去的消息暂时存不下来，请先复制下面提示里的内容再清理存储。');
+      return false;
+    }
+    sendNotice(`${note} 输入框里已经有你在写的内容，所以没有覆盖。`, [
+      ['取回上一条', () => takeBackPending(submission.id)],
+      ['丢掉这条', () => { outboxDrop(submission.id); sendNotice('已丢掉那条没发出去的内容。'); }],
+    ]);
+    return false;
+  }
+  if (input) {
+    input.value = submission.text;
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 336)}px`;
+  }
+  if (Array.isArray(submission.attachments) && submission.attachments.length) {
+    pendingAttachments = submission.attachments.slice();
+    renderAttachmentTray();
+    savePendingAttachments();
+  }
+  outboxDrop(submission.id);
+  // 立刻落成草稿：后面还会 load() 一次，它会用 localStorage 里的草稿覆盖输入框。
+  // 不存的话，刚放回来的正文会被 restoreDraft() 清掉。
+  saveDraft();
+  syncSendState();
+  if (note) sendNotice(note);
+  return true;
+}
+
+/** 用户在提示条上点「取回上一条」：明确的操作，才允许覆盖正在写的内容。 */
+function takeBackPending(id) {
+  const submission = outboxFind(id);
+  if (!submission) { sendNotice('那条内容已经不在草稿里了。'); return; }
+  const input = $('input');
+  const hasOwn = String(input?.value ?? '').trim() !== '' || pendingAttachments.length > 0;
+  if (hasOwn && !confirm('输入框里已经有内容，用这条没发出去的消息替换掉？')) return;
+  // 用户已经明确点过按钮（必要时还确认过），这里允许覆盖输入框
+  restoreSubmission({ ...submission, state: 'not-accepted' }, '已把上一条没发出去的内容放回输入框。', { force: true });
+}
+
+/**
+ * 输入框空着时，把「挂起待取回」的旧提交放回来（例如刷新之后）。
+ * 输入框里有内容就什么都不做——绝不覆盖用户正在写的字。
+ */
+function restorePendingIfIdle() {
+  if (String($('input')?.value ?? '').trim() !== '') return;
+  if (pendingAttachments.length > 0) return;
+  const sid = currentSession?.id ?? null;
+  if (!sid) return;
+  const list = pendingRestores().filter((item) => item.sessionId === sid);
+  if (!list.length) return;
+  const first = list[0];
+  const ok = restoreSubmission({ ...first, state: 'not-accepted' }, '上一条没发出去的内容已放回输入框（没有自动重发）。');
+  if (ok && list.length > 1) {
+    sendNotice(`还有 ${list.length - 1} 条没发出去的内容挂着，点「取回上一条」逐条取回。`, [
+      ['取回上一条', () => takeBackPending(list[1].id)],
+    ]);
+  }
+}
+
+/** 挂起等待取回的那些（按时间从旧到新）。 */
+function pendingRestores() {
+  return outboxList().filter((item) => item.state === 'restore-pending').sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+}
+
+/**
+ * 页面加载/切会话时核对 outbox：这一次到底发出去没有。
+ * 只对「同一个提交 + 同一个会话」核对一次（load() 每 15 秒被调一次，不能反复打接口）。
+ * 全程按 id 读改，异步期间用户新起的提交不会被这里删掉或改掉。
  */
 let outboxRecoveryMark = '';
 // 正在提交/收尾的那一次：由 sendTurn 自己负责判定与提示，页面加载时的核对要让开，
@@ -210,51 +361,34 @@ let outboxRecoveryMark = '';
 let activeSubmission = '';
 async function recoverOutbox() {
   if (activeSubmission) return;
-  const pending = readOutbox();
-  if (!pending) return;
   const sid = currentSession?.id ?? null;
-  if (!sid || pending.sessionId !== sid) return; // 不是当前会话的那条：留着，切过去再核对
-  const mark = `${pending.id}:${sid}`;
-  if (outboxRecoveryMark === mark) return;
-  outboxRecoveryMark = mark;
-  const verdict = await resolveSubmission(pending);
-  if (verdict.outcome === 'accepted') {
-    writeOutbox(null);
-    sendNotice(verdict.via === 'running'
-      ? '上一次那条消息其实已经发出去了（这一轮还在跑），跑完会出现在下面的记录里。'
-      : '上一次那条消息其实已经发出去了（刷新前就发成功了），下面是已保存的对话。');
-    return;
+  if (!sid) return;
+  for (const pending of outboxList()) {
+    if (pending.sessionId !== sid) continue; // 不是当前会话的那条：留着，切过去再核对
+    const mark = `${pending.id}:${sid}`;
+    if (outboxRecoveryMark === mark) continue;
+    outboxRecoveryMark = mark;
+    const verdict = await resolveSubmission(pending);
+    // 异步期间用户可能已经把这条处理掉/换掉了：只处理「还是同一条、同一状态」的情况
+    const current = outboxFind(pending.id);
+    if (!current || current.state !== pending.state) continue;
+    if (verdict.outcome === 'accepted') {
+      outboxDrop(pending.id);
+      sendNotice(verdict.via === 'running'
+        ? '上一次那条消息其实已经发出去了（这一轮还在跑），跑完会出现在下面的记录里。'
+        : '上一次那条消息其实已经发出去了（刷新前就发成功了），下面是已保存的对话。');
+      continue;
+    }
+    if (verdict.outcome === 'not-accepted') {
+      restoreSubmission(current, '上一次的发送没成功，内容已放回输入框，附件也在（没有自动重发）。');
+      continue;
+    }
+    // 无法确认：允许下一次 load 再核对一次（那时状态可能已经能读到了）
+    outboxRecoveryMark = '';
+    sendNotice('上一次的发送状态无法确认，草稿已保留，刷新也不会丢；先看下面的对话记录，确认没有再发送。', [
+      ['放回输入框', () => takeBackPending(pending.id)],
+    ]);
   }
-  if (verdict.outcome === 'not-accepted') {
-    writeOutbox(null);
-    restoreSubmission(pending, '上一次的发送没成功，内容已放回输入框，附件也在（没有自动重发）。');
-    return;
-  }
-  // 无法确认：允许下一次 load 再核对一次（那时状态可能已经能读到了）
-  outboxRecoveryMark = '';
-  sendNotice('上一次的发送状态无法确认，草稿已保留，刷新也不会丢；先看下面的对话记录，确认没有再发送。', [
-    ['放回输入框', () => { restoreSubmission(pending, '已放回输入框。注意：若上面已经有这条消息，重发会产生重复。'); writeOutbox(null); }],
-  ]);
-}
-
-/** 把一次没发出去的提交放回输入区（正文+附件），并说明为什么放回来。 */
-function restoreSubmission(submission, note) {
-  const input = $('input');
-  if (input && String(input.value).trim() === '') {
-    input.value = submission.text;
-    input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, 336)}px`;
-  }
-  if (pendingAttachments.length === 0 && Array.isArray(submission.attachments) && submission.attachments.length) {
-    pendingAttachments = submission.attachments.slice();
-    renderAttachmentTray();
-    savePendingAttachments();
-  }
-  // 立刻落成草稿：后面还会 load() 一次，它会用 localStorage 里的草稿覆盖输入框。
-  // 不存的话，刚放回来的正文会被 restoreDraft() 清掉。
-  saveDraft();
-  syncSendState();
-  if (note) sendNotice(note);
 }
 
 const ATTACH_PREFIX = 'my-agent:attachments';
@@ -370,6 +504,7 @@ async function load({ transcript = true, state: refreshState = true } = {}) {
   restoreDraft();
   restorePendingAttachments();
   if (!streaming) await recoverOutbox();
+  if (!streaming) restorePendingIfIdle();
   paintSetupNotice();
   await loadQueue();
   if (!streaming && !live) setStatus(member.status === 'running' ? 'run' : 'idle', member.status === 'running' ? '运行中' : '空闲');
@@ -1645,6 +1780,7 @@ async function sendTurn(payload) {
   if (!currentSession) return toast('先建一个会话');
 
   // 提交状态：先落一份 outbox，再清输入区。失败时靠它把内容还给人。
+  // 存不下就**不发、也不清空**：宁可这一条没发出去，也不能让人以为发了、回头又找不回内容。
   const submission = {
     id: `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     sessionId: currentSession.id,
@@ -1654,7 +1790,11 @@ async function sendTurn(payload) {
     at: Date.now(),
     state: 'pending',
   };
-  writeOutbox(submission);
+  const saved = outboxPut(submission);
+  if (!saved.ok) {
+    storageFailureNotice(saved);
+    return;
+  }
   activeSubmission = submission.id;
 
   const box = $('transcript');
@@ -1689,7 +1829,8 @@ async function sendTurn(payload) {
     const response = await fetch(`/api/members/${member.id}/sessions/${currentSession.id}/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
-      body: JSON.stringify({ text, attachments, ...(mode === 'plan' ? { mode: 'plan' } : {}) }),
+      // submissionId 一起发：服务端写进用户消息，恢复时按 id 精确核对这次提交。
+      body: JSON.stringify({ text, attachments, submissionId: submission.id, ...(mode === 'plan' ? { mode: 'plan' } : {}) }),
     });
     if (!response.ok || !response.body) {
       // 明确被服务器拒（4xx/5xx）：这条肯定没被接受，带上状态码让人能判断
@@ -1711,10 +1852,14 @@ async function sendTurn(payload) {
         let event;
         try { event = JSON.parse(line.slice(6)); } catch { continue; }
         if (event.type === 'accepted') {
-          // 服务端确实收下了这一轮：从这里开始，失败也不再需要把内容放回输入框
-          accepted = true;
-          submission.state = 'accepted';
-          writeOutbox(submission);
+          // 服务端确实收下了这一轮：从这里开始，失败也不再需要把内容放回输入框。
+          // 事件里带 submissionId（新服务端）：必须对得上才算；对不上说明这是别人的确认。
+          const echoed = typeof event.submissionId === 'string' ? event.submissionId : '';
+          if (echoed === '' || echoed === submission.id) {
+            accepted = true;
+            submission.state = 'accepted';
+            outboxPatch(submission.id, { state: 'accepted' });
+          }
         }
         handle(event);
         if (event.type === 'done') { finished = true; receivedDone = true; }
@@ -1744,8 +1889,8 @@ async function sendTurn(payload) {
   }
 
   if (!failure) {
-    // 完整跑完：这条已经确认落地，清掉 outbox
-    writeOutbox(null);
+    // 完整跑完：这条已经确认落地，按 id 清掉这一条（不动别的提交）
+    outboxDrop(submission.id);
     activeSubmission = '';
     return;
   }
@@ -1753,7 +1898,7 @@ async function sendTurn(payload) {
   // 失败分三种：确认已接受 / 确认没接受 / 无法确认。绝不自动重发。
   const verdict = accepted ? { outcome: 'accepted', via: 'event' } : await resolveSubmission(submission);
   if (verdict.outcome === 'accepted') {
-    writeOutbox(null);
+    outboxDrop(submission.id);
     sendNotice(verdict.via === 'running'
       ? '这条消息服务端已经收到（这一轮还在跑），只是这边连接断了。跑完会自动出现在下面的记录里，不会重复发送。'
       : '这条消息服务端已经收到，只是这边连接断了。下面显示的是已保存的对话，不会重复发送。');
@@ -1762,7 +1907,7 @@ async function sendTurn(payload) {
     return;
   }
   if (verdict.outcome === 'not-accepted') {
-    writeOutbox(null);
+    // restoreSubmission 自己决定「直接放回」还是「挂起等你取回」，并在放回时按 id 清掉
     restoreSubmission(submission, `发送失败（${failure.message}），内容已放回输入框，附件也在；确认后再发一次。`);
     // 乐观插入的那条用户消息没被服务端记住：重画 transcript，别在界面上留一条假的
     activeSubmission = '';
@@ -1771,12 +1916,9 @@ async function sendTurn(payload) {
   }
   // 无法核对（比如整个面板都连不上）：保留 outbox，不擅自放回也不重发
   activeSubmission = '';
+  outboxPatch(submission.id, { state: 'unknown' });
   sendNotice(`发送没有成功（${failure.message}），也无法确认服务器是否收到。草稿已保存，刷新也不会丢；先看下面的对话记录再决定要不要重发。`, [
-    ['放回输入框', () => {
-      const pending = readOutbox() ?? submission;
-      restoreSubmission(pending, '已放回输入框。注意：若上面已经有这条消息，重发会产生重复。');
-      writeOutbox(null);
-    }],
+    ['放回输入框', () => takeBackPending(submission.id)],
   ]);
   await load({ transcript: true, state: false });
 }

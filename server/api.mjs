@@ -11,7 +11,7 @@ import {
   searchSessions, exportSessionMarkdown,
 } from './store.mjs';
 
-import { runTurn, streamTurn, stopSession, isRunning } from './runner.mjs';
+import { runTurn, streamTurn, stopSession, isRunning, normalizeSubmissionId } from './runner.mjs';
 import { appendQueue, readQueue, removeQueueItem, queueFileOf } from '../kernel/queue.mjs';
 import { collectStats } from './stats.mjs';
 import { serverInfo, latestLog } from './info.mjs';
@@ -949,6 +949,9 @@ export async function handleApi(req, res, url) {
         const body = await readBody(req);
         const text = String(body.text ?? '').trim();
         const mode = body.mode === 'plan' ? 'plan' : '';
+        // 客户端提交 id（可选）：写进用户消息，恢复时据此精确核对是哪一次提交。
+        // 形状不对就当没传，不让它污染记录。
+        const submissionId = normalizeSubmissionId(body.submissionId);
         const attachments = (Array.isArray(body.attachments) ? body.attachments : [])
           .filter((item) => item && typeof item.url === 'string' && /^\/uploads\/[A-Za-z0-9._-]+$/.test(item.url))
           .map((item) => ({
@@ -979,10 +982,10 @@ export async function handleApi(req, res, url) {
             'x-accel-buffering': 'no',
           });
           const push = (event) => { try { res.write('data: ' + JSON.stringify(event) + String.fromCharCode(10, 10)); } catch {} };
-          push({ type: 'accepted', sessionId: session.id, at: new Date().toISOString() });
+          push({ type: 'accepted', sessionId: session.id, at: new Date().toISOString(), ...(submissionId ? { submissionId } : {}) });
           const heartbeat = setInterval(() => { try { res.write(': ping' + String.fromCharCode(10, 10)); } catch {} }, 15000);
           try {
-            await streamTurn(member, session, text, push, { attachments, mode });
+            await streamTurn(member, session, text, push, { attachments, mode, submissionId });
           } catch (error) {
             push({ type: 'done', ok: false, error: String(error?.message ?? error) });
           } finally {
@@ -991,7 +994,7 @@ export async function handleApi(req, res, url) {
           }
           return true;
         }
-        const result = await runTurn(member, session, text, { attachments, mode });
+        const result = await runTurn(member, session, text, { attachments, mode, submissionId });
         sendJson(res, result.ok ? 200 : 500, {
           ...result,
           transcript: readTranscript(member.id, session.id),

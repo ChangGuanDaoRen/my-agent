@@ -122,9 +122,20 @@ function saveTurnState(member, session) {
 
 // 一轮开始时就把用户消息落盘：中途断线、面板重启、进程被杀都不会丢。
 // 2026-12-12：之前只在轮次结束时成对写入 user+assistant，面板一重启，用户刚发的消息就没了。
-function beginTurn(member, session, text, attachments) {
+/** 提交 id 只接受一个窄字符集与长度：它是客户端给的，不能让它把记录写脏。 */
+export function normalizeSubmissionId(value) {
+  if (value === undefined || value === null) return '';
+  const text = String(value).trim();
+  if (!/^[A-Za-z0-9._:-]{1,80}$/.test(text)) return '';
+  return text;
+}
+
+function beginTurn(member, session, text, attachments, submissionId = '') {
   const entry = { role: 'user', text };
   if (Array.isArray(attachments) && attachments.length) entry.attachments = attachments;
+  // 客户端提交 id：恢复时据此精确认出「这一条就是我那次提交」，不再靠正文相同 + 时间窗口。
+  // 旧客户端不传，记录里就没有这个字段，旧记录照常可读。
+  if (submissionId) entry.submissionId = String(submissionId);
   appendTranscript(member.id, session.id, entry);
   saveTurnState(member, session);
   poke('state', { memberId: member.id, sessionId: session.id });
@@ -291,10 +302,11 @@ function spawnOnce(member, session, text, mode = '') {
 export function runTurn(member, session, text, options = {}) {
   const attachments = Array.isArray(options.attachments) ? options.attachments : [];
   const mode = options.mode === 'plan' ? 'plan' : '';
+  const submissionId = normalizeSubmissionId(options.submissionId);
   const key = `${member.id}/${session.id}`;
   if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
   running.add(key);
-  beginTurn(member, session, text, attachments);
+  beginTurn(member, session, text, attachments, submissionId);
 
   let child;
   try {
@@ -445,10 +457,11 @@ function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode 
 export function streamTurn(member, session, text, onEvent, options = {}) {
   const attachments = Array.isArray(options.attachments) ? options.attachments : [];
   const mode = options.mode === 'plan' ? 'plan' : '';
+  const submissionId = normalizeSubmissionId(options.submissionId);
   const key = `${member.id}/${session.id}`;
   if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
   running.add(key);
-  beginTurn(member, session, text, attachments);
+  beginTurn(member, session, text, attachments, submissionId);
 
   const emit = (event) => {
     try { onEvent?.(event); } catch {}

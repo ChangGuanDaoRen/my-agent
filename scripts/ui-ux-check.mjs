@@ -43,7 +43,8 @@ await new Promise((resolve) => model.listen(0, '127.0.0.1', resolve));
 const modelBase = `http://127.0.0.1:${model.address().port}/v1`;
 fs.writeFileSync(modelsFile, JSON.stringify({
   default: { provider: 'ux-p', model: 'ux-m' },
-  providers: { 'ux-p': { baseURL: modelBase, models: [{ id: 'ux-m' }] } },
+  // 假 provider 也要带 apiKey：内核在启动模型前会检查（MODEL_KEY_MISSING）
+  providers: { 'ux-p': { baseURL: modelBase, apiKey: 'ux-test-key', models: [{ id: 'ux-m' }] } },
 }, null, 2), 'utf8');
 
 const store = await import('../server/store.mjs');
@@ -52,6 +53,7 @@ const session = store.createSession(member, '体验会话');
 // 另一个会话专门放「长回答 + 多工具」的固定样本，避免和发送类用例互相污染
 const fixtureSession = store.createSession(member, '层级样本');
 const cardSession = store.createSession(member, '任务卡样本');
+const otherSession = store.createSession(member, '另一个会话');
 
 // 长会话：40 条 + 一条带很多工具和思考的回答，用来看层级
 {
@@ -133,16 +135,37 @@ const panel = spawn(process.execPath, [path.join(REPO, 'server.mjs')], {
 let panelErr = '';
 panel.stderr.on('data', (chunk) => { panelErr += chunk; });
 
-const state = { mode: 'pass', messages: 0 };
+const state = { mode: 'pass', messages: 0, lastBody: null, delayMs: 0 };
 const proxy = http.createServer((req, res) => {
   const target = { hostname: '127.0.0.1', port: panelPort, path: req.url, method: req.method, headers: req.headers };
   const isMessages = req.method === 'POST' && /\/messages(\?|$)/.test(req.url);
-  if (isMessages) state.messages += 1;
+  if (isMessages) {
+    state.messages += 1;
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => { try { state.lastBody = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { state.lastBody = null; } });
+  }
+  const slow = state.mode === 'slow-verify' && req.method === 'GET' && /\/api\/members\/[^/]+\/sessions\//.test(req.url);
+  if (slow) {
+    // 核对请求故意慢一拍：用来复现「恢复还在路上，用户又发了一条」
+    setTimeout(() => forward(), state.delayMs || 1500);
+    return;
+  }
+  if (state.mode === 'slow-reject' && isMessages) {
+    // 失败晚一点到：用来复现「用户已经开始写下一条，上一条才失败」
+    setTimeout(() => {
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: '代理拒绝连接（测试用，延迟）' }));
+    }, state.delayMs || 900);
+    return;
+  }
   if (state.mode === 'reject' && isMessages) {
     res.writeHead(502, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: '代理拒绝连接（测试用）' }));
     return;
   }
+  forward();
+  function forward() {
   if (state.mode === 'blackhole' && (isMessages || (req.method === 'GET' && req.url.startsWith('/api/members')))) {
     res.writeHead(502, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: '代理拒绝连接（测试用）' }));
@@ -151,22 +174,26 @@ const proxy = http.createServer((req, res) => {
   const upstream = http.request(target, (up) => {
     res.writeHead(up.statusCode ?? 502, up.headers);
     if (state.mode === 'cut' && isMessages) {
+      // 让浏览器看到「服务端收下了」之后，立刻结束这条响应（不再转发后续事件）：
+      // 这就是「已接受但 SSE 中途断掉」，且不依赖 20ms 的时序（假模型可能在那之前就写完了）。
       let seen = false;
       up.on('data', (chunk) => {
+        if (seen) return;
         res.write(chunk);
-        if (!seen && chunk.toString('utf8').includes('"type":"accepted"')) {
+        if (chunk.toString('utf8').includes('"type":"accepted"')) {
           seen = true;
-          // 已经让浏览器看到「服务端收下了」，然后真的把连接掐断
-          setTimeout(() => { try { res.destroy(); } catch { /* 已断 */ } }, 20);
+          try { res.end(); } catch { /* 已断 */ }
+          try { up.destroy(); } catch { /* 已断 */ }
         }
       });
-      up.on('end', () => { try { res.end(); } catch { /* 已断 */ } });
+      up.on('end', () => { if (!seen) { try { res.end(); } catch { /* 已断 */ } } });
       return;
     }
     up.pipe(res);
   });
   upstream.on('error', () => { try { res.writeHead(502); res.end('{}'); } catch { /* 已断 */ } });
   req.pipe(upstream);
+  }
 });
 await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
 const proxyBase = `http://127.0.0.1:${proxy.address().port}`;
@@ -294,6 +321,302 @@ try {
     check(Boolean(out.outbox) && out.outbox.includes('无法确认的一条'), '草稿留在 outbox（刷新也不丢）', String(out.outbox).slice(0, 60));
     check(again === before + 1, '没有自动重发', `${before} → ${again}`);
     await page.close();
+  }
+
+  /* ---------- 3.5) outbox：存储失败、并发提交、按 id 精确核对 ---------- */
+  {
+    const outboxKey = `my-agent:outbox:${member.id}`;
+    const readOutbox = () => page_eval_outbox(pageRef);
+    let pageRef = null;
+    const page_eval_outbox = async (page) => {
+      const raw = await page.evaluate(`localStorage.getItem(${JSON.stringify(outboxKey)})`);
+      try { return raw ? JSON.parse(raw) : { v: 2, items: [] }; } catch { return { v: 2, items: [] }; }
+    };
+    const setOutbox = async (items) => {
+      await pageRef.evaluate(`localStorage.setItem(${JSON.stringify(outboxKey)}, ${JSON.stringify(JSON.stringify({ v: 2, items }))})`);
+    };
+    const openChat = async () => {
+      const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${session.id}`, { timeoutMs: 15000 });
+      await page.evaluate(`(async () => {
+        for (let i = 0; i < 120; i += 1) { if (document.querySelector('#input')) return; await new Promise((r) => setTimeout(r, 120)); }
+      })()`);
+      pageRef = page;
+      return page;
+    };
+    const waitIdle = async (limit = 120) => {
+      for (let i = 0; i < limit; i += 1) {
+        const data = await (await fetch(`${proxyBase}/api/members/${member.id}?shell=1`)).json().catch(() => null);
+        const found = (data?.sessions ?? []).find((item) => item.id === session.id);
+        if (found && found.running !== true) return true;
+        await sleep(150);
+      }
+      return false;
+    };
+    const typeAndSend = (text) => pageRef.evaluate(`(async () => {
+      const input = document.querySelector('#input');
+      input.value = ${JSON.stringify(text)};
+      input.dispatchEvent(new Event('input'));
+      document.querySelector('#sendBtn, .send')?.click();
+      return true;
+    })()`);
+    const waitNotice = async (needle) => {
+      for (let i = 0; i < 120; i += 1) {
+        const text = await pageRef.evaluate(`document.querySelector('.send-notice')?.textContent ?? ''`);
+        if (text && (!needle || needle.test(text))) return text;
+        await sleep(100);
+      }
+      return await pageRef.evaluate(`document.querySelector('.send-notice')?.textContent ?? ''`);
+    };
+
+    // (1) 存储写不进去：不发、也不清空输入
+    {
+      const page = await openChat();
+      state.mode = 'pass';
+      const before = state.messages;
+      const uploadName2 = `ux2-${Date.now()}.txt`;
+      const uploadDir = path.join(REPO_ROOT, 'data', 'uploads');
+      fs.mkdirSync(uploadDir, { recursive: true });
+      fs.writeFileSync(path.join(uploadDir, uploadName2), '附件', 'utf8');
+      // 先把附件写进「待发附件」并刷新，让输入区真的挂着这个附件
+      await page.evaluate(`localStorage.setItem('my-agent:attachments:${member.id}:${session.id}', ${JSON.stringify(JSON.stringify([{ url: `/uploads/${uploadName2}`, name: 'ux2.txt', type: 'text/plain', size: 3, isImage: false }]))})`);
+      await page.evaluate(`location.reload()`);
+      await page.evaluate(`(async () => {
+        for (let i = 0; i < 120; i += 1) {
+          if (document.querySelector('.u-att .att-chip, .u-att .att, .att-chip')) return;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      })()`);
+      const out = await page.evaluate(`(async () => {
+        const original = Storage.prototype.setItem;
+        Storage.prototype.setItem = function patched(key, value) {
+          if (String(key).startsWith('my-agent:outbox:')) throw new Error('storage disabled（测试用）');
+          return original.call(this, key, value);
+        };
+        const input = document.querySelector('#input');
+        input.value = '这条不该被清空';
+        input.dispatchEvent(new Event('input'));
+        document.querySelector('#sendBtn, .send')?.click();
+        await new Promise((r) => setTimeout(r, 600));
+        const notice = document.querySelector('.send-notice')?.textContent ?? '';
+        const value = input.value;
+        const atts = document.querySelectorAll('.u-att .att-chip, .u-att .att, .att-chip').length;
+        Storage.prototype.setItem = original;
+        return { notice, value, atts };
+      })()`);
+      check(state.messages === before, '存储写不进去时不发请求', `${before} → ${state.messages}`);
+      check(out.value === '这条不该被清空', '存储失败时正文没被清空', JSON.stringify(out.value));
+      check(/没法可靠保存|没有发出去/.test(out.notice), '明确说明「没能保存、没有发出」', String(out.notice));
+      check(out.atts >= 1, '附件也留在输入区', String(out.atts));
+      const draft = await page.evaluate(`localStorage.getItem('my-agent:draft:${member.id}:${session.id}') ?? ''`);
+      check(draft === '这条不该被清空', '草稿也还在（刷新能接着写）', JSON.stringify(draft));
+      await page.close();
+    }
+
+    // (2) 附件/长文导致超额：提示里说清是存储满了
+    {
+      const page = await openChat();
+      const before = state.messages;
+      const out = await page.evaluate(`(async () => {
+        const original = Storage.prototype.setItem;
+        Storage.prototype.setItem = function patched(key, value) {
+          if (String(key).startsWith('my-agent:outbox:')) {
+            const error = new Error('QuotaExceededError: 超出配额（测试用）');
+            error.name = 'QuotaExceededError';
+            throw error;
+          }
+          return original.call(this, key, value);
+        };
+        const input = document.querySelector('#input');
+        input.value = '带大附件的这条';
+        input.dispatchEvent(new Event('input'));
+        document.querySelector('#sendBtn, .send')?.click();
+        await new Promise((r) => setTimeout(r, 600));
+        const notice = document.querySelector('.send-notice')?.textContent ?? '';
+        Storage.prototype.setItem = original;
+        return { notice, value: input.value };
+      })()`);
+      check(state.messages === before, '超额时也不发请求', `${before} → ${state.messages}`);
+      check(/存储空间满|配额|存储空间/.test(out.notice), '超额提示说清是存储满了', String(out.notice));
+      check(out.value === '带大附件的这条', '超额时正文仍在', JSON.stringify(out.value));
+      await page.close();
+    }
+
+    // (3) 未确认的提交不会被第二次提交覆盖
+    {
+      const page = await openChat();
+      await waitIdle();
+      state.mode = 'blackhole';
+      await typeAndSend('无法确认的第一条');
+      const firstNotice = await waitNotice(/无法确认/);
+      check(/无法确认/.test(firstNotice), '第一条进入「无法确认」', String(firstNotice).slice(0, 40));
+      await waitIdle();
+      state.mode = 'pass';
+      await typeAndSend('第二条正常发送');
+      for (let i = 0; i < 100; i += 1) {
+        const list = (await readOutbox()).items ?? [];
+        if (!list.some((item) => item.text === '第二条正常发送')) break;
+        await sleep(150);
+      }
+      const items = (await readOutbox()).items ?? [];
+      const kept = items.find((item) => item.text === '无法确认的第一条');
+      check(Boolean(kept), '第一条（无法确认）仍留在 outbox 里', JSON.stringify(items.map((item) => `${item.text}/${item.state}`)));
+      check(new Set(items.map((item) => item.id)).size === items.length, '每条提交各占一条记录（按 id 分开）', JSON.stringify(items.map((item) => item.id)));
+      check(!items.some((item) => item.text === '第二条正常发送'), '第二条发成功后按 id 清掉自己那条', JSON.stringify(items.map((item) => item.text)));
+      await page.close();
+    }
+
+    // (4) 恢复核对还没返回时，新提交不能被旧恢复流程清掉
+    {
+      const page = await openChat();
+      await setOutbox([{ id: 'sub-manual-old', sessionId: session.id, text: '上一次没确认的一条', attachments: [], mode: '', at: Date.now() - 60000, state: 'pending' }]);
+      state.mode = 'slow-verify';
+      state.delayMs = 1600;
+      await page.evaluate(`location.reload()`);
+      await sleep(500); // 核对请求还在路上
+      await page.evaluate(`(async () => {
+        for (let i = 0; i < 120; i += 1) { if (document.querySelector('#input')) return; await new Promise((r) => setTimeout(r, 100)); }
+      })()`);
+      await waitIdle();
+      await typeAndSend('恢复期间发的新一条');
+      // 等恢复（1.6s 延迟）与新提交都收尾
+      for (let i = 0; i < 120; i += 1) {
+        const items = (await readOutbox()).items ?? [];
+        if (!items.some((item) => item.id === 'sub-manual-old')) break;
+        await sleep(150);
+      }
+      state.mode = 'pass';
+      state.delayMs = 0;
+      const items = (await readOutbox()).items ?? [];
+      check(!items.some((item) => item.id === 'sub-manual-old'), '旧提交被处理掉（按 id）', JSON.stringify(items.map((item) => item.id)));
+      const transcript = await (await fetch(`${proxyBase}/api/members/${member.id}/sessions/${session.id}`)).json();
+      const found = (transcript.transcript ?? []).filter((item) => item.role === 'user' && item.text === '恢复期间发的新一条');
+      check(found.length === 1, '新提交没被旧恢复流程清掉（记录里在）', String(found.length));
+      const inputValue = await page.evaluate(`document.querySelector('#input')?.value ?? ''`);
+      check(inputValue.includes('上一次没确认的一条'), '旧提交的内容被放回输入框', JSON.stringify(inputValue));
+      await page.close();
+    }
+
+    // (5) 用户已经开始写下一条：上一条失败的内容不能被覆盖
+    {
+      const page = await openChat();
+      await waitIdle();
+      state.mode = 'slow-reject';
+      state.delayMs = 1000;
+      await typeAndSend('上一条会失败的');
+      await sleep(200);
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#input');
+        input.value = '我正在写的下一条';
+        input.dispatchEvent(new Event('input'));
+      })()`);
+      const notice = await waitNotice(/没有覆盖|取回上一条/);
+      state.mode = 'pass';
+      state.delayMs = 0;
+      const value = await page.evaluate(`document.querySelector('#input')?.value ?? ''`);
+      check(value === '我正在写的下一条', '正在写的内容没被覆盖', JSON.stringify(value));
+      check(/没有覆盖/.test(notice), '提示说明「没有覆盖」，并给取回入口', String(notice).slice(0, 60));
+      const items = (await readOutbox()).items ?? [];
+      check(items.some((item) => item.state === 'restore-pending' && item.text === '上一条会失败的'), '上一条挂起在 outbox（没丢）', JSON.stringify(items.map((item) => `${item.text}/${item.state}`)));
+      // 点「取回上一条」（确认框直接放行）
+      const taken = await page.evaluate(`(async () => {
+        window.confirm = () => true;
+        const btn = [...document.querySelectorAll('.send-notice .link')].find((b) => b.textContent.includes('取回上一条'));
+        if (!btn) return { ok: false };
+        btn.click();
+        await new Promise((r) => setTimeout(r, 300));
+        return { ok: true, value: document.querySelector('#input')?.value ?? '', outbox: localStorage.getItem(${JSON.stringify(outboxKey)}) };
+      })()`);
+      check(taken.ok === true && taken.value === '上一条会失败的', '点取回后内容回到输入框', JSON.stringify(taken.value));
+      check(!String(taken.outbox ?? '').includes('上一条会失败的'), '取回后按 id 清掉那条记录', String(taken.outbox).slice(0, 60));
+      await page.close();
+    }
+
+    // (6) 两条正文完全相同、时间接近：靠 submissionId 区分，且不会被误认成同一次
+    {
+      const page = await openChat();
+      await waitIdle();
+      state.mode = 'pass';
+      await typeAndSend('完全一样的一句话');
+      for (let i = 0; i < 120; i += 1) {
+        const items = (await readOutbox()).items ?? [];
+        if (!items.length) break;
+        await sleep(150);
+      }
+      await waitIdle();
+      await typeAndSend('完全一样的一句话');
+      for (let i = 0; i < 120; i += 1) {
+        const items = (await readOutbox()).items ?? [];
+        if (!items.length) break;
+        await sleep(150);
+      }
+      const transcript = await (await fetch(`${proxyBase}/api/members/${member.id}/sessions/${session.id}`)).json();
+      const same = (transcript.transcript ?? []).filter((item) => item.role === 'user' && item.text === '完全一样的一句话');
+      check(same.length === 2, '两条同文消息都落进记录', String(same.length));
+      const ids = same.map((item) => item.submissionId ?? '(缺)');
+      check(new Set(ids).size === 2 && ids.every((id) => id !== '(缺)'), '两条的 submissionId 不同（服务端写进了记录）', JSON.stringify(ids));
+      // 伪造一条「正文一样、id 不同」的 outbox：恢复时必须判成「没收到」，不能因为正文相同就当成已接受
+      await setOutbox([{ id: 'sub-fake-same-text', sessionId: session.id, text: '完全一样的一句话', attachments: [], mode: '', at: Date.now(), state: 'pending' }]);
+      await page.evaluate(`location.reload()`);
+      const notice = await waitNotice(/没成功|放回输入框/);
+      check(/没成功|放回输入框/.test(notice), '同文不同 id 被判成「没收到」而不是「已接受」', String(notice).slice(0, 50));
+      const value = await page.evaluate(`document.querySelector('#input')?.value ?? ''`);
+      check(value === '完全一样的一句话', '内容回到输入框', JSON.stringify(value));
+      await page.close();
+    }
+
+    // (6.5) 切会话：只处理属于当前会话的那条，别的会话的草稿不被动
+    {
+      const page = await openChat();
+      await setOutbox([{ id: 'sub-other-session', sessionId: otherSession.id, text: '属于另一个会话的一条', attachments: [], mode: '', at: Date.now(), state: 'pending' }]);
+      await page.evaluate(`location.reload()`);
+      await sleep(1200);
+      const items = (await readOutbox()).items ?? [];
+      check(items.some((item) => item.id === 'sub-other-session'), '当前会话不去动别的会话的提交', JSON.stringify(items.map((item) => item.id)));
+      await page.close();
+
+      const other = await openPage(browser, `${proxyBase}/member/${member.id}?session=${otherSession.id}`, { timeoutMs: 15000 });
+      const restored = await (async () => {
+        for (let i = 0; i < 120; i += 1) {
+          const value = await other.evaluate(`document.querySelector('#input')?.value ?? ''`);
+          if (value.includes('属于另一个会话的一条')) return value;
+          await sleep(150);
+        }
+        return '';
+      })();
+      check(restored.includes('属于另一个会话的一条'), '切到那个会话后按 id 取回', JSON.stringify(restored));
+      const left = await other.evaluate(`localStorage.getItem(${JSON.stringify(outboxKey)})`);
+      check(!String(left ?? '').includes('sub-other-session'), '取回后按 id 清掉', String(left ?? '').slice(0, 60));
+      await other.close();
+    }
+
+    // (7) 已接受的提交不会被放回、也不会自动重发；记录里带服务端回显的 submissionId
+    {
+      const page = await openChat();
+      await waitIdle();
+      state.mode = 'cut';
+      const before = state.messages;
+      await typeAndSend('接受之后断开的这句');
+      const notice = await waitNotice(/已经收到|还在跑/);
+      state.mode = 'pass';
+      const sentId = state.lastBody?.submissionId ?? '';
+      check(/已经收到|还在跑/.test(notice), '断流后提示「已经收到」', String(notice).slice(0, 40));
+      check(state.messages === before + 1, '只发了一次（不自动重发）', `${before} → ${state.messages}`);
+      check(typeof sentId === 'string' && /^sub-/.test(sentId), '请求里带了 submissionId', sentId);
+      for (let i = 0; i < 100; i += 1) {
+        const transcript = await (await fetch(`${proxyBase}/api/members/${member.id}/sessions/${session.id}`)).json();
+        const mine = (transcript.transcript ?? []).find((item) => item.submissionId === sentId);
+        if (mine) {
+          check(mine.role === 'user' && mine.text === '接受之后断开的这句', '服务端把 submissionId 写在用户消息上', `${mine.role}/${mine.text}`);
+          break;
+        }
+        await sleep(200);
+      }
+      const value = await page.evaluate(`document.querySelector('#input')?.value ?? ''`);
+      check(!value.includes('接受之后断开的这句'), '已接受的内容没有被放回输入框', JSON.stringify(value));
+      const items = (await readOutbox()).items ?? [];
+      check(items.length === 0, '收尾后 outbox 清空（按 id）', JSON.stringify(items.map((item) => item.text)));
+      await page.close();
+    }
   }
 
   /* ---------- 4) 键盘：控制台核心入口 ---------- */
