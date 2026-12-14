@@ -127,6 +127,104 @@ test('轮次被中途杀掉：只收尾一次，running 释放，transcript 不�
   }
 });
 
+test('常驻 host 写入 EPIPE：立即判死、结束其它 pending、回退一次性且只写一条 assistant', async () => {
+  const { member, session } = makeSession();
+  const other = makeSession();
+  // 造一个「看起来还活着但 stdin 已经坏了」的 host
+  const rejected = [];
+  const host = {
+    memberId: member.id,
+    dead: false,
+    pending: new Map(),
+    nextId: 1,
+    idleTimer: null,
+    createdAt: Date.now(),
+    readyMs: null,
+    child: {
+      pid: 999_123,
+      stdin: { write() { throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }); } },
+      kill() { return true; },
+    },
+    rejectAll(message) {
+      for (const [, waiter] of host.pending) {
+        rejected.push(message);
+        waiter.reject(new Error(message));
+      }
+      host.pending.clear();
+    },
+  };
+  // 另一个会话在这个 host 上挂着等（它的 pending 必须被一起结束）
+  host.pending.set('other-1', {
+    sessionId: other.session.id,
+    timer: null,
+    reject(error) { rejected.push(String(error.message)); },
+    resolve() {},
+  });
+  runner._testState.hosts.set(member.id, host);
+  runner._testState.running.add(`${other.member.id}/${other.session.id}`);
+
+  try {
+    const result = await runner.streamTurn(member, session, '写不进去的一句', () => {}, {});
+    assert.equal(result.ok, false, '端点也不可用，这一轮应当失败');
+    // host 必须立刻失效，而不是等后面的事件碰运气
+    assert.equal(host.dead, true, 'host 应当立即被标记失效');
+    assert.equal(runner._testState.hosts.has(member.id), false, '失效 host 必须从 hosts 里摘掉');
+    assert.ok(rejected.some((line) => /HOST_WRITE_FAILED/.test(line)), `其它 pending 要被结束：${rejected.join('|')}`);
+    // 回退路径仍然只写一遍
+    const transcript = await readTranscript(member, session);
+    assert.equal(transcript.filter((item) => item.role === 'user').length, 1);
+    assert.equal(transcript.filter((item) => item.role === 'assistant').length, 1);
+    // 下一轮不会复用这个坏 host：它会重新起一个，而且一定是另一个对象
+    await runner.streamTurn(member, session, '再问一句', () => {}, {});
+    const nextHost = runner._testState.hosts.get(member.id);
+    assert.ok(nextHost, '下一轮应当重新建了一个 host');
+    assert.notEqual(nextHost, host, '不能复用已经判死的 host');
+    assert.notEqual(nextHost.dead, true);
+    assert.equal(runner.isRunning(member.id, session.id), false);
+    // 测试收尾：常驻进程会一直占着事件循环，必须自己收掉
+    try { nextHost.child.kill(); } catch { /* 已退出 */ }
+    runner._testState.hosts.delete(member.id);
+  } finally {
+    runner._testState.hosts.delete(member.id);
+    runner._testState.running.delete(`${other.member.id}/${other.session.id}`);
+    // 收掉可能新建的 host
+    const left = runner._testState.hosts.get(member.id);
+    try { left?.child?.kill(); } catch { /* 已退出 */ }
+    runner._testState.hosts.delete(member.id);
+  }
+});
+
+test('stop：kill() 返回 false 时区分「已退出」与「信号没发出去」', async () => {
+  // 情形一：进程还活着但 kill 返回 false（信号没发出去）→ 必须报 failed
+  const aliveChild = { exitCode: null, signalCode: null, kill() { return false; } };
+  runner._testState.children.set('m-kill/m-a', aliveChild);
+  runner._testState.running.add('m-kill/m-a');
+  try {
+    const result = runner.stopSession('m-kill', 'm-a');
+    assert.equal(result.stopped, false, '信号没发出去不能说 stopped');
+    assert.equal(result.state, 'failed');
+    assert.match(String(result.error ?? ''), /STOP_KILL_NOT_DELIVERED/);
+  } finally {
+    runner._testState.children.delete('m-kill/m-a');
+    runner._testState.running.delete('m-kill/m-a');
+  }
+
+  // 情形二：进程其实已经退出（exitCode 有值）→ 目标是停止的，只是不必再发信号
+  const deadChild = { exitCode: 0, signalCode: null, kill() { return false; } };
+  runner._testState.children.set('m-kill/m-b', deadChild);
+  runner._testState.running.add('m-kill/m-b');
+  try {
+    const result = runner.stopSession('m-kill', 'm-b');
+    assert.equal(result.stopped, true);
+    assert.equal(result.state, 'stopped');
+    assert.equal(result.confirmed, true);
+    assert.match(String(result.note ?? ''), /已退出/);
+  } finally {
+    runner._testState.children.delete('m-kill/m-b');
+    runner._testState.running.delete('m-kill/m-b');
+  }
+});
+
 /* ---------------- 停止语义（可确定性断言） ---------------- */
 
 function fakeHost({ failWrite = false, sessionId = 's1' } = {}) {

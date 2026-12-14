@@ -1832,7 +1832,13 @@ async function stopTurn() {
   if (!currentSession) return;
   try {
     const result = await api(`/api/members/${member.id}/sessions/${currentSession.id}/stop`, { method: 'POST', body: '{}' });
-    toast(result?.stopped ? '已发停止' : '这一轮已经结束');
+    // 三种状态必须分开说：请求已发出 / 已确认停下 / 没停成。
+    // 以前只按 stopped 布尔判断，信号没送出去时也会显示成「这一轮已经结束」。
+    const state = result?.state;
+    if (state === 'stopped') toast('已停止');
+    else if (state === 'requested' || state === 'terminating') toast('已发停止请求，等它停');
+    else if (state === 'failed') toast(`停止未成功：${String(result?.error ?? '信号没发出去').slice(0, 60)}`);
+    else toast('这一轮已经结束');
   } catch (error) {
     toast(`停止失败：${error.message}`);
   }

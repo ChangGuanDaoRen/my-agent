@@ -50,6 +50,32 @@ export async function freePort() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * 本地 CDP HTTP（/json/version、/json/new、/json/close）都要有界等待：
+ * 浏览器调试口异常时可能「接受连接但不回包」，没有超时就会把整个冒烟流程挂死。
+ */
+async function fetchBounded(url, { method = 'GET', timeoutMs = 5000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    return await fetch(url, { method, signal: controller.signal });
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw new Error(`CDP_HTTP_TIMEOUT:${method} ${url}（${timeoutMs}ms 无响应）`);
+    }
+    throw new Error(`CDP_HTTP_FAILED:${method} ${url}：${error?.message ?? error}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchJsonBounded(url, options = {}) {
+  const response = await fetchBounded(url, options);
+  if (!response.ok) throw new Error(`CDP_HTTP_STATUS:${url} → HTTP ${response.status}`);
+  return response.json();
+}
+
 /** 找出第一个真的能用的浏览器；一个都找不到就明确报路径，不假装是「端口没响应」。 */
 async function resolveBrowser() {
   const asked = process.env.MY_UI_EDGE;
@@ -63,17 +89,65 @@ async function resolveBrowser() {
   return null;
 }
 
-/** 等进程退出（有上限）；退不掉再强杀一次并如实报告。 */
-async function stopChild(child, { timeoutMs = 4000 } = {}) {
-  if (!child || child.exitCode !== null) return { exited: true, code: child?.exitCode ?? null, signal: null, forced: false };
-  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ exited: true, code, signal })));
-  try { child.kill(); } catch { /* 可能已经退出 */ }
-  const first = await Promise.race([exited, sleep(timeoutMs).then(() => null)]);
-  if (first) return { ...first, forced: false };
+/**
+ * 进程退出的权威记录：在 spawn 之后立刻挂监听，避免「退出已经发生、后注册的监听取不到」。
+ * 只能靠 exitCode 判活是不够的：被信号杀掉的进程 exitCode 为 null、signalCode 才有值。
+ */
+function trackExit(child) {
+  const state = { settled: false, code: null, signal: null, at: null };
+  const promise = new Promise((resolve) => {
+    child.once('exit', (code, signal) => {
+      state.settled = true;
+      state.code = code ?? null;
+      state.signal = signal ?? null;
+      state.at = Date.now();
+      resolve({ code: state.code, signal: state.signal });
+    });
+  });
+  // 有些平台/情形下 'exit' 之后还会来 'close'：这里只记第一次，不重复落定。
+  child.once('error', (error) => {
+    state.spawnError = error;
+  });
+  return { state, promise };
+}
+
+/** 是否已经退出：exitCode 与 signalCode 都要看（被信号杀掉时 exitCode 是 null）。 */
+function hasExited(child, exitState) {
+  if (exitState?.settled) return true;
+  if (!child) return true;
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+/**
+ * 等进程退出（有上限）；退不掉再强杀一次并如实报告。
+ * 返回 { exited, code, signal, forced, alreadyExited }：
+ *   exited=false 表示「确认没退出」——调用方不能把它当成已结束。
+ */
+async function stopChild(child, { exitTimeoutMs = 4000, killTimeoutMs = 2000, exit } = {}) {
+  if (!child) return { exited: true, code: null, signal: null, forced: false, alreadyExited: true };
+  const tracked = exit ?? trackExit(child);
+  if (hasExited(child, tracked.state)) {
+    return {
+      exited: true,
+      code: tracked.state.code ?? child.exitCode ?? null,
+      signal: tracked.state.signal ?? child.signalCode ?? null,
+      forced: false,
+      alreadyExited: true,
+    };
+  }
+  try { child.kill(); } catch { /* 可能刚好退出 */ }
+  const first = await Promise.race([tracked.promise, sleep(exitTimeoutMs).then(() => null)]);
+  if (first) return { exited: true, code: first.code, signal: first.signal, forced: false, alreadyExited: false };
+  if (hasExited(child, tracked.state)) {
+    return { exited: true, code: tracked.state.code ?? null, signal: tracked.state.signal ?? null, forced: false, alreadyExited: false };
+  }
   try { child.kill('SIGKILL'); } catch { /* 忽略 */ }
-  const second = await Promise.race([exited, sleep(2000).then(() => null)]);
-  if (second) return { ...second, forced: true };
-  return { exited: false, code: child.exitCode, signal: null, forced: true };
+  const second = await Promise.race([tracked.promise, sleep(killTimeoutMs).then(() => null)]);
+  if (second) return { exited: true, code: second.code, signal: second.signal, forced: true, alreadyExited: false };
+  if (hasExited(child, tracked.state)) {
+    return { exited: true, code: tracked.state.code ?? null, signal: tracked.state.signal ?? null, forced: true, alreadyExited: false };
+  }
+  return { exited: false, code: child.exitCode ?? null, signal: child.signalCode ?? null, forced: true, alreadyExited: false };
 }
 
 /** 删临时 profile：Windows 上刚退出的进程可能还占着句柄，所以要重试几次。 */
@@ -93,6 +167,48 @@ async function removeProfile(profile, { attempts = 6, baseDelayMs = 120 } = {}) 
 }
 
 /**
+ * 收尾：确认进程退出 → 删 profile。
+ * 三条硬规矩：
+ *   1. 进程**没确认退出**时不得返回 closed:true，也不得删 profile（它可能还在写）；
+ *   2. 退出原因要如实区分：正常退出 / 被信号退出 / 需要强杀 / 确认没退出；
+ *   3. profile 删不掉要留下可诊断的原因，不静默吞。
+ */
+async function finalizeClose({ child, exit, profile, notes = [], describe = () => '浏览器进程' }) {
+  const stopped = child ? await stopChild(child, { exit }) : { exited: true, code: null, signal: null, forced: false, alreadyExited: true };
+  if (!stopped.exited) {
+    notes.push(`${describe()} 没能在超时内退出（pid=${child?.pid ?? '?'}），profile 保留在 ${profile}`);
+    console.warn(`[cdp] ${describe()} 未确认退出，已保留 profile：${profile}`);
+    return {
+      closed: false,
+      exited: false,
+      forced: stopped.forced,
+      code: stopped.code,
+      signal: stopped.signal,
+      profileRemoved: false,
+      profileKept: true,
+      notes: [...notes],
+    };
+  }
+  if (stopped.forced) notes.push(`${describe()} 需要强杀才退出`);
+  else if (stopped.signal) notes.push(`${describe()} 被信号 ${stopped.signal} 结束`);
+  const removed = await removeProfile(profile);
+  if (!removed.ok) {
+    notes.push(`临时 profile 删除失败：${removed.error}`);
+    console.warn(`[cdp] 临时 profile 删除失败（${profile}）：${removed.error}`);
+  }
+  return {
+    closed: true,
+    exited: true,
+    forced: stopped.forced,
+    code: stopped.code,
+    signal: stopped.signal,
+    profileRemoved: removed.ok,
+    profileKept: false,
+    notes: [...notes],
+  };
+}
+
+/**
  * 起一个无头浏览器。
  * 返回 { port, executable, profile, start, close(), diagnostics() }。
  * close() 幂等：等进程退出 → 删 profile → 删不掉就在 diagnostics 里留原因并 console.warn。
@@ -107,6 +223,7 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
   const notes = [];
   let child = null;
   let spawnError = null;
+  let exit = null; // trackExit 的结果：catch 里也要用（启动失败同样要确认退出再删 profile）
   try {
     child = spawn(executable, [
       '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
@@ -120,7 +237,9 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
 
     // spawn 失败（ENOENT / EACCES / ENOEXEC）是异步事件；不接住会变成未捕获异常把整个进程带走。
     child.once('error', (error) => { spawnError = error; });
-    const exitInfo = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+    // 退出状态从这一刻开始记录：后面不论谁先来（close 调用 / 外部信号）都能拿到准确结果
+    exit = trackExit(child);
+    const exitInfo = exit.promise;
 
     const portFile = path.join(profile, 'DevToolsActivePort');
     const deadline = Date.now() + timeoutMs;
@@ -145,7 +264,7 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
 
     // 端口有了再探一次 /json/version：这一步失败说明浏览器活着但调试口不通
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+      const response = await fetchBounded(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 5000 });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
     } catch (error) {
       throw new Error(`CDP 端口 ${port} 不通：${error?.message ?? error}`);
@@ -157,27 +276,17 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
       executable,
       profile,
       start: Date.now(),
-      diagnostics: () => ({ executable, profile, pid: child.pid, notes: [...notes] }),
+      diagnostics: () => ({ executable, profile, pid: child.pid, notes: [...notes], exited: exit.state }),
       close: () => {
-        if (closing) return closing;
-        closing = (async () => {
-          const stopped = await stopChild(child);
-          if (!stopped.exited) {
-            notes.push(`浏览器进程 ${child.pid} 没能在超时内退出`);
-            console.warn(`[cdp] 浏览器进程 ${child.pid} 没能退出（可能存在残留进程）`);
-          } else if (stopped.forced) {
-            notes.push(`浏览器进程 ${child.pid} 需要强杀才退出`);
-          }
-          const removed = await removeProfile(profile);
-          if (!removed.ok) {
-            notes.push(`临时 profile 删除失败：${removed.error}`);
-            console.warn(`[cdp] 临时 profile 删除失败（${profile}）：${removed.error}`);
-          }
-          return { closed: true, profileRemoved: removed.ok, notes: [...notes] };
-        })();
+        if (closing) return closing; // 幂等：重复调用不重复清理
+        closing = finalizeClose({
+          child, exit, profile, notes,
+          describe: () => `浏览器进程 ${child.pid}`,
+        });
         return closing;
       },
     };
+
     return browser;
   } catch (caught) {
     // spawn 也可能**同步**抛错（Windows 上给一个不是有效 PE 的文件就报 'spawn UNKNOWN'），
@@ -185,13 +294,17 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
     const error = caught && /^spawn\b/.test(String(caught.message))
       ? new Error(`浏览器启动失败（${executable}）：${caught.code ?? ''} ${caught.message}`.trim())
       : caught;
-    // 启动失败：先把进程收掉，再清 profile；清不掉就把原因带在错误消息里（不静默）
-    const stopped = await stopChild(child);
-    if (!stopped.exited) error.message += `；且浏览器进程（pid=${child?.pid}）未能退出`;
-    const removed = await removeProfile(profile);
-    if (!removed.ok) {
-      error.message += `；临时 profile 未能删除（${profile}）：${removed.error}`;
-    }
+    // 启动失败：先确认进程真的退出，再清 profile。
+    // 进程没确认退出时不能删 profile——它可能还在写那个目录（删了会造成半删状态）。
+    const finalize = await finalizeClose({
+      child: spawnError ? null : child,
+      exit,
+      profile,
+      notes,
+      describe: () => `启动失败的浏览器进程 ${child?.pid ?? '?'}`,
+    });
+    if (!finalize.exited) error.message += `；且浏览器进程（pid=${child?.pid}）未能退出，profile 已保留：${profile}`;
+    else if (!finalize.profileRemoved) error.message += `；临时 profile 未能删除（${profile}）：${finalize.notes.slice(-1).join('')}`;
     throw error;
   }
 }
@@ -199,7 +312,8 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
 /** 关掉一个页签（best effort，失败不抛）。 */
 async function closeTarget(browser, targetId) {
   try {
-    await fetch(`http://127.0.0.1:${browser.port}/json/close/${targetId}`);
+    // 有界等待：清理路径不能因为调试口卡住就一起卡死
+    await fetchBounded(`http://127.0.0.1:${browser.port}/json/close/${targetId}`, { timeoutMs: 3000 });
   } catch { /* 浏览器可能已经没了 */ }
 }
 
@@ -219,8 +333,10 @@ function normalizeUrl(raw) {
  * 请求生命周期：每个请求都有自己的超时定时器，结束时（成功/失败/超时）从 pending 里删掉并清定时器；
  * WebSocket 关闭或出错时，把所有还没完成的请求一次性拒绝。请求只可能落定一次。
  */
-export async function openPage(browser, url, { timeoutMs = 20000 } = {}) {
-  const target = await fetch(`http://127.0.0.1:${browser.port}/json/new`, { method: 'PUT' }).then((r) => r.json());
+export async function openPage(browser, url, { timeoutMs = 20000, httpTimeoutMs = 5000 } = {}) {
+  const target = await fetchJsonBounded(`http://127.0.0.1:${browser.port}/json/new`, {
+    method: 'PUT', timeoutMs: httpTimeoutMs,
+  }).catch((error) => { throw new Error(`开页失败：${error.message}`); });
   if (!target?.webSocketDebuggerUrl) throw new Error(`开页失败：${JSON.stringify(target).slice(0, 200)}`);
 
   const ws = new WebSocket(target.webSocketDebuggerUrl);
@@ -314,10 +430,29 @@ export async function openPage(browser, url, { timeoutMs = 20000 } = {}) {
   };
 
   try {
+    // 握手：成功 / error / close / 超时四条路径，只能落定一次，且都要清定时器。
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('CDP 连接超时（WebSocket 未在 10s 内打开）')), 10_000);
+      let settled = false;
+      const timer = setTimeout(() => finish(new Error('CDP_HANDSHAKE_TIMEOUT:WebSocket 未在 10s 内打开')), 10_000);
       timer.unref?.();
-      ws.onopen = () => { clearTimeout(timer); resolve(); };
+      function finish(error) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      }
+      ws.onopen = () => finish(null);
+      const prevError = ws.onerror;
+      const prevClose = ws.onclose;
+      ws.onerror = (event) => {
+        finish(new Error(`CDP_HANDSHAKE_FAILED:${event?.message ?? 'WebSocket 握手失败'}`));
+        prevError?.(event);
+      };
+      ws.onclose = (event) => {
+        finish(new Error(`CDP_HANDSHAKE_CLOSED:握手期间连接被关闭（code=${event?.code ?? '?'}）`));
+        prevClose?.(event);
+      };
     });
 
     await call('Page.enable', {}, 10_000);
@@ -411,3 +546,7 @@ export const waitForText = (selector, timeoutMs = 12000) => `(async () => {
     await new Promise((r) => setTimeout(r, 120));
   }
 })()`;
+
+// 仅测试用：暴露进程收尾两个内部步骤，好在不依赖真实「不可杀进程」的情况下断言
+// 「没确认退出就不删 profile」这类不变量。生产代码不引用。
+export const __test = { stopChild, finalizeClose, trackExit, fetchBounded };

@@ -237,8 +237,28 @@ function spawnHost(member) {
     if (hosts.get(member.id) === host) hosts.delete(member.id);
   });
 
+  // 暴露给「让 host 失效」的路径用：写失败/进程崩了之后要一次性结束它身上所有 pending，
+  // 不能让别的会话一直挂着等一个已经坏掉的进程。
+  host.rejectAll = rejectAll;
   hosts.set(member.id, host);
   return host;
+}
+
+/**
+ * 让一个 host 立即失效并回收。
+ * 三条规矩：
+ *   1. 只删「当前表里就是它自己」那一项——别把后来新建的 host 从表里删掉（否则下一次又复用坏实例）；
+ *   2. 它身上其它 pending 请求一次性结束，不能悬着；
+ *   3. 子进程尽量回收，但不影响调用方随后的回退逻辑。
+ */
+function invalidateHost(memberId, host, reason) {
+  if (!host) return;
+  const wasCurrent = hosts.get(memberId) === host;
+  host.dead = true;
+  if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
+  if (wasCurrent) hosts.delete(memberId);
+  try { host.rejectAll?.(`HOST_WRITE_FAILED:${reason}`); } catch { /* 重复收尾不影响 */ }
+  try { host.child?.kill(); } catch { /* 可能已经退出 */ }
 }
 
 function ensureHost(member) {
@@ -509,10 +529,15 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
     host.pending.set(id, waiter);
     try {
       host.child.stdin.write(`${JSON.stringify({ id, sessionId: session.id, text, attachments, ...(mode ? { mode } : {}) })}\n`);
-    } catch {
+    } catch (error) {
+      // 写不进去（EPIPE / 流已销毁）说明这个常驻进程已经不可用了：
+      //   - 立刻判死并从 hosts 里摘掉，否则下一次请求还会复用它，继续失败；
+      //   - 把它身上其它会话的 pending 一并结束（它们等的这个进程已经不能干活了）；
+      //   - 当前这一轮走一次性进程回退，仍然只写一条 assistant 记录。
       host.pending.delete(id);
       clearTimeout(waiter.timer);
       running.delete(key);
+      invalidateHost(member.id, host, error?.code ?? error?.message ?? error);
       resolve(streamTurnOnce(member, session, text, onEvent, emit, attachments, mode));
     }
   });
@@ -580,8 +605,11 @@ export function stopSession(memberId, sessionId, options = {}) {
 
   if (decision.action === 'kill-once') {
     const child = children.get(`${memberId}/${sessionId}`);
+    let delivered = false;
     try {
-      child?.kill();
+      // Node 的 child.kill() 返回 false 表示「信号没能发出去」（进程已退出 / 没有权限），
+      // 不等于「已经停住」。这两种情况必须分开报，不能都塞进 stopped:true。
+      delivered = child?.kill() !== false;
     } catch (error) {
       return {
         stopped: false,
@@ -589,6 +617,20 @@ export function stopSession(memberId, sessionId, options = {}) {
         requested: false,
         confirmed: false,
         error: `STOP_KILL_FAILED:${error?.code ?? ''} ${error?.message ?? error}`.trim(),
+      };
+    }
+    if (!delivered) {
+      const exited = !child || child.exitCode !== null || child.signalCode !== null;
+      if (exited) {
+        // 已经退出：目标其实已经停了，只是不需要再发信号
+        return { stopped: true, state: 'stopped', requested: false, confirmed: true, note: '进程已退出，无需再发信号' };
+      }
+      return {
+        stopped: false,
+        state: 'failed',
+        requested: false,
+        confirmed: false,
+        error: 'STOP_KILL_NOT_DELIVERED（信号没能发出，进程似乎既没退出也收不到信号）',
       };
     }
     return confirmStop({ memberId, sessionId, child, state: 'terminating', options });
