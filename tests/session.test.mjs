@@ -66,9 +66,15 @@ test('事件：appendEvent 写入后可回读，且不污染模型历史', async
 });
 
 test('事件：写失败不影响主流程', async () => {
-  // 用一个不存在的盘符路径，appendEvent 应静默吞掉错误。
-  assert.doesNotThrow(() => appendEvent('Z:/no-such-dir/x', 's', { type: 'turn/start' }));
-  assert.deepEqual(loadEvents('Z:/no-such-dir/x', 's'), []);
+  // 不能靠「不存在的盘符」（Z: 只在 Windows 上真的不可写；Linux 上 'Z:/x' 只是个相对目录，
+  // mkdir 会成功，事件真的写进去，这条断言就失效——CI 的 Ubuntu job 就是这么红的）。
+  // 做法：先建一个真实文件，再往它下面写——两个平台上都必然失败（不是目录）。
+  const dir = await sandbox();
+  const blocker = path.join(dir, 'blocker');
+  await fs.writeFile(blocker, 'x', 'utf8');
+  const impossible = path.join(blocker, 'nested');
+  assert.doesNotThrow(() => appendEvent(impossible, 's', { type: 'turn/start' }));
+  assert.deepEqual(loadEvents(impossible, 's'), []);
 });
 
 test('压缩摘要：先裁工具结果，但保留其中的绝对路径', async () => {
