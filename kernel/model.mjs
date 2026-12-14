@@ -102,7 +102,7 @@ export function loadModel(member, options = {}) {
     : (member.model?.provider && member.model?.model ? member.model : (catalog.default ?? {}));
   const provider = catalog.providers?.[chosen.provider];
   if (!provider) throw new Error(`MODEL_PROVIDER_UNKNOWN:${chosen.provider}（models.json 里有：${Object.keys(catalog.providers ?? {}).join('、') || '无'}）`);
-  const vault = readJson(path.join(process.env.MY_KEY_DIR ?? 'C:/agent/key', 'vault.json'), { env: {} });
+  const vault = readJson(path.join(process.env.MY_KEY_DIR ?? 'C:/my/key', 'vault.json'), { env: {} });
   // 本地服务（如手机上的 llama-server）不校验 key，允许 provider 直接写 apiKey 占位；云端 provider 仍从 vault 取。
   const apiKey = typeof provider.apiKey === 'string' && provider.apiKey !== ''
     ? provider.apiKey

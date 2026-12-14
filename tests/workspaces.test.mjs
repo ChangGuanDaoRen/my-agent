@@ -34,7 +34,7 @@ test('normalizeMember：老的特派记录（写根=工作区）读进来就收�
   assert.equal(member.workshop, 'C:/work/alpha');
 });
 
-test('dispatchMember：两个工作区都记下，写根仍是 C:/agent', async () => {
+test('dispatchMember：两个工作区都记下，写根仍是配置的 WRITE_ROOT', async () => {
   const alpha = await workspace('alpha');
   const beta = await workspace('beta');
   const member = normalizeMember({ id: 'm-test', kind: 'central', mcp: [] });
@@ -43,7 +43,8 @@ test('dispatchMember：两个工作区都记下，写根仍是 C:/agent', async 
   assert.deepEqual(member.workspaces, [alpha, beta]);
   assert.equal(member.workshop, alpha);
   assert.deepEqual(member.writeRoots, [WRITE_ROOT]);
-  assert.equal(member.cwd, 'C:/agent/workspace');
+  // 派工只换工作区，不改 cwd：和普通中央委员的默认 cwd 一致
+  assert.equal(member.cwd, normalizeMember({ id: 'm-central-ref', kind: 'central' }).cwd);
 });
 
 test('dispatchMember：目录不存在直接拒绝，不动原对象', async () => {

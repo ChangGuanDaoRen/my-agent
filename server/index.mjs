@@ -227,15 +227,15 @@ const server = http.createServer(async (req, res) => {
 ensureDir(MEMBERS);
 if (!fs.existsSync(MCP_FILE)) writeJson(MCP_FILE, {});
 if (fs.readdirSync(MEMBERS).length === 0) {
-  createMember({ name: '委员A', kind: 'central', persona: '用户是委员长。你是中央委员 A，在 C:/agent/workspace 工作，可以读所有文件，只能写 C:/agent。只做被要求的事。' });
-  createMember({ name: '委员B', kind: 'central', persona: '用户是委员长。你是中央委员 B，在 C:/agent/workspace 工作，可以读所有文件，只能写 C:/agent。只做被要求的事。' });
+  createMember({ name: '委员A', kind: 'central', persona: '用户是委员长。你是中央委员 A，在 C:\\central\\committee 工作，可以读所有文件，只能写 C:\\central。只做被要求的事。' });
+  createMember({ name: '委员B', kind: 'central', persona: '用户是委员长。你是中央委员 B，在 C:\\central\\committee 工作，可以读所有文件，只能写 C:\\central。只做被要求的事。' });
 }
 
 // 可选侧车：远程入口与隧道都由环境变量指路，没配就不启动；
 // 起不来（端口被占、凭据缺失）只记一行日志，不影响本地面板。
-const REMOTE_HOME = process.env.MY_AGENT_REMOTE_HOME ?? '';
-const CLOUDFLARED = process.env.MY_AGENT_CLOUDFLARED ?? '';
-const TUNNEL_NAME = process.env.MY_AGENT_TUNNEL_NAME ?? '';
+const REMOTE_HOME = 'C:/tools/my-remote';
+const CLOUDFLARED = 'C:/tools/cloudflared/cloudflared.exe';
+const TUNNEL_NAME = 'pi';
 let remoteChild = null;
 let tunnelChild = null;
 // 面板自己不用这两个进程也能跑：拿别的端口起一个实例做验证，或用 127.0.0.1 单机跑时，
@@ -297,7 +297,7 @@ function startTunnel() {
       console.log(`[tunnel] 退出 code=${code}`);
       tunnelChild = null;
     });
-    console.log('[tunnel] 已随面板启动');
+    console.log('[tunnel] 已随面板启动：my.luwangqinchuan.cn → 8789');
   } catch (error) {
     console.error(`[tunnel] 启动失败：${error.message}`);
   }

@@ -9,11 +9,29 @@
 // 与第一版的不同：触发从「每次工具调用」改成「每次小循环结束（下一次思考开始前）」；
 // prompt 里不再规定句数与行数——显示区是三行视口，内容多就自己滚。
 // 花费单独记账（usage），由 finishTurn 落盘、面板在用量行里单列，不并进会话累计。
+// 2026-12-14：旁白模型固定 deepseek-v4.1-flash 并关思考（委员长令）。
+//   work-hub 优先；拿不到（缺配置/缺 key）才退回委员自己的模型。
 import { loadModel } from '../kernel/model.mjs';
 import { streamChat } from '../kernel/llm.mjs';
 
 const RECENT_ACTIONS = 8;
 const RESULT_CLIP = 300;
+
+// 固定模型：thinkingLevel=off → loadModel 走 deepseek 模式，发 thinking:{type:'disabled'}
+const NARRATION_FIXED = [
+  { provider: 'work-hub', model: 'deepseek-v4.1-flash', thinkingLevel: 'off' },
+];
+
+function loadNarrationModel(member) {
+  for (const fixed of NARRATION_FIXED) {
+    try {
+      return loadModel({ ...member, model: fixed });
+    } catch {
+      /* 这个 provider 没配或缺 key，试下一个 */
+    }
+  }
+  return loadModel(member);
+}
 
 const BAN = [
   '不许出现工具名、函数名、参数名、命令行开关（形如 --force、-rf）、代码片段、JSON、URL。',
@@ -113,7 +131,7 @@ export function createNarrator({ member, session, text, emit }) {
     usage: newUsage(),
   };
   try {
-    state.model = state.enabled ? loadModel(member) : null;
+    state.model = state.enabled ? loadNarrationModel(member) : null;
   } catch {
     // 模型配置不全时旁白直接缺席：主流程不该因为一段旁白起不来。
     state.model = null;
@@ -144,7 +162,10 @@ export function createNarrator({ member, session, text, emit }) {
         ],
         temperature: 0,
         // 输出不设上限（用户要求）：以前按 pi 的 300 token 截，现在让它把话说完。
-        // 不指定思考档位：不同 provider 认的名字不一样，写死会被一部分网关 400 掉。
+        // 思考档位由 loadModel 算好：固定模型 + off → thinkingType disabled（deepseek 类），
+        // 由 llm.mjs 映射成上游的 thinking:{type:'disabled'}；不认识的 provider 就留空。
+        ...(state.model.thinkingType ? { thinkingType: state.model.thinkingType } : {}),
+        ...(state.model.reasoningEffort ? { reasoningEffort: state.model.reasoningEffort } : {}),
         ...(state.model.thinking === false ? { thinking: false } : {}),
         signal: ctrl.signal,
       })) {

@@ -196,7 +196,7 @@ function doctorReport() {
   const defaultOk = Boolean(defaultProvider?.models?.some((item) => item.id === defaultModel.model));
   add(defaultOk ? 'ok' : 'bad', '默认模型', `${defaultModel.provider ?? '?'} / ${defaultModel.model ?? '?'}`);
 
-  const vault = readJson(path.join(process.env.MY_KEY_DIR ?? 'C:/agent/key', 'vault.json'), { env: {} });
+  const vault = readJson(path.join(process.env.MY_KEY_DIR ?? 'C:/my/key', 'vault.json'), { env: {} });
   for (const [name, provider] of Object.entries(MODELS.providers ?? {})) {
     const urlOk = typeof provider.baseURL === 'string' && provider.baseURL !== '';
     const key = provider.apiKey || (provider.keyEnv ? vault?.env?.[provider.keyEnv] : '');
@@ -246,7 +246,7 @@ function doctorReport() {
   };
 }
 
-const KEY_DIR = process.env.MY_KEY_DIR ?? 'C:/agent/key';
+const KEY_DIR = process.env.MY_KEY_DIR ?? 'C:/my/key';
 const VAULT_FILE = path.join(KEY_DIR, 'vault.json');
 
 function vaultEnv(keyEnv) {

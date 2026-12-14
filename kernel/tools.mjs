@@ -55,7 +55,7 @@ function normalizedReal(target) {
 }
 
 // 用真实路径判断在不在授权目录里：只比字符串前缀的话，在授权目录里放一个指向 C:\Windows
-// 的 junction，写 C:/agent\link\evil 就会被当成「在 C:/agent 里面」。
+// 的 junction，写 C:/central\link\evil 就会被当成「在 C:/central 里面」。
 // 这不是完整沙箱：检查与写入之间仍有 TOCTOU 窗口，真正的隔离要靠操作系统账号。
 function inside(target, root) {
   const a = normalizedReal(target);

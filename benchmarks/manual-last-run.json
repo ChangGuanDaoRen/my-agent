@@ -1,0 +1,30 @@
+{
+  "at": "2026-12-13T08:19:51.510Z",
+  "model": "deepseek-v4.1-flash",
+  "results": [
+    {
+      "id": "answer",
+      "title": "单轮回答",
+      "ok": true,
+      "error": "",
+      "text": "收到",
+      "ms": 619,
+      "firstTokenMs": 500,
+      "requests": 1,
+      "toolCalls": 0,
+      "tokens": 626
+    },
+    {
+      "id": "read",
+      "title": "读文件后回答",
+      "ok": true,
+      "error": "",
+      "text": "15",
+      "ms": 1780,
+      "firstTokenMs": 950,
+      "requests": 2,
+      "toolCalls": 1,
+      "tokens": 1711
+    }
+  ]
+}

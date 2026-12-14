@@ -12,7 +12,7 @@ export const MEMBERS = path.join(DATA, 'members');
 export const MCP_FILE = path.join(DATA, 'mcp.json');
 // 所有委员的写根只有一个（2026-12-13 用户令）：写文件只认这里，工作区里的成品由
 // my-workshop 的 promote-file 交付，不靠文件工具直写。改这条要同时改 README 与提示词。
-export const WRITE_ROOT = 'C:/agent';
+export const WRITE_ROOT = 'C:/central';
 // models.json 在 .gitignore 里：刚克隆下来、或还没配模型时没有这个文件。
 // 以前这里直接 JSON.parse(readFileSync)，缺文件会让面板连启动都启不成；改成空目录 + 默认模型。
 function loadModelsFile() {
@@ -102,7 +102,7 @@ export function mcpCatalog() {
   return readJson(MCP_FILE, {});
 }
 export function defaultModel() {
-  return MODELS.default ?? { provider: 'openai', model: 'gpt-4o-mini' };
+  return MODELS.default ?? { provider: 'work-hub', model: 'deepseek-v4.1-flash' };
 }
 
 /** 技能库里 requiresMcp 命中的技能 id（与运行时「挂 MCP 自动启用」同一套规则）。 */
@@ -133,7 +133,7 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
   }
   // 进程目录固定，和工作区无关：委员自己不施工，工作区只是它的管理范围。
   // 刚克隆的项目里这些目录可能还不存在，而 spawn 的 cwd 不存在会直接失败，顺手建好。
-  const cwd = 'C:/agent/workspace';
+  const cwd = 'C:/central/committee';
   fs.mkdirSync(cwd, { recursive: true });
   fs.mkdirSync(WRITE_ROOT, { recursive: true });
   const member = {
@@ -145,7 +145,7 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
     cwd,
     // 第一个工作区是主车间（my-workshop 主实例），其余各有一份自己的 my-workshop 工具。
     workshop: requested[0] ?? WRITE_ROOT,
-    workspace: requested[0] ?? 'C:/agent/workspace',
+    workspace: requested[0] ?? 'C:/central/committee',
     workspaces: requested,
     writeRoot: WRITE_ROOT,
     writeRoots: [WRITE_ROOT],
@@ -215,7 +215,7 @@ export function loadMember(memberId) {
 
 // 老记录没有 cwd / workshop：就地补默认值，不改盘上的文件
 export function normalizeMember(member) {
-  if (!member.cwd) member.cwd = 'C:/agent/workspace';
+  if (!member.cwd) member.cwd = 'C:/central/committee';
   // 工作区（管理范围，可以多个）：老记录只有单个 workshop，就地补成一条。
   if (!Array.isArray(member.workspaces)) {
     const fallback = member.kind === 'dispatched' ? (member.workshop ?? member.workspace) : null;
@@ -223,8 +223,8 @@ export function normalizeMember(member) {
   }
   member.workspaces = [...new Set(member.workspaces.map((item) => String(item ?? '').trim()).filter(Boolean))];
   if (!member.workshop) member.workshop = member.workspaces[0] ?? WRITE_ROOT;
-  if (!member.workspace) member.workspace = member.kind === 'central' ? 'C:/agent/workspace' : (member.workshop ?? WRITE_ROOT);
-  // 写根固定：不管中央还是特派，文件工具只能写 C:/agent。老的 member.json 里
+  if (!member.workspace) member.workspace = member.kind === 'central' ? 'C:/central/committee' : (member.workshop ?? WRITE_ROOT);
+  // 写根固定：不管中央还是特派，文件工具只能写 C:/central。老的 member.json 里
   // 特派可能还记着「写根=工作区」，读的时候一并收回，不靠盘上的旧值。
   member.writeRoot = WRITE_ROOT;
   member.writeRoots = [WRITE_ROOT];
@@ -267,7 +267,7 @@ export function revertMember(member) {
   member.kind = 'central';
   member.workspaces = [];
   member.workshop = WRITE_ROOT;
-  member.workspace = 'C:/agent/workspace';
+  member.workspace = 'C:/central/committee';
   member.writeRoot = WRITE_ROOT;
   member.writeRoots = [WRITE_ROOT];
   return member;
@@ -367,7 +367,7 @@ export function memberSummary(member) {
     tagline: member.tagline ?? '',
     kind: member.kind,
     workspace: member.workspace,
-    cwd: member.cwd ?? 'C:/agent/workspace',
+    cwd: member.cwd ?? 'C:/central/committee',
     workshop: member.workshop ?? member.writeRoot,
     workspaces: Array.isArray(member.workspaces) ? member.workspaces : [],
     writeRoot: member.writeRoot,

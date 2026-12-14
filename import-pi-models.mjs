@@ -32,7 +32,7 @@ for (const [name, provider] of Object.entries(pi.providers ?? {})) {
 }
 
 const catalog = {
-  default: { provider: 'openai', model: 'gpt-4o-mini' },
+  default: { provider: 'work-hub', model: 'deepseek-v4.1-flash' },
   providers,
 };
 fs.writeFileSync(OUT, `${JSON.stringify(catalog, null, 2)}\n`, 'utf8');
