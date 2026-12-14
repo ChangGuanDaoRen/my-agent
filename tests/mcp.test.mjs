@@ -72,12 +72,28 @@ test('MCP：initialize 失败时把子进程关掉，不留下孤儿', async () 
     env: { PID_FILE: pidFile }, listTimeoutMs: 300, timeoutMs: 300,
   });
   await assert.rejects(() => session.start(), /MCP_TIMEOUT/);
-  const pid = Number((await fs.readFile(pidFile, 'utf8')).trim());
-  let alive = true;
+  // 不能直接读 pid 文件：机器忙的时候子进程可能还没跑起来就被关掉了（写文件发生在启动后），
+  // 那种情况本来就不存在孤儿，读文件失败会把「没有孤儿」误报成失败。
+  // 这里的判据是二选一：要么它根本没跑起来（无孤儿），要么跑起来了但已经不在。
+  let pid = null;
   for (let i = 0; i < 20; i += 1) {
-    try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 100)); } catch { alive = false; break; }
+    try { pid = Number((await fs.readFile(pidFile, 'utf8')).trim()); break; } catch { await new Promise((r) => setTimeout(r, 100)); }
   }
-  assert.equal(alive, false, `MCP 子进程 ${pid} 还活着`);
+  if (pid !== null && Number.isInteger(pid) && pid > 0) {
+    let alive = true;
+    for (let i = 0; i < 30; i += 1) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((r) => setTimeout(r, 100));
+      } catch (error) {
+        // EPERM 表示进程还在（只是没权限发信号），不能当成「已经没了」
+        if (error?.code === 'EPERM') continue;
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, `MCP 子进程 ${pid} 还活着`);
+  }
 });
 
 test('MCP：调用超时按服务器配置生效', async () => {
