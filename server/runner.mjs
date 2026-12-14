@@ -494,9 +494,31 @@ export function isRunning(memberId, sessionId) {
   return running.has(`${memberId}/${sessionId}`);
 }
 
+/**
+ * 「停这一轮」要停谁：纯函数，能单独测。
+ * 两条硬规矩（单测锁住）：
+ *   1. 常驻 kernel 进程可能同时在跑这个委员的多个会话——只能发「按会话的 stop 指令」，绝不能杀进程；
+ *   2. 只有「一次性单会话进程」才允许 kill（它本来就只承载这一轮）。
+ * 永远不会动 Workshop：my-workshop 的 run 是独立 detached worker，停会话不该牵连生产任务。
+ */
+export function resolveStop({ pendingSessionIds = [], hasOnceChild = false, sessionId }) {
+  if (typeof sessionId !== 'string' || sessionId === '') return { action: 'none' };
+  if (pendingSessionIds.includes(sessionId)) return { action: 'signal-host' };
+  if (hasOnceChild === true) return { action: 'kill-once' };
+  return { action: 'none' };
+}
+
 export function stopSession(memberId, sessionId) {
   const host = hosts.get(memberId);
-  if (host && host.pending.size > 0) {
+  const pendingSessionIds = host && host.pending.size > 0
+    ? [...host.pending.values()].map((waiter) => waiter.sessionId)
+    : [];
+  const decision = resolveStop({
+    pendingSessionIds,
+    hasOnceChild: children.has(`${memberId}/${sessionId}`),
+    sessionId,
+  });
+  if (decision.action === 'signal-host') {
     // 按会话停，不盲停“最后一个”：否则两个会话同时跑会停错人
     const hit = [...host.pending.entries()].find(([, waiter]) => waiter.sessionId === sessionId);
     if (hit) {
@@ -504,10 +526,10 @@ export function stopSession(memberId, sessionId) {
       try { host.child.stdin.write(`${JSON.stringify({ id, sessionId, action: 'stop' })}\n`); } catch {}
       return { stopped: true };
     }
+    return { stopped: false };
   }
-  const child = children.get(`${memberId}/${sessionId}`);
-  if (child) {
-    try { child.kill(); } catch {}
+  if (decision.action === 'kill-once') {
+    try { children.get(`${memberId}/${sessionId}`)?.kill(); } catch {}
     return { stopped: true };
   }
   return { stopped: false };
