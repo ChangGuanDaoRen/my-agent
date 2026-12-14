@@ -106,3 +106,31 @@ test('面板链接：按工作区挑 URL；没配的工作区宁缺勿错链；�
   // 什么都没配：空串，不抛错（面板不可用不能阻断派工）
   assert.equal(workshopRunUrl('r', 'p', 'C:/w/alpha', {}), '');
 });
+
+test('状态文案：等待/运行中/正在取消/已取消/中断各说各的', async () => {
+  const { workshopStatusText } = await import('../public/assets/workshop-card.js');
+  assert.equal(workshopStatusText('pending'), '待跑');
+  assert.equal(workshopStatusText('running'), '运行中');
+  assert.equal(workshopStatusText('cancelling'), '正在取消');
+  assert.equal(workshopStatusText('cancelled'), '已取消');
+  assert.equal(workshopStatusText('abandoned'), '中断');
+  assert.equal(workshopStatusText('succeeded'), '成功');
+  assert.equal(workshopStatusText('failed'), '失败');
+  // 不能把「等待中」说成「运行中」
+  assert.notEqual(workshopStatusText('pending'), workshopStatusText('running'));
+  // cancelRequested（cancelling）不能显示成已取消
+  assert.notEqual(workshopStatusText('cancelling'), workshopStatusText('cancelled'));
+  assert.equal(workshopStatusText(undefined), '—');
+});
+
+test('模型：卡片能拿到实跑模型列表，默认模型没用上时带标记', async () => {
+  const { workshopReceiptOf } = await import('../public/assets/workshop-card.js');
+  const parsed = workshopReceiptOf(JSON.stringify({
+    ...receipt,
+    summary: { ...receipt.summary, models: ['explicit-model', 'judge-model'], model: 'default-model', modelIsDefaultOnly: true },
+  }));
+  assert.deepEqual(parsed.summary.models, ['explicit-model', 'judge-model']);
+  assert.equal(parsed.summary.modelIsDefaultOnly, true);
+  // 旧回执没有 models：不报错、不编造
+  assert.equal(workshopReceiptOf(JSON.stringify(receipt)).summary.models, undefined);
+});

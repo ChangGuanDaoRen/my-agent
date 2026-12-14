@@ -107,6 +107,8 @@ function workshopSection({ member, workspace, workspaces = [], workshopServers =
     '- verify-data / verify-number：机械验收；split-lines / merge-text / slice-text / fill-template / strip-fence / encode-text / decode-text：文本加工；promote-file：交付到成品区。',
     '- 引用可以带数组下标：$steps.scan.output.items[0].path。',
     '- 暂存区里的文件默认读不回来（read-file 只读工作区）：上一步的输出直接用 $steps.X.output 往下传，不要「写完再读回来」。',
+    '- 回执里的步骤输出是摘要：inspect / wait 返回的 summary 带 outputDigest=true 时，steps[].output 里的数组变成「[N 项]」、长文本被截断、嵌套对象变成「{…}」，那不是真值。要真值用 result {runId, stepId} 按步取，不要拿摘要去拼下游参数。',
+    '- 模型别当成只有一个：summary.model 是配置里的默认模型，summary.models 才是这一步真正用到的；summary.modelIsDefaultOnly=true 表示默认模型一次都没用上。汇报时说清实际用了哪个。',
     '',
     '派活顺序：',
     '1. 复述任务：要什么产物、什么算做完（验收标准一条一条可判）。',

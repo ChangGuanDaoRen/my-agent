@@ -5,6 +5,7 @@ import { renderMarkdown } from './markdown.js';
 import {
   workshopReceiptOf, workshopArtifacts, workshopAcceptance, workshopProgress, workshopUsage,
   summarizeWorkshopStep, workshopTaskKey, workshopRunUrl as workshopRunUrlOf,
+  workshopStatusText as statusTextOf,
 } from './workshop-card.js';
 import { connectLive, debounce } from './live.js';
 
@@ -624,6 +625,13 @@ function workshopCard(text) {
   }
   card.append(steps);
 
+  // 实际用到的模型：summary.model 只是配置里的默认值，用了 role / 显式 model 时不是真相。
+  // 多个模型就都列出来，别让人以为只跑了默认那一个。
+  const models = Array.isArray(summary.models) ? summary.models.filter((item) => typeof item === 'string' && item !== '') : [];
+  if (models.length > 0) {
+    card.append(el('div', 'wcard-line', `模型：${models.join('、')}${summary.modelIsDefaultOnly === true ? `（默认 ${String(summary.model ?? '')} 没用上）` : ''}`));
+  }
+
   const usage = workshopUsage(summary);
   if (usage) card.append(el('div', 'wcard-line', `模型用量：输入 ${usage.prompt} · 输出 ${usage.completion} · 合计 ${usage.total} token`));
 
@@ -675,17 +683,6 @@ function workshopCard(text) {
   }
 
   return card;
-}
-
-function statusTextOf(status) {
-  if (status === 'succeeded') return '成功';
-  if (status === 'failed') return '失败';
-  if (status === 'cancelled') return '已取消';
-  if (status === 'running') return '运行中';
-  if (status === 'skipped') return '跳过';
-  if (status === 'pending') return '待跑';
-  if (status === 'abandoned') return '中断';
-  return status || '—';
 }
 
 function runCard(text) {

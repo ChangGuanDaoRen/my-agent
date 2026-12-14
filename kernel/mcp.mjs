@@ -26,8 +26,8 @@ const RESULT_DIR = pathMod.join(ROOT_DIR, 'temp', 'mcp-results');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** 按 UTF-8 边界裁一段文本：头部约 85%，尾部约 15%。 */
-function clipToBytes(text, limitBytes) {
+/** 按 UTF-8 边界裁一段文本：头部约 85%，尾部约 15%。导出来是为了能单独测边界。 */
+export function clipToBytes(text, limitBytes) {
   const buf = Buffer.from(String(text ?? ''), 'utf8');
   if (buf.length <= limitBytes) return { text: String(text ?? ''), clipped: false, bytes: buf.length };
   const headBytes = Math.floor(limitBytes * 0.85);

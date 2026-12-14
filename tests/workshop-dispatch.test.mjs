@@ -46,6 +46,12 @@ test('派工基线补充：新执行器动作、取消语义、不许把未验�
   assert.match(text, /没跑验收就说「没验收」/);
   // 数组下标引用
   assert.match(text, /items\[0\]\.path/);
+  // 摘要不是真值：必须告诉委员用 result 取全文
+  assert.match(text, /outputDigest/);
+  assert.match(text, /result \{runId, stepId\}/);
+  // 实跑模型与默认模型要分开
+  assert.match(text, /summary\.models/);
+  assert.match(text, /modelIsDefaultOnly/);
 });
 
 test('textOf：有 structuredContent 就用它，不要求模型从文本猜', async () => {

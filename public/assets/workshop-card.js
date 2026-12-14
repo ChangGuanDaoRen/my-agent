@@ -115,3 +115,17 @@ export function workshopRunUrl(runId, programId, workshop, options = {}) {
   if (/\/w\/[^/]+$/.test(base)) return `${base}/p/${encodeURIComponent(programId)}${query}`;
   return `${base}/${query}`;
 }
+
+/** 状态 → 中文。等待中、运行中、正在取消、已取消、中断必须各说各的：
+ *  把等待说成运行、把取消请求说成已取消，是任务卡最容易骗人的地方。 */
+export function workshopStatusText(status) {
+  if (status === 'succeeded') return '成功';
+  if (status === 'failed') return '失败';
+  if (status === 'cancelling') return '正在取消';
+  if (status === 'cancelled') return '已取消';
+  if (status === 'running') return '运行中';
+  if (status === 'pending') return '待跑';
+  if (status === 'skipped') return '跳过';
+  if (status === 'abandoned') return '中断';
+  return status || '—';
+}
