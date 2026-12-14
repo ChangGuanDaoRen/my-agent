@@ -1,0 +1,25 @@
+name: test
+
+# 两个平台都跑 npm test；界面冒烟（ui:check）只在 Windows 上跑：
+# 它需要一台本机浏览器，Windows runners 自带 Edge；Ubuntu 上依赖 runner 预装的 Chrome
+# 和 --no-sandbox，属于「可能行但不保证」，不能拿来当必过门禁。
+# 想放开就加一条 ubuntu 的 ui:check job 自己看结果，不要把不确定的东西写成必过。
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - run: npm test
+      - if: runner.os == 'Windows'
+        run: npm run ui:check

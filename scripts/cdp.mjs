@@ -65,6 +65,8 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
   const child = spawn(executable, [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
     '--disable-extensions', '--mute-audio',
+    // 容器 / CI 里常以 root 跑，不加这两个 Chrome 直接退；桌面上加也无害
+    ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
     `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
   const started = Date.now();
