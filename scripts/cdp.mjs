@@ -6,7 +6,28 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-export const EDGE = process.env.MY_UI_EDGE ?? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+// 浏览器可执行文件：优先环境变量，其次按平台找常见安装位置，最后交给 PATH。
+// 为什么不再写死一条 Windows 路径：写死之后换台机器 / 换平台就只会报「无头浏览器没起来」，
+// 而真正原因是路径不对，不是浏览器坏了。
+const CANDIDATES = process.platform === 'win32'
+  ? [
+      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+      'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+      'C:/Program Files/Google/Chrome/Application/chrome.exe',
+      'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    ]
+  : [
+      process.env.CHROME_PATH,
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/microsoft-edge-stable',
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/snap/bin/chromium',
+    ].filter(Boolean);
+
+export const EDGE = process.env.MY_UI_EDGE ?? CANDIDATES[0];
 
 export async function freePort() {
   return new Promise((resolve, reject) => {
@@ -21,10 +42,27 @@ export async function freePort() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** 找出第一个真的能用的浏览器；一个都找不到就明确报路径，不假装是「端口没响应」。 */
+async function resolveBrowser() {
+  const asked = process.env.MY_UI_EDGE;
+  if (asked) {
+    if (await fs.stat(asked).then(() => true).catch(() => false)) return asked;
+    throw new Error(`MY_UI_EDGE 指的文件不存在：${asked}`);
+  }
+  for (const candidate of CANDIDATES) {
+    if (await fs.stat(candidate).then(() => true).catch(() => false)) return candidate;
+  }
+  return null;
+}
+
 export async function launchBrowser({ timeoutMs = 20000 } = {}) {
+  const executable = await resolveBrowser();
+  if (executable === null) {
+    throw new Error(`找不到可用浏览器（试过：${CANDIDATES.join('、')}）；用 MY_UI_EDGE 指定路径`);
+  }
   const port = await freePort();
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'my-ui-profile-'));
-  const child = spawn(EDGE, [
+  const child = spawn(executable, [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
     '--disable-extensions', '--mute-audio',
     `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, 'about:blank',
@@ -33,7 +71,7 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
   for (;;) {
     if (Date.now() - started > timeoutMs) {
       child.kill();
-      throw new Error('无头浏览器没起来（CDP 端口无响应）');
+      throw new Error(`无头浏览器没起来（${executable}：CDP 端口 ${port} 无响应）`);
     }
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/version`);
