@@ -2,7 +2,10 @@
 // 过程（思考 / 工具调用 / 工具结果）都渲染成可展开的 details。
 
 import { renderMarkdown } from './markdown.js';
-import { workshopReceiptOf, workshopArtifacts, workshopAcceptance, workshopProgress, workshopUsage, summarizeWorkshopStep } from './workshop-card.js';
+import {
+  workshopReceiptOf, workshopArtifacts, workshopAcceptance, workshopProgress, workshopUsage,
+  summarizeWorkshopStep, workshopTaskKey, workshopRunUrl as workshopRunUrlOf,
+} from './workshop-card.js';
 import { connectLive, debounce } from './live.js';
 
 const $ = (id) => document.getElementById(id);
@@ -562,6 +565,14 @@ function copyText(value, label) {
   toast('这个浏览器不支持剪贴板');
 }
 
+/** 面板链接（纯函数在 workshop-card.js，这里只把当前 state 的配置喂进去）。 */
+function workshopRunUrl(runId, programId, workshop) {
+  return workshopRunUrlOf(runId, programId, workshop, {
+    workshopUrls: state?.workshopUrls ?? null,
+    workshopUrl: state?.workshopUrl ?? '',
+  });
+}
+
 function workshopCard(text) {
   const parsed = workshopReceiptOf(text);
   if (!parsed) return null;
@@ -578,9 +589,13 @@ function workshopCard(text) {
   if (typeof summary.workshop === 'string' && summary.workshop !== '') {
     head.append(el('span', 'wcard-workshop', summary.workshop));
   }
-  const copyButton = el('button', 'wcard-copy', '复制 runId');
+  // 任务身份 = 工作区 + runId：runId 只在所属工作区的数据根下唯一，两个工作区可能撞号。
+  // 复制时带上工作区，粘到别处也不会被认成另一条任务。
+  const taskKey = workshopTaskKey(summary);
+  card.dataset.taskKey = taskKey;
+  const copyButton = el('button', 'wcard-copy', taskKey.includes('::') ? '复制身份' : '复制 runId');
   copyButton.type = 'button';
-  copyButton.onclick = () => copyText(summary.runId, 'runId 已复制');
+  copyButton.onclick = () => copyText(taskKey, taskKey.includes('::') ? '工作区 + runId 已复制' : 'runId 已复制');
   head.append(copyButton);
   if (receipt.timedOut === true) head.append(el('span', 'wcard-wait', '还在跑，已经先回来了'));
   card.append(head);
@@ -660,33 +675,6 @@ function workshopCard(text) {
   }
 
   return card;
-}
-
-/** 面板链接：MY_AGENT_WORKSHOP_URL 配到车间一级（…/w/<车间>）才带得上工序与 run；
- *  只配到根就只能落到控制台——不猜工作区，免得点开是别人的车间。 */
-/** 多工作区：按「这条 run 属于哪个工作区」挑面板 URL。
- *  state.workshopUrls 是 { 工作区路径: 面板 URL }；找不到对应映射就不给链接，
- *  宁缺勿错链——拿 A 工作区的面板去开 B 的 runId，只会看到别人的任务或者 404。 */
-function workshopBaseFor(workshop) {
-  const wanted = String(workshop ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  const map = state?.workshopUrls;
-  if (wanted !== '' && map && typeof map === 'object') {
-    for (const [path, url] of Object.entries(map)) {
-      const normalized = String(path).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-      if (normalized === wanted && typeof url === 'string' && url !== '') return url;
-    }
-  }
-  // 回执里没有工作区（旧数据）或只配了一个 URL 时，退回全局那一个
-  if (wanted === '') return String(state?.workshopUrl ?? '');
-  return '';
-}
-
-function workshopRunUrl(runId, programId, workshop) {
-  const base = workshopBaseFor(workshop).replace(/\/+$/, '');
-  if (base === '') return '';
-  const query = `?run=${encodeURIComponent(runId)}`;
-  if (/\/w\/[^/]+$/.test(base)) return `${base}/p/${encodeURIComponent(programId)}${query}`;
-  return `${base}/${query}`;
 }
 
 function statusTextOf(status) {

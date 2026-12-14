@@ -11,6 +11,18 @@ export function workshopReceiptOf(text) {
   return { receipt: data, summary };
 }
 
+/** 任务身份：runId 只在它所属工作区的数据根下唯一，两张不同工作区的卡可能撞号。
+ *  所以「一张卡属于哪条任务」要用 工作区 + runId 一起认（工具前缀 server 由调用方上下文给出）。
+ *  规范化规则与内核一致：斜杠统一、去掉末尾分隔符、Windows 不区分大小写。
+ *  回执里没有 workshop（旧数据）时只给 runId，调用方据此知道「这条分不清属主」。 */
+export function workshopTaskKey(summary) {
+  const runId = typeof summary?.runId === 'string' ? summary.runId : '';
+  const normalize = (value) => String(value ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const workshop = normalize(summary?.workshop);
+  if (workshop === '') return runId;
+  return `${workshop}::${runId}`;
+}
+
 /** 交付件：promote-file 的输出带 path、bytes、sha256；write-file 的算暂存。 */
 export function workshopArtifacts(summary) {
   const out = [];
@@ -74,4 +86,32 @@ export function summarizeWorkshopStep(step) {
     error: typeof step.error === 'string' ? step.error : '',
     progress: step.progress && Number.isFinite(step.progress.total) ? { ...step.progress } : null,
   };
+}
+
+/** 多工作区面板基址：按「这条 run 属于哪个工作区」挑 URL。
+ *  workshopUrls 是 { 工作区路径: 面板 URL }；找不到对应映射就不给链接，
+ *  宁缺勿错链——拿 A 工作区的面板去开 B 的 runId，只会看到别人的任务或者 404。
+ *  回执里没有工作区（旧数据）时才退回全局那一个。 */
+export function workshopBaseFor(workshop, {
+  workshopUrls = null, workshopUrl = '',
+} = {}) {
+  const normalize = (value) => String(value ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const wanted = normalize(workshop);
+  if (wanted !== '' && workshopUrls && typeof workshopUrls === 'object') {
+    for (const [path, url] of Object.entries(workshopUrls)) {
+      if (normalize(path) === wanted && typeof url === 'string' && url !== '') return url;
+    }
+  }
+  if (wanted === '') return String(workshopUrl ?? '');
+  return '';
+}
+
+/** 具体到一次运行的链接：面板配到车间一级（…/w/<车间>）才带得上工序与 run；
+ *  只配到根就只能落到控制台——不猜工作区，免得点开是别人的车间。 */
+export function workshopRunUrl(runId, programId, workshop, options = {}) {
+  const base = workshopBaseFor(workshop, options).replace(/\/+$/, '');
+  if (base === '') return '';
+  const query = `?run=${encodeURIComponent(runId)}`;
+  if (/\/w\/[^/]+$/.test(base)) return `${base}/p/${encodeURIComponent(programId)}${query}`;
+  return `${base}/${query}`;
 }
