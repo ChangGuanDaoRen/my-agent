@@ -71,15 +71,59 @@ test('workshopTargets：优先 workspaces，老记录退回单个 workshop', () 
   assert.deepEqual(workshopTargets({ workspaces: ['C:/a', 'C:/a'] }), ['C:/a']);
 });
 
-test('workshopServers：第一个用原名，其余按目录名，撞名加序号', () => {
-  const list = workshopServers('my-workshop', ['C:/work/alpha', 'C:/work/beta', 'C:/work/beta'], ['my-workshop', 'memory']);
-  assert.deepEqual(list, [
+test('workshopServers：单工作区用原名；多工作区按目录名，撞名加序号', () => {
+  assert.deepEqual(workshopServers('my-workshop', ['C:/work/alpha'], []), [
     { serverName: 'my-workshop', workspace: 'C:/work/alpha' },
+  ]);
+  // 多工作区：名字只由目录决定，与传参顺序无关
+  const list = workshopServers('my-workshop', ['C:/work/alpha', 'C:/work/beta', 'C:/work/beta'], ['memory']);
+  assert.deepEqual(list, [
+    { serverName: 'my-workshop-alpha', workspace: 'C:/work/alpha' },
     { serverName: 'my-workshop-beta', workspace: 'C:/work/beta' },
   ]);
-  const collided = workshopServers('my-workshop', ['C:/a/x', 'C:/b/x'], ['my-workshop', 'my-workshop-x']);
-  assert.deepEqual(collided.map((item) => item.serverName), ['my-workshop', 'my-workshop-x-2']);
+  // 不同根下的同名目录：按路径排序加序号，且名字跟着目录走
+  const collided = workshopServers('my-workshop', ['C:/a/x', 'C:/b/x'], []);
+  assert.deepEqual(collided, [
+    { serverName: 'my-workshop-x', workspace: 'C:/a/x' },
+    { serverName: 'my-workshop-x-2', workspace: 'C:/b/x' },
+  ]);
   assert.equal(slugForServer('C:/工作区/甲'), 'ws');
+});
+
+test('workshopServers：顺序变化 / 增删工作区，任何目录的名字都不变', () => {
+  const alpha = 'C:/work/alpha';
+  const beta = 'C:/work/beta';
+  const gamma = 'C:/work/gamma';
+  const nameOf = (list, dir) => workshopServers('my-workshop', list).find((item) => item.workspace === dir).serverName;
+
+  const forward = [alpha, beta, gamma];
+  const backward = [gamma, beta, alpha];
+  for (const dir of forward) {
+    assert.equal(nameOf(forward, dir), nameOf(backward, dir), `${dir} 的名字不该随顺序变化`);
+  }
+  assert.equal(nameOf(forward, alpha), 'my-workshop-alpha');
+
+  // 删掉 beta，alpha 与 gamma 的名字都不变
+  const withoutBeta = [alpha, gamma];
+  assert.equal(nameOf(withoutBeta, alpha), 'my-workshop-alpha');
+  assert.equal(nameOf(withoutBeta, gamma), 'my-workshop-gamma');
+
+  // 新加 delta 到最前面，老工作区名字都不变
+  const withDelta = ['C:/work/delta', alpha, beta];
+  assert.equal(nameOf(withDelta, alpha), 'my-workshop-alpha');
+  assert.equal(nameOf(withDelta, beta), 'my-workshop-beta');
+
+  // 同名目录分属不同根：顺序颠倒后，每个目录仍绑自己那个名字
+  const same = workshopServers('my-workshop', ['C:/a/x', 'C:/b/x']);
+  const sameReversed = workshopServers('my-workshop', ['C:/b/x', 'C:/a/x']);
+  assert.equal(same.find((i) => i.workspace === 'C:/a/x').serverName, 'my-workshop-x');
+  assert.equal(sameReversed.find((i) => i.workspace === 'C:/a/x').serverName, 'my-workshop-x');
+  assert.equal(sameReversed.find((i) => i.workspace === 'C:/b/x').serverName, 'my-workshop-x-2');
+
+  // 已占用的服务名一律避开
+  const taken = ['my-workshop-alpha'];
+  const avoided = workshopServers('my-workshop', [alpha, beta], taken);
+  assert.ok(!taken.includes(avoided.find((i) => i.workspace === alpha).serverName));
 });
 
 test('buildMcpServers：一个工作区一份 my-workshop，基础包的上下文带上映射', async () => {
@@ -97,8 +141,10 @@ test('buildMcpServers：一个工作区一份 my-workshop，基础包的上下�
   const shops = servers.filter((server) => server.serverName.startsWith('my-workshop'));
   assert.equal(shops.length, 2);
   assert.deepEqual(shops.map((server) => server.args.slice(-2)), [['--workshop', alpha], ['--workshop', beta]]);
-  assert.equal(shops[0].serverName, 'my-workshop');
+  // 多工作区时名字只由目录决定（单工作区才用原名 my-workshop）
+  assert.match(shops[0].serverName, /^my-workshop-/);
   assert.match(shops[1].serverName, /^my-workshop-/);
+  assert.notEqual(shops[0].serverName, shops[1].serverName);
 
   const base = servers.find((server) => server.serverName === 'my-agent-base');
   const context = JSON.parse(Buffer.from(base.args[base.args.indexOf('--context') + 1], 'base64').toString('utf8'));
@@ -106,6 +152,45 @@ test('buildMcpServers：一个工作区一份 my-workshop，基础包的上下�
   assert.deepEqual(context.writeRoots, [WRITE_ROOT]);
   assert.deepEqual(context.workshopServers.map((item) => item.workspace), [alpha, beta]);
   assert.equal(context.workshopServers[0].serverName, shops[0].serverName);
+});
+
+test('buildMcpServers：多工作区的名字与 prompt 映射一致，且不随顺序变化', async () => {
+  const alpha = await workspace('alpha');
+  const beta = await workspace('beta');
+  const catalog = {
+    'my-workshop': { transport: 'stdio', command: 'node', args: ['mcp.mjs'], workshopArg: true },
+    'my-agent-base': { transport: 'stdio', command: 'node', args: ['base.mjs'], contextArg: true },
+  };
+  const build = (list) => {
+    const member = normalizeMember({ id: 'm-test', kind: 'dispatched', mcp: ['my-agent-base', 'my-workshop'] });
+    dispatchMember(member, list);
+    return buildMcpServers({ member, memberDir: 'C:/tmp/member', catalog, root: 'C:/agent' });
+  };
+  const shopsOf = (servers) => servers.filter((server) => server.serverName.startsWith('my-workshop'));
+  const contextOf = (servers) => {
+    const base = servers.find((server) => server.serverName === 'my-agent-base');
+    return JSON.parse(Buffer.from(base.args[base.args.indexOf('--context') + 1], 'base64').toString('utf8'));
+  };
+
+  const forward = build([alpha, beta]);
+  const backward = build([beta, alpha]);
+  // 同名工作区的服务名必须双向一致：alpha 在两个顺序里都是同一个名字
+  const nameOf = (servers, dir) => {
+    const shop = shopsOf(servers).find((server) => server.args[server.args.indexOf('--workshop') + 1] === dir);
+    return shop?.serverName;
+  };
+  assert.equal(nameOf(forward, alpha), nameOf(backward, alpha));
+  assert.equal(nameOf(forward, beta), nameOf(backward, beta));
+  assert.notEqual(nameOf(forward, alpha), nameOf(forward, beta));
+
+  // 基础包上下文里的映射必须与真实起的进程一一对应（提示词与工具不会错位）
+  for (const servers of [forward, backward]) {
+    const context = contextOf(servers);
+    for (const item of context.workshopServers) {
+      assert.equal(nameOf(servers, item.workspace), item.serverName);
+    }
+    assert.equal(context.workshopServers.length, 2);
+  }
 });
 
 test('buildMcpServers：没挂 my-workshop 时不起车间进程，上下文也没有映射', async () => {

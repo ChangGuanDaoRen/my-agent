@@ -10,8 +10,11 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
   // 工作区列表与「哪个工作区用哪个服务名」先算好：车间型服务按它逐个起进程，
   // 基础包也拿同一份映射写进提示词，两边才对得上。
   const targets = workshopTargets(member);
+  // 车间型服务会被身体复制成多份，所以「已占用名」里要排除它自己，
+  // 只算别的服务（memory / browser 那些）——否则单工作区也会被迫改名成 my-workshop-<目录>。
+  const takenNames = Object.keys(catalog).filter((name) => name !== 'my-workshop');
   const workshopMap = mounted.includes('my-workshop')
-    ? workshopServers('my-workshop', targets, Object.keys(catalog))
+    ? workshopServers('my-workshop', targets, takenNames)
     : [];
   // 车间里的模型默认跟当前委员同一个：把解析好的 provider/model/key 与思考档位传给 my-workshop。
   // 面板手动跑自己的实例时不经过这里，仍用 my-workshop 自己的配置。
@@ -55,7 +58,7 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
     };
     // 车间型服务：一个工作区一个进程，把该工作区目录传下去。
     if (spec.workshopArg) {
-      const mapping = workshopMap.length > 0 ? workshopMap : workshopServers('my-workshop', targets);
+      const mapping = workshopMap.length > 0 ? workshopMap : workshopServers('my-workshop', targets, takenNames);
       if (mapping.length === 0) { push(name, baseArgs, baseEnv); continue; }
       for (const { serverName, workspace } of mapping) {
         const args = [...baseArgs, '--workshop', workspace];

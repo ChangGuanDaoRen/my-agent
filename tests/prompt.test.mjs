@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildSystemPrompt } from '../kernel/prompt.mjs';
 import { buildBriefing } from '../mcp/base-prompt.mjs';
+import { workshopServers } from '../kernel/workshops.mjs';
 import { WRITE_ROOT } from '../server/store.mjs';
 import { buildIdentity } from '../mcp/persona-prompt.mjs';
 
@@ -124,13 +125,11 @@ test('briefing：多个工作区各自给出工具前缀，写根仍然只有一
   const workspaces = [path.join(ctx.root, 'alpha'), path.join(ctx.root, 'beta')];
   const text = buildBriefing({
     member: ctx.member, memberDir: ctx.memberDir, writeRoots: [WRITE_ROOT], workspace: workspaces[0],
-    workspaces, workshopServers: [
-      { serverName: 'my-workshop', workspace: workspaces[0] },
-      { serverName: 'my-workshop-beta', workspace: workspaces[1] },
-    ],
+    // 多工作区时每个工作区一份工具，名字由目录决定（见 kernel/workshops.mjs）
+    workspaces, workshopServers: workshopServers('my-workshop', workspaces),
     cwd: ctx.member.cwd, mounted: ['my-agent-base', 'my-workshop'], root: ctx.root,
   });
-  assert.match(text, /alpha（工具前缀 mcp__my-workshop__）/);
+  assert.match(text, /alpha（工具前缀 mcp__my-workshop-alpha__）/);
   assert.match(text, /beta（工具前缀 mcp__my-workshop-beta__）/);
   assert.match(text, new RegExp(`写文件只允许 ${WRITE_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.match(text, /promote-file/);
