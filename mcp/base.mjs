@@ -14,6 +14,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createFileTools } from '../kernel/tools.mjs';
+import { createHandoffTools } from '../kernel/handoff-tool.mjs';
 import { buildBriefing } from './base-prompt.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -94,6 +95,8 @@ const tools = [
     },
   },
   ...fileTools,
+  // 长任务交接也挂在这个 MCP 上：内核不保留任何非 MCP 工具
+  ...createHandoffTools(memberDir),
 ];
 
 /* ---------------- MCP 协议 ---------------- */

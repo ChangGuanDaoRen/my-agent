@@ -56,3 +56,11 @@ test('没配角色就明说；角色名写错列出可用角色', () => {
   assert.throws(() => model.loadModel({}, { role: 'coding' }), /MODEL_ROLE_UNSET:coding/);
   assert.throws(() => model.loadModel({}, { role: 'printer' }), /MODEL_ROLE_UNKNOWN:printer（可用：general、reasoning/);
 });
+
+test('压缩阈值：默认到上下文 75% 才压；显式 compactAtTokens 优先；输出预留仍守', async () => {
+  const { compactBudget } = await import('../kernel/agent.mjs');
+  assert.equal(compactBudget({ contextWindow: 128000, maxTokens: 8000 }).triggerTokens, 96000);
+  assert.equal(compactBudget({ contextWindow: 1000000, maxTokens: 128000 }).triggerTokens, 750000);
+  assert.equal(compactBudget({ contextWindow: 128000, compactAtTokens: 50000 }).triggerTokens, 50000);
+  assert.equal(compactBudget({ contextWindow: 1000, maxTokens: 500 }).triggerTokens, 500, '输出预留大时不能压到超窗口');
+});

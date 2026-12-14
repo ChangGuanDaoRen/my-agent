@@ -21,10 +21,22 @@ fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify({
 
 const store = await import('../server/store.mjs');
 const member = store.createMember({ name: '冒烟委员' });
+// 造一个长会话：用来看「打开时不自动滚到底」和右下角箭头
+const longSession = store.createSession(member, '滚动冒烟');
+{
+  const lines = [];
+  for (let i = 0; i < 40; i += 1) {
+    lines.push(JSON.stringify({ at: new Date().toISOString(), role: i % 2 === 0 ? 'user' : 'assistant', text: `第 ${i} 条：${'内容'.repeat(30)}` }));
+  }
+  const longFile = store.sessionFile(member.id, longSession.id);
+  fs.mkdirSync(path.dirname(longFile), { recursive: true });
+  lines.push(JSON.stringify({ at: new Date().toISOString(), role: 'user', text: '这一条故意没有回答' }));
+  fs.writeFileSync(longFile, `${lines.join('\n')}\n`, 'utf8');
+}
 
 const port = await freePort();
 const server = spawn(process.execPath, [path.join(REPO, 'server.mjs')], {
-  env: { ...process.env, MY_AGENT_HOME: home, MY_AGENT_PANEL_PORT: String(port), MY_AGENT_NO_SIDECARS: '1' },
+  env: { ...process.env, MY_AGENT_HOME: home, MY_AGENT_PANEL_PORT: String(port), MY_AGENT_NO_SIDECARS: '1', MY_AGENT_NO_BROWSER: '1' },
   stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
 });
 let serverErr = '';
@@ -47,7 +59,7 @@ try {
   browser = await launchBrowser({ timeoutMs: 15000 });
 
   // 委员页
-  const memberUrl = `http://127.0.0.1:${port}/member/${member.id}`;
+  const memberUrl = `http://127.0.0.1:${port}/member/${member.id}?session=${longSession.id}`;
   const memberPage = await openPage(browser, memberUrl, { timeoutMs: 15000 });
   const booted = await memberPage.evaluate(`(async () => {
     if (!document.querySelector('#head')?.innerText.includes('冒烟委员')) {
@@ -61,10 +73,27 @@ try {
   })()`, { timeoutMs: 15000 });
   console.log(`${booted === 'ready' ? '通过' : '失败'}  委员页渲染：${booted}`);
   if (booted !== 'ready') failed = true;
-  const shell = await memberPage.evaluate(`JSON.stringify({queueRow: !!document.querySelector('#queueRow'), input: !!document.querySelector('#input'), primary: document.querySelector('#primary')?.title ?? ''})`);
+  const shell = await memberPage.evaluate(`JSON.stringify({queueRow: !!document.querySelector('#queueRow'), input: !!document.querySelector('#input'), liveSay: !!document.querySelector('#liveSay'), liveTools: !!document.querySelector('#liveTools'), liveNote: !!document.querySelector('#liveNote'), primary: document.querySelector('#primary')?.title ?? ''})`);
   const shellData = JSON.parse(shell);
   console.log(`${shellData.queueRow ? '通过' : '失败'}  输入区与队列行`);
   if (!shellData.queueRow || !shellData.input) failed = true;
+  console.log(`${shellData.liveSay ? '通过' : '失败'}  顶部三行旁白区存在`);
+  if (!shellData.liveSay) failed = true;
+  console.log(`${shellData.liveTools || shellData.liveNote ? '失败' : '通过'}  顶部只留旁白（没有工具流水与提示行）`);
+  if (shellData.liveTools || shellData.liveNote) failed = true;
+  const usage = await memberPage.evaluate(`JSON.stringify({ parts: document.querySelectorAll('#cusage .u').length, hasIn: !!document.querySelector('#cusage .u-in'), hasOut: !!document.querySelector('#cusage .u-out'), hasCtx: !!document.querySelector('#cusage .u-ctx') })`);
+  const usageData = JSON.parse(usage);
+  console.log(`${usageData.hasIn && usageData.hasOut && usageData.hasCtx && usageData.parts >= 4 ? '通过' : '失败'}  用量行分色（${usageData.parts} 段）`);
+  if (!(usageData.hasIn && usageData.hasOut && usageData.hasCtx && usageData.parts >= 4)) failed = true;
+  const scroll = await memberPage.evaluate(`(async () => { await new Promise((r) => setTimeout(r, 800)); const box = document.querySelector('#scroll'); return JSON.stringify({ top: box?.scrollTop ?? -1, arrow: document.querySelector('#tobottom')?.classList.contains('on') ?? false }); })()`);
+  const scrollData = JSON.parse(scroll);
+  console.log(`${scrollData.top < 20 ? '通过' : '失败'}  打开长会话不自动滚到底（scrollTop=${scrollData.top}）`);
+  if (scrollData.top >= 20) failed = true;
+  console.log(`${scrollData.arrow ? '通过' : '失败'}  右下角箭头提示还有内容`);
+  if (!scrollData.arrow) failed = true;
+  const gap = await memberPage.evaluate(`document.querySelectorAll('.gap-note').length`);
+  console.log(`${gap >= 1 ? '通过' : '失败'}  断掉的轮次有提示（${gap} 处）`);
+  if (gap < 1) failed = true;
   await memberPage.close();
 
   // 统计页

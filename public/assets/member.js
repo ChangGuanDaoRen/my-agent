@@ -16,7 +16,7 @@ let member = null;
 let currentSession = null;
 let streaming = false;
 let live = null;
-let pinned = true;
+let pinned = false;
 let lastSent = null;
 let baseTitle = '';
 const PLAN_KEY = `my-agent:plan-mode:${memberId}`;
@@ -296,6 +296,10 @@ function setStatus(phase, text, opts = {}) {
   if (phase !== 'run') liveState.tool = null;
   liveState.phase = phase;
   liveState.text = value;
+  // 阶段提示不再占顶部那片区域：坏消息用 toast 说一次，常规态不打扰。
+  if (opts.note && phase === 'bad') {
+    try { toast(value); } catch { /* 页面未就绪时就算了 */ }
+  }
   if (opts.note) {
     liveState.note = value;
     liveState.noteBad = phase === 'bad';
@@ -349,18 +353,11 @@ function ensureLiveStrip() {
   if (strip.dataset.ready === '1') return strip;
   strip.innerHTML = '';
 
+  // 顶部只留三行旁白（2026-12-13 委员长要求）：工具流水与状态提示不占这片区域。
   const say = el('div', 'live-say');
   say.id = 'liveSay';
 
-  const tools = el('div', 'live-tools');
-  tools.id = 'liveTools';
-
-  // 阶段性提示与异常（MCP 连不上、压缩历史、跑满步数、隧道不通…）单独一行；
-  // 「等模型」「出字中」「执行 X」这类常规态不写，由旁白和工具栏承担。
-  const note = el('div', 'live-note');
-  note.id = 'liveNote';
-
-  strip.append(say, tools, note);
+  strip.append(say);
   strip.dataset.ready = '1';
   return strip;
 }
@@ -448,31 +445,41 @@ function contextInfo(usage) {
 /* 对话框下方那行用量：全部用汉字说明，字段顺序固定，缺的用「—」占位，
    这样每行长一样、扫一眼就知道动的是哪个数。会话累计与单轮花销是两个问题，
    分开写（「本轮」「旁白」）。数字单位仍用 k/M，因为 128.0k token 比 128000 好认。 */
-function usageLine(total, lastUsage, extra = {}) {
+/* 用量行拆成带颜色的片段（2026-12-13 委员长要求：不同信息不同颜色）。
+   间隔号单独画成弱色，别让整行一个颜色糊在一起。 */
+function usageParts(total, lastUsage, extra = {}) {
   const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
   const has = total && n(total.total_tokens) > 0;
-  const bits = [
-    `输入${has ? fmtTokens(total.prompt_tokens) : '—'}`,
-    `输出${has ? fmtTokens(total.completion_tokens) : '—'}`,
-    `推理${has ? fmtTokens(total.reasoning_tokens) : '—'}`,
-  ];
-  bits.push(has && n(total.prompt_tokens) > 0
-    ? `缓存命中${((n(total.cached_tokens) / n(total.prompt_tokens)) * 100).toFixed(1)}%`
-    : '缓存命中—');
   const ctx = contextInfo(lastUsage);
-  bits.push(ctx ? `上下文${ctx.pct}%／${fmtTokens(ctx.window)}` : '上下文—');
-  // 「自动压缩」是个提醒不是开关：上下文到阈值会把旧历史压掉，原文另有备份。
-  bits.push(ctx ? '自动压缩' : '未设窗口');
-  if (has && n(total.steps) > 0) bits.push(`${n(total.steps)}步`);
-
+  const parts = [
+    { k: 'in', t: `输入${has ? fmtTokens(total.prompt_tokens) : '—'}` },
+    { k: 'out', t: `输出${has ? fmtTokens(total.completion_tokens) : '—'}` },
+    { k: 'reason', t: `推理${has ? fmtTokens(total.reasoning_tokens) : '—'}` },
+    { k: 'cache', t: has && n(total.prompt_tokens) > 0
+      ? `缓存命中${((n(total.cached_tokens) / n(total.prompt_tokens)) * 100).toFixed(1)}%`
+      : '缓存命中—' },
+  ];
+  if (ctx) {
+    const pct = Number(ctx.pct);
+    const state = Number.isFinite(pct) && pct >= 75 ? ' bad' : Number.isFinite(pct) && pct >= 50 ? ' warn' : '';
+    parts.push({ k: 'ctx', cls: state, t: `上下文${ctx.pct}%／${fmtTokens(ctx.window)}` });
+  } else {
+    parts.push({ k: 'ctx', t: '上下文—' });
+  }
+  // 「自动压缩」是个提醒不是开关：到 75% 上下文会把旧历史压掉，原文另有备份。
+  parts.push({ k: 'auto', t: ctx ? '自动压缩' : '未设窗口' });
+  if (has && n(total.steps) > 0) parts.push({ k: 'step', t: `${n(total.steps)}步` });
   const turn = extra.turn;
   if (turn && n(turn.total_tokens) > 0) {
-    bits.push(`本轮输入${fmtTokens(turn.prompt_tokens)}·输出${fmtTokens(turn.completion_tokens)}`);
-    if (n(turn.reasoning_tokens) > 0) bits.push(`推理${fmtTokens(turn.reasoning_tokens)}`);
+    parts.push({ k: 'turn', t: `本轮输入${fmtTokens(turn.prompt_tokens)}` });
+    parts.push({ k: 'turn', t: `输出${fmtTokens(turn.completion_tokens)}` });
+    if (n(turn.reasoning_tokens) > 0) parts.push({ k: 'reason', t: `推理${fmtTokens(turn.reasoning_tokens)}` });
   }
-  // 旁白的用量不在这行显示（2026-12-13 用户令）：这一行只算对话本身。
-  // 中文与英文/数字之间不加空格（AGENTS.md 最高优先级），所以字段只用间隔号隔开。
-  return bits.join('·');
+  return parts;
+}
+
+function usageLine(total, lastUsage, extra = {}) {
+  return usageParts(total, lastUsage, extra).map((part) => part.t).join('·');
 }
 
 function paintUsage() {
@@ -480,10 +487,14 @@ function paintUsage() {
   if (!node) return;
   const total = liveState.sessionUsage;
   const running = liveState.phase === 'run';
-  const line = usageLine(total, liveState.usage, {
+  const parts = usageParts(total, liveState.usage, {
     turn: running ? liveState.turnUsage : liveState.usageTotal,
   });
-  node.textContent = line;
+  node.innerHTML = '';
+  for (const [index, part] of parts.entries()) {
+    if (index > 0) node.append(document.createTextNode('·'));
+    node.append(el('span', `u u-${part.k}${part.cls ?? ''}`, part.t));
+  }
   node.classList.toggle('on', Boolean(total && Number(total.total_tokens) > 0));
   const ctx = contextInfo(liveState.usage);
   const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
@@ -498,7 +509,7 @@ function paintUsage() {
   const turn = running ? liveState.turnUsage : liveState.usageTotal;
   if (turn && n(turn.total_tokens) > 0) detail.push(`这一轮：输入 ${fmtTokens(turn.prompt_tokens)}，输出 ${fmtTokens(turn.completion_tokens)}，共 ${fmtTokens(turn.total_tokens)} token`);
   if (ctx) detail.push(`当前上下文 ${ctx.prompt} / ${ctx.window} token（${ctx.pct}%）`);
-  detail.push('上下文到 12k token 或 80KB 会自动压缩历史（原文备份在会话目录）');
+  detail.push('上下文到模型窗口的 75% 会自动压缩历史（原文备份在会话目录）');
   node.title = detail.join('\n');
 }
 
@@ -508,7 +519,6 @@ function paintUsage() {
 function paintLivePanel() {
   const strip = ensureLiveStrip();
   if (!strip) return;
-  const running = liveState.phase === 'run';
 
   // 旁白是三行固定视口（内容可以更长，自己滚）：只有每一小轮总结一次，
   // 所以一段话可能比三行长。滚动条只在用户真往上翻了才停手，否则跟着最新一句走。
@@ -522,32 +532,6 @@ function paintLivePanel() {
     } else if (atBottom) {
       say.scrollTop = say.scrollHeight;
     }
-  }
-
-  // 工具流水：只画最近 6 条，容器自己滚到最底（CSS 限高，多的看不见）
-  const toolBox = $('liveTools');
-  if (toolBox) {
-    const rows = liveState.tools.slice(-6);
-    toolBox.classList.toggle('on', running && rows.length > 0);
-    toolBox.innerHTML = '';
-    for (const entry of rows) {
-      const row = el('div', 'trow');
-      row.append(el('span', 'dot'));
-      row.append(el('span', 'name', toolLabel(entry.name)));
-      if (entry.arg) row.append(el('span', 'arg', entry.arg));
-      row.append(el('span', `tag${entry.status === 'error' ? ' bad' : ''}`, toolLine(entry)));
-      toolBox.append(row);
-    }
-    toolBox.scrollTop = toolBox.scrollHeight;
-  }
-
-  // 提示行：只有阶段/异常才有话，常规态不写。
-  const note = $('liveNote');
-  const noteText = String(liveState.note ?? '').trim();
-  if (note) {
-    note.textContent = noteText;
-    note.classList.toggle('on', noteText !== '');
-    note.classList.toggle('bad', noteText !== '' && liveState.noteBad === true);
   }
 
   paintUsage();
@@ -936,13 +920,24 @@ async function renderTranscript() {
     }
     if (!data.transcript.length) box.append(el('div', 'empty-note', `和${member.name}的第一轮对话，从下面输入框开始。`));
     let lastUser = null;
-    for (const item of data.transcript) {
+    for (const [index, item] of data.transcript.entries()) {
       if (item.role === 'user') lastUser = item;
       const canRetry = lastUser && (String(lastUser.text ?? '').trim() !== '' || (lastUser.attachments?.length ?? 0) > 0);
       const retry = item.role === 'assistant' && canRetry
         ? () => sendTurn({ text: lastUser.text, attachments: lastUser.attachments, mode: planMode ? 'plan' : '' })
         : null;
       box.append(renderTurn(item, { retry }));
+      // 刷新后如果某条用户消息后面没有回答（面板/内核中途重启、轮次被中断），别留一片空白：
+      // 说清这一轮没留下回答。正在跑的最后一条由实时区占位，不重复提示。
+      if (item.role === 'user') {
+        const next = data.transcript[index + 1];
+        if (!next || next.role !== 'assistant') {
+          const isLast = index === data.transcript.length - 1;
+          if (!(isLast && currentSession?.running)) {
+            box.append(el('div', 'gap-note', '这一轮没有留下回答（面板或内核中途重启/中断）'));
+          }
+        }
+      }
     }
     if (wasBottom) {
       scrollToBottom();
@@ -950,6 +945,8 @@ async function renderTranscript() {
     } else {
       scrollBox.scrollTop = prevRatio * scrollBox.scrollHeight;
     }
+    // 默认不替人往下滚：停在原处，右下角箭头提示还有新内容
+    $('tobottom')?.classList.toggle('on', !nearBottom());
     // 从 transcript 还原用量（刷新后也认账）：本会话累计 + 最后一轮的最后一步（算上下文）。
     liveState.sessionUsage = data.transcript.reduce((sum, item) => (
       item.role === 'assistant' ? mergeUsage(sum, item.usageTotal ?? item.usage) : sum
@@ -1303,6 +1300,9 @@ async function queueTurn(kind) {
 async function sendTurn(payload) {
   // 运行中还点发送：不丢这句话，也不假装能打断正在执行的工具——收进队列
   if (streaming) return queueTurn('steer');
+  // 刷新后接上的被动实时（正在跑、但这一页不是发起方）：再发消息也要排队，
+  // 否则新消息会被插到「上一轮的实时内容」下面，看起来像回复在自己的消息下面。
+  if (live && currentSession?.running) return queueTurn('steer');
   closeCommandMenu();
   const input = $('input');
   const text = String(payload?.text ?? input.value).trim();
@@ -1335,7 +1335,7 @@ async function sendTurn(payload) {
   turn.append(steps, body);
   box.append(turn);
   live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '' };
-  scrollToBottom();
+  // 不替人往下滚：新内容在上方长大，右下角箭头提示还没看
 
   streaming = true;
   lastPaint = 0;
@@ -1453,11 +1453,9 @@ function handle(event) {
     }
     else if (event.phase === 'mcp_failed') setStatus('bad', `MCP ${event.server} 连不上`, { note: true });
     else if (event.phase === 'mcp_tool_conflict') setStatus('bad', `工具有重名，${event.server} 的那个没挂上`, { note: true });
-    // 手机本地模型要 adb 隧道：断了会报 LLM_NETWORK，把它单独说清楚。
-    else if (event.phase === 'tunnel') {
-      setStatus(event.ok ? 'run' : 'bad', event.ok
-        ? `手机隧道就绪${event.rebuilt ? '（已重建）' : ''}`
-        : `手机隧道不通（${event.error ?? '未知'}）`, { note: true });
+    // 手机本地模型要 adb 隧道：通了不提示（用户 2026-12-13 要求去掉这条噪声），断了才说。
+    else if (event.phase === 'tunnel' && !event.ok) {
+      setStatus('bad', `手机隧道不通（${event.error ?? '未知'}）`, { note: true });
     }
     // 长对话会触发历史压缩：以前面板上完全看不到，只感觉「突然慢了一下」。
     else if (event.phase === 'compacting') setStatus('run', `压缩历史…（${event.olderMessages ?? 0} 条，${fmtBytes(event.bytesBefore)}）`, { note: true });
@@ -1483,7 +1481,12 @@ function handle(event) {
     const row = stepRow({ tool: event.tool, input: event.input }, null);
     row.dataset.call = event.callId;
     live.calls.set(event.callId, { step: { tool: event.tool, input: event.input }, row });
-    live.steps.append(row);
+    // 这一步是在调工具：正文区里的「过程性发言」清掉，别让人以为这是最终回答。
+    // 真正的正文要等不再调用工具、模型交回最后一段时才出现。
+    live.body.innerHTML = '';
+    // 思考固定在工具调用之下：后来的工具行插到思考块前面
+    if (live.thinkNode && live.thinkNode.parentNode === live.steps) live.steps.insertBefore(row, live.thinkNode);
+    else live.steps.append(row);
     // 工具流水：实时区上方滚动的那一栏；报的是「这一步在干什么」
     liveState.tools.push({ name: event.tool, arg: toolArg(event.input), status: 'running', startedAt: Date.now() });
     liveState.tool = { name: event.tool, startedAt: Date.now() };

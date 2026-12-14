@@ -85,7 +85,7 @@ node server/index.mjs
 
 - 字段：目标、当前状态、验收、已核实的事实（带来源）、已完成、产物路径、失败与踩坑、未决、下一步；推断标 `verified:false`，与核实过的事实分开。
 - 每轮开头由内核读进系统提示词（`## 任务交接`），换模型、刷新会话、历史压缩之后都能接上；记录为空就不占位置。
-- 模型用内置工具 `handoff_update` 更新（默认追加去重，`replace:true` 才整段替换），`handoff_read` 读全文；工具与 MCP 无关，规划模式也不挡。
+- 模型用 `my-agent-base` MCP 提供的 `handoff_update` 更新（默认追加去重，`replace:true` 才整段替换），`handoff_read` 读全文；内核不保留任何非 MCP 工具，会话 id 由内核调用前注入。
 - 只存结论与指针（路径、runId），不复制大段正文；合并按事实文本与产物路径去重，先推断后核实会升级为已核实。
 - 写盘是临时文件加 rename 的原子写；坏文件当没有，不会让一轮起不来。
 
@@ -180,6 +180,7 @@ my-agent 调 my-workshop 的 `run_program`、`run_inline`、`wait` 后，工具�
 - 特派委员：`kind=dispatched`，进程目录仍是 `C:/agent/workspace`（会话历史不因换工作区而断），`workspaces` 里填它负责的工作区（每行一个绝对路径，目录必须存在，否则接口直接 400）。
 - **写根两种委员都是 `C:/agent`**，不会因为派到工作区就获得写权限；工作区里的成品由 my-workshop 的 `promote-file` 交付。老的 `member.json` 里「特派写根=工作区」的旧值在读取时收回。（2026-12-13 按委员长要求改：写根统一 `C:/agent`，工作区可多个。）
 - 工作区可以多个：每个工作区起一份 my-workshop 工具，第一个叫 `my-workshop`（主车间），其余叫 `my-workshop-<目录名>`（撞名加序号）；提示词里逐个列出目录与对应的工具前缀。
+- 车间模型跟随委员：起 my-workshop 时把当前委员解析好的 `baseURL`、模型 id、密钥与思考档位通过 `MY_WORKSHOP_LLM_*` 传下去（`kernel/mcp-servers.mjs`）；派活用的就是委员正在用的同一个模型，档位按委员自己的选择发。手动打开 my-workshop 面板的实例不带这些变量，仍用 my-workshop 自己的 `config.json`；密钥只进进程环境，`GET /api/mcp` 照旧脱敏。
 - 切换只改 `member.json` 的 `kind / workspaces / workshop / workspace`（写根固定）；内核下一轮发现工作区变了会重建文件工具与 MCP 连接，人格、记忆、技能、会话都保留。
 - 新建委员时也能直接选类型并填一个工作区；更多工作区在设置页加。
 

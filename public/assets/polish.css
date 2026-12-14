@@ -214,6 +214,18 @@
   user-select: text;
 }
 .cusage.on { color: var(--ink-2); }
+/* 用量行分色（2026-12-13）：不同信息不同颜色，间隔号保持弱色 */
+.cusage .u { font-variant-numeric: tabular-nums; }
+.cusage .u-in { color: #4a6f8a; }
+.cusage .u-out { color: #2f6b46; }
+.cusage .u-reason { color: #6b4f8f; }
+.cusage .u-cache { color: #2f7b7b; }
+.cusage .u-ctx { color: #8a6224; }
+.cusage .u-ctx.warn { color: #b5731f; }
+.cusage .u-ctx.bad { color: var(--bad); }
+.cusage .u-auto { color: var(--ink-3); }
+.cusage .u-step { color: var(--ink-3); }
+.cusage .u-turn { color: var(--ink-2); }
 
 /* 二、还有几个按钮没框：菜单键与消息下面的「复制/重跑」。
    和 2026-12-12 那段同一套做法——补 0.5px 内阴影当描边，不占布局。 */
@@ -238,3 +250,11 @@
    =================================================================== */
 * { -webkit-user-select: text; user-select: text; }
 ::selection { background: #f2ddcd; color: var(--ink); }
+
+/* 断掉的轮次：用户消息后面没有回答时补一句，别留空白 */
+.gap-note {
+  margin: 2px 0 14px;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-style: italic;
+}

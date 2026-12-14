@@ -116,6 +116,7 @@ test('my-agent-base 这个 MCP 关掉时，旁白不跑（但区域仍由前端�
   assert.equal(seen.length, 0, '关了开关还在发旁白请求');
   assert.equal(got.length, 0);
   assert.equal(takeNarration({ id: 'm-off' }, { id: 's-off' }), null);
+  delete process.env.MY_AGENT_NARRATE;
 });
 
 test('模型配置不全时旁白缺席，但不抛错', async () => {

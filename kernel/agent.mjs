@@ -6,7 +6,7 @@ import { streamChat } from './llm.mjs';
 import { connect, textOf } from './mcp.mjs';
 import { loadHistory, appendHistory, rewriteHistory, sessionFile, appendEvent } from './session.mjs';
 import { queueFileOf, takeQueue, appendQueueMany } from './queue.mjs';
-import { readHandoff, mergeHandoff, writeHandoff, renderHandoff, emptyHandoff } from './handoff.mjs';
+import { readHandoff, renderHandoff } from './handoff.mjs';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import pathMod from 'node:path';
@@ -434,22 +434,24 @@ function clampRatio(value, fallback) {
  *   contextWindow  模型声明的上下文（tokens）
  *   maxTokens      输出预留（tokens）
  *   compactAtTokens 绝对阈值（可选，按模型或 provider 配）
- *   compactRatio   触发比例（默认 0.5，作用在扣掉输出与 20% 余量后的可用量上）
+ *   compactRatio   触发比例（默认 0.75，直接作用在 contextWindow 上：到 75% 就压）
  *   keepRecentRatio 保留最近一段的比例（默认 0.15）
  * 没有 contextWindow 时退回老的字节、token 阈值（手机上的小模型、未声明的自定义端点）。
  */
 export function compactBudget(llm = {}) {
   const context = Number(llm.contextWindow);
   const maxOut = Number(llm.maxTokens);
-  const usable = Number.isFinite(context) && context > 0
-    ? Math.max(0, Math.floor((context - (Number.isFinite(maxOut) && maxOut > 0 ? maxOut : 0)) * 0.8))
-    : 0;
-  const ratio = clampRatio(llm.compactRatio, 0.5);
+  const reserve = Number.isFinite(maxOut) && maxOut > 0 ? maxOut : 0;
+  const usable = Number.isFinite(context) && context > 0 ? Math.max(0, Math.floor(context - reserve)) : 0;
+  // 委员长要求：到上下文 75% 再压。输出预留仍然守（不能压到一半把窗口顶爆），
+  // 所以取「75% 上下文」与「窗口减输出预留」里更小的那个。
+  const ratio = clampRatio(llm.compactRatio, 0.75);
   const keepRatio = clampRatio(llm.keepRecentRatio, 0.15);
   const absolute = Number(llm.compactAtTokens);
+  const byRatio = context > 0 ? Math.floor(context * ratio) : 0;
   const triggerTokens = Number.isFinite(absolute) && absolute > 0
     ? Math.floor(absolute)
-    : (usable > 0 ? Math.floor(usable * ratio) : COMPACT_FALLBACK_TRIGGER_TOKENS);
+    : (context > 0 ? Math.max(1, Math.min(byRatio, usable > 0 ? usable : byRatio)) : COMPACT_FALLBACK_TRIGGER_TOKENS);
   const keepTokens = Math.max(6000, Math.floor(triggerTokens * keepRatio));
   return {
     contextWindow: Number.isFinite(context) && context > 0 ? context : null,
@@ -708,46 +710,6 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   if (memory !== null) hiddenTools.add('mcp__memory__memory_context');
   const chatTools = availableTools.filter((tool) => !hiddenTools.has(tool.name));
 
-  // 交接记录是内核自带工具：和会话绑定，不经 MCP，任何委员都可用（规划模式也不挡）。
-  const handoffTools = [
-    {
-      name: 'handoff_update',
-      description: '更新本会话的长任务交接：目标、验收、已核实事实、已完成、产物、失败、未决、下一步。默认追加去重，replace:true 才整段替换；只记结论与指针，不复制大段正文。',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          goal: { type: 'string' },
-          status: { type: 'string' },
-          acceptance: { type: 'array', items: { type: 'string' } },
-          facts: { type: 'array', items: { type: 'object', properties: { text: { type: 'string' }, verified: { type: 'boolean' }, source: { type: 'string' } }, required: ['text'] } },
-          done: { type: 'array', items: { type: 'string' } },
-          files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, note: { type: 'string' }, runId: { type: 'string' } }, required: ['path'] } },
-          failures: { type: 'array', items: { type: 'string' } },
-          open: { type: 'array', items: { type: 'string' } },
-          next: { type: 'array', items: { type: 'string' } },
-          replace: { type: 'boolean' },
-        },
-      },
-      execute: async (args) => {
-        const current = (await readHandoff(memberDir, sessionId)) ?? emptyHandoff();
-        const merged = mergeHandoff(current, args ?? {});
-        await writeHandoff(memberDir, sessionId, merged);
-        emit({ type: 'handoff_updated', at: merged.updatedAt });
-        appendEvent(memberDir, sessionId, { type: 'handoff/update', fields: Object.keys(args ?? {}) });
-        return `已记下交接：${renderHandoff(merged)}`;
-      },
-    },
-    {
-      name: 'handoff_read',
-      description: '读本会话当前的交接记录（JSON）。每轮开头已经自动放进系统提示词，通常不用再调。',
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      execute: async () => JSON.stringify((await readHandoff(memberDir, sessionId)) ?? emptyHandoff(), null, 2),
-    },
-  ];
-  for (const tool of handoffTools) {
-    if (!chatTools.some((item) => item.name === tool.name)) chatTools.push(tool);
-  }
   system += `${String.fromCharCode(10, 10)}长任务（跨多轮、会换模型、中途要停）在阶段完成时用 handoff_update 记一笔：目标、验收、已核实事实（带来源）、已完成、产物路径、失败、未决、下一步；只记结论与指针，推断标 verified:false。`;
 
   let answer = '';
@@ -941,7 +903,8 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           try {
             if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
             // remember 由委员级 MCP 提供，它自己不知道当前会话；这里补给来源会话。
-            const toolArgs = tool.name.endsWith('__remember')
+            // remember 与交接工具由 MCP 提供，它们不知道当前会话：这里补给它们。
+            const toolArgs = /__(remember|handoff_update|handoff_read)$/.test(tool.name)
               ? { ...args, session_id: sessionId }
               : args;
             resultText = await tool.execute(toolArgs, { signal });
@@ -966,6 +929,11 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           type: 'tool/result', callId: call.id, tool: call.function.name, status,
           ms, bytes: Buffer.byteLength(resultText, 'utf8'),
         });
+        // 交接写入发生在 MCP 进程里；内核只按工具名补一条事件，面板与后续排查能看到
+        if (status === 'completed' && call.function.name.endsWith('__handoff_update')) {
+          emit({ type: 'handoff_updated', at: new Date().toISOString() });
+          appendEvent(memberDir, sessionId, { type: 'handoff/update' });
+        }
       };
 
       // 整批都是可信只读才并行；只要有一条写/未知 MCP，就整批串行——读可能依赖刚写的东西。
