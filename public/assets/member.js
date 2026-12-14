@@ -5,6 +5,7 @@ import { renderMarkdown } from './markdown.js';
 import {
   workshopReceiptOf, workshopArtifacts, workshopAcceptance, workshopProgress, workshopUsage,
   summarizeWorkshopStep, workshopTaskKey, workshopRunUrl as workshopRunUrlOf,
+  workshopStatusText as workshopStatusTextOf,
   workshopStatusText as statusTextOf,
 } from './workshop-card.js';
 import { connectLive, debounce } from './live.js';
@@ -65,6 +66,195 @@ function restoreDraft() {
   input.style.height = 'auto';
   input.style.height = `${Math.min(input.scrollHeight, 336)}px`;
   syncSendState();
+}
+
+/* ---------------- 未确认的发送（outbox） ----------------
+ * 发消息时先把「这一次要发什么」落一份到 localStorage，再清输入框。之后分三种结局：
+ *   accepted           收到服务端的第一条 accepted 事件 → 服务端确实收下了；
+ *   not-accepted       请求失败且核对会话记录里没有这条 → 内容放回输入框（附件一起）；
+ *   unknown            请求失败、又核对不了会话 → 只保留 outbox，提示人自己决定，绝不自动重发。
+ * 这样刷新页面、断网、SSE 中途断掉都不会静默吃掉输入，也不会因为「恢复后自动重发」而重复执行。
+ */
+const OUTBOX_PREFIX = 'my-agent:outbox';
+function outboxKey() { return `${OUTBOX_PREFIX}:${memberId}`; }
+function readOutbox() {
+  try {
+    const raw = localStorage.getItem(outboxKey());
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed.text === 'string' ? parsed : null;
+  } catch { return null; }
+}
+function writeOutbox(value) {
+  try {
+    if (!value) localStorage.removeItem(outboxKey());
+    else localStorage.setItem(outboxKey(), JSON.stringify(value));
+  } catch { /* 隐私模式禁 localStorage 就算了 */ }
+}
+
+/** 会话记录里有没有这条用户消息：用来判断「服务端到底收没收到」，不靠猜。 */
+async function sessionHasUserMessage(sessionId, text, sinceMs) {
+  if (!sessionId) return null;
+  let data = null;
+  try {
+    data = await api(`/api/members/${memberId}/sessions/${encodeURIComponent(sessionId)}`);
+  } catch {
+    return null;
+  }
+  const list = Array.isArray(data?.transcript) ? data.transcript : [];
+  const wanted = String(text ?? '').trim();
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i];
+    if (item?.role !== 'user') continue;
+    const at = Date.parse(item.at ?? '');
+    if (Number.isFinite(sinceMs) && Number.isFinite(at) && at < sinceMs - 60000) break;
+    if (String(item.text ?? '').trim() === wanted) return true;
+  }
+  return false;
+}
+
+/** 这个委员用的模型提供方有没有配好：没配就是「一发消息就失败」，得先说清楚。 */
+function modelConfigured() {
+  const wanted = member?.model?.provider;
+  if (!wanted) return true; // 没指定就按全局默认走，失败时再报
+  const providers = state?.models?.providers ?? {};
+  const provider = providers[wanted];
+  if (!provider) return false;
+  return Array.isArray(provider.models) ? provider.models.length > 0 : true;
+}
+
+/**
+ * 首页/首次使用的「拦路问题」提示：模型没配、写根不存在。
+ * 这两种情况以前只会在发消息之后炸出一句内部错误，人不知道去哪改。
+ */
+function paintSetupNotice() {
+  if (!member) return;
+  const problems = [];
+  if (!modelConfigured()) {
+    problems.push(`这个委员用的模型提供方「${member.model.provider}」没有配置（或没有模型）：现在发消息会失败。去设置页加一个提供方（baseURL + 模型），或在 models.json 里写。`);
+  }
+  if (member.writeRootExists === false) {
+    problems.push(`这个委员的写根不存在：${member.writeRoot}。发消息会因为目录不存在失败，先建目录或改委员设置。`);
+  }
+  if (!problems.length) {
+    document.querySelector('.send-notice.setup')?.remove();
+    return;
+  }
+  // 发送失败的提示优先：那是「刚发生的事」，不能被首次配置提示顶掉
+  if (document.querySelector('.send-notice:not(.setup)')) return;
+  const existing = document.querySelector('.send-notice.setup');
+  if (existing && existing.dataset.text === problems.join('|')) return;
+  const bar = sendNotice('', [['打开委员设置', () => { location.href = `/member/${member.id}/settings`; }], ['配置模型', () => { location.href = '/settings'; }]], { allowEmpty: true });
+  if (!bar) return;
+  bar.classList.add('setup');
+  bar.dataset.text = problems.join('|');
+  bar.querySelector('.txt').textContent = problems.join(' ');
+}
+
+/** 这个会话现在是不是有轮次在跑：有，就说明服务端确实收下了我们那条消息。 */
+async function sessionTurnRunning(sessionId) {
+  try {
+    const data = await api(`/api/members/${memberId}?shell=1`);
+    const found = (data?.sessions ?? []).find((item) => item.id === sessionId);
+    return found ? found.running === true : false;
+  } catch {
+    return null; // 连状态都读不到：只能算「无法确认」
+  }
+}
+
+/**
+ * 判断一次提交在服务端到底是什么状态，不猜：
+ *   accepted      会话记录里已经有这条，或这个会话正在跑（说明服务端收下了）
+ *   not-accepted  记录里没有、也没有在跑 → 可以安全放回输入框
+ *   unknown       读不到会话状态 → 只保留草稿，绝不自动重发
+ */
+async function resolveSubmission(submission) {
+  const inTranscript = await sessionHasUserMessage(submission.sessionId, submission.text, submission.at);
+  if (inTranscript === true) return { outcome: 'accepted', via: 'transcript' };
+  const running = await sessionTurnRunning(submission.sessionId);
+  if (running === true) return { outcome: 'accepted', via: 'running' };
+  if (running === null) return { outcome: 'unknown', via: 'state' };
+  if (inTranscript === false) return { outcome: 'not-accepted', via: 'transcript' };
+  return { outcome: 'unknown', via: 'transcript' };
+}
+
+/** 输入区上方的一条常驻提示：说明这次发送现在处于什么状态（不是一闪就没的 toast）。 */
+function sendNotice(text, actions = [], { allowEmpty = false } = {}) {
+  const composer = document.querySelector('.composer');
+  if (!composer) return null;
+  if (!text && !allowEmpty) return null;
+  document.querySelector('.send-notice')?.remove();
+  const bar = el('div', 'send-notice');
+  bar.append(el('span', 'txt', text));
+  for (const [label, run] of actions) {
+    const button = el('button', 'link', label);
+    button.type = 'button';
+    button.onclick = () => { bar.remove(); run?.(); };
+    bar.append(button);
+  }
+  const close = el('button', 'x', '×');
+  close.type = 'button';
+  close.title = '知道了';
+  close.onclick = () => bar.remove();
+  bar.append(close);
+  composer.prepend(bar);
+  return bar;
+}
+
+/**
+ * 页面加载/切会话时核对 outbox：上次那条到底发出去没有。
+ * 只在「同一个提交 + 同一个会话」核对一次（load() 每 15 秒被调一次，不能反复打接口）。
+ */
+let outboxRecoveryMark = '';
+// 正在提交/收尾的那一次：由 sendTurn 自己负责判定与提示，页面加载时的核对要让开，
+// 否则同一个提交会被两处各解释一次，提示自相矛盾。
+let activeSubmission = '';
+async function recoverOutbox() {
+  if (activeSubmission) return;
+  const pending = readOutbox();
+  if (!pending) return;
+  const sid = currentSession?.id ?? null;
+  if (!sid || pending.sessionId !== sid) return; // 不是当前会话的那条：留着，切过去再核对
+  const mark = `${pending.id}:${sid}`;
+  if (outboxRecoveryMark === mark) return;
+  outboxRecoveryMark = mark;
+  const verdict = await resolveSubmission(pending);
+  if (verdict.outcome === 'accepted') {
+    writeOutbox(null);
+    sendNotice(verdict.via === 'running'
+      ? '上一次那条消息其实已经发出去了（这一轮还在跑），跑完会出现在下面的记录里。'
+      : '上一次那条消息其实已经发出去了（刷新前就发成功了），下面是已保存的对话。');
+    return;
+  }
+  if (verdict.outcome === 'not-accepted') {
+    writeOutbox(null);
+    restoreSubmission(pending, '上一次的发送没成功，内容已放回输入框，附件也在（没有自动重发）。');
+    return;
+  }
+  // 无法确认：允许下一次 load 再核对一次（那时状态可能已经能读到了）
+  outboxRecoveryMark = '';
+  sendNotice('上一次的发送状态无法确认，草稿已保留，刷新也不会丢；先看下面的对话记录，确认没有再发送。', [
+    ['放回输入框', () => { restoreSubmission(pending, '已放回输入框。注意：若上面已经有这条消息，重发会产生重复。'); writeOutbox(null); }],
+  ]);
+}
+
+/** 把一次没发出去的提交放回输入区（正文+附件），并说明为什么放回来。 */
+function restoreSubmission(submission, note) {
+  const input = $('input');
+  if (input && String(input.value).trim() === '') {
+    input.value = submission.text;
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 336)}px`;
+  }
+  if (pendingAttachments.length === 0 && Array.isArray(submission.attachments) && submission.attachments.length) {
+    pendingAttachments = submission.attachments.slice();
+    renderAttachmentTray();
+    savePendingAttachments();
+  }
+  // 立刻落成草稿：后面还会 load() 一次，它会用 localStorage 里的草稿覆盖输入框。
+  // 不存的话，刚放回来的正文会被 restoreDraft() 清掉。
+  saveDraft();
+  syncSendState();
+  if (note) sendNotice(note);
 }
 
 const ATTACH_PREFIX = 'my-agent:attachments';
@@ -179,6 +369,8 @@ async function load({ transcript = true, state: refreshState = true } = {}) {
   else updateBusy();
   restoreDraft();
   restorePendingAttachments();
+  if (!streaming) await recoverOutbox();
+  paintSetupNotice();
   await loadQueue();
   if (!streaming && !live) setStatus(member.status === 'running' ? 'run' : 'idle', member.status === 'running' ? '运行中' : '空闲');
   // 轮次结束时只刷新外壳；重画 transcript 会把已展开的工具步骤折回去并闪一下。
@@ -452,39 +644,25 @@ function contextInfo(usage) {
    分开写（「本轮」「旁白」）。数字单位仍用 k/M，因为 128.0k token 比 128000 好认。 */
 /* 用量行拆成带颜色的片段（2026-12-13 委员长要求：不同信息不同颜色）。
    间隔号单独画成弱色，别让整行一个颜色糊在一起。 */
+/**
+ * 输入卡下面那一行：只留三个有用读数（本会话总量 / 本轮 / 上下文占用）。
+ * 输入、输出、推理、缓存命中、步数、自动压缩说明都放进 title——需要时悬停就能看到，
+ * 平时不占视线。以前这行堆到 6–8 段，读起来像日志。
+ */
 function usageParts(total, lastUsage, extra = {}) {
   const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
   const has = total && n(total.total_tokens) > 0;
   const ctx = contextInfo(lastUsage);
-  const parts = [
-    { k: 'in', t: `输入${has ? fmtTokens(total.prompt_tokens) : '—'}` },
-    { k: 'out', t: `输出${has ? fmtTokens(total.completion_tokens) : '—'}` },
-    { k: 'reason', t: `推理${has ? fmtTokens(total.reasoning_tokens) : '—'}` },
-    { k: 'cache', t: has && n(total.prompt_tokens) > 0
-      ? `缓存命中${((n(total.cached_tokens) / n(total.prompt_tokens)) * 100).toFixed(1)}%`
-      : '缓存命中—' },
-  ];
+  const parts = [];
+  parts.push({ k: 'all', t: has ? `本会话 ${fmtTokens(n(total.total_tokens))}` : '还没有用量' });
+  const turn = extra.turn;
+  if (turn && n(turn.total_tokens) > 0) parts.push({ k: 'turn', t: `本轮 ${fmtTokens(n(turn.total_tokens))}` });
   if (ctx) {
     const pct = Number(ctx.pct);
     const state = Number.isFinite(pct) && pct >= 75 ? ' bad' : Number.isFinite(pct) && pct >= 50 ? ' warn' : '';
-    parts.push({ k: 'ctx', cls: state, t: `上下文${ctx.pct}%／${fmtTokens(ctx.window)}` });
-  } else {
-    parts.push({ k: 'ctx', t: '上下文—' });
-  }
-  // 「自动压缩」是个提醒不是开关：到 75% 上下文会把旧历史压掉，原文另有备份。
-  parts.push({ k: 'auto', t: ctx ? '自动压缩' : '未设窗口' });
-  if (has && n(total.steps) > 0) parts.push({ k: 'step', t: `${n(total.steps)}步` });
-  const turn = extra.turn;
-  if (turn && n(turn.total_tokens) > 0) {
-    parts.push({ k: 'turn', t: `本轮输入${fmtTokens(turn.prompt_tokens)}` });
-    parts.push({ k: 'turn', t: `输出${fmtTokens(turn.completion_tokens)}` });
-    if (n(turn.reasoning_tokens) > 0) parts.push({ k: 'reason', t: `推理${fmtTokens(turn.reasoning_tokens)}` });
+    parts.push({ k: 'ctx', cls: state, t: `上下文 ${ctx.pct}%／${fmtTokens(ctx.window)}` });
   }
   return parts;
-}
-
-function usageLine(total, lastUsage, extra = {}) {
-  return usageParts(total, lastUsage, extra).map((part) => part.t).join('·');
 }
 
 function paintUsage() {
@@ -579,36 +757,123 @@ function workshopCard(text) {
   if (!parsed) return null;
   const { summary, receipt } = parsed;
   const card = el('div', 'wcard');
+  const steps = (summary.steps ?? []).map((raw) => summarizeWorkshopStep(raw));
+  const totalMs = steps.reduce((sum, step) => sum + (step.durationMs ?? 0), 0);
 
+  /* ---------- 第一层：默认只给「哪条工序、什么状态、多久、验收过没过」 ---------- */
   const head = el('div', 'wcard-head');
   head.append(el('span', 'wcard-tag', 'workshop'));
   head.append(el('span', 'wcard-prog', String(summary.programId)));
   const status = String(summary.status ?? '');
-  head.append(el('span', `wcard-status ${status}`, statusTextOf(status)));
-  head.append(el('span', 'wcard-run', String(summary.runId)));
-  // 多工作区时 runId 会撞号：把工作区根写出来，两张卡才分得清
+  const statusNode = el('span', `wcard-status ${status}`, statusTextOf(status));
+  statusNode.title = workshopStatusTextOf(status);
+  head.append(statusNode);
+  if (totalMs > 0) head.append(el('span', 'wcard-run', `${(totalMs / 1000).toFixed(1)}s`));
+  // 多工作区时必须能一眼分清：只用路径末段，完整路径放在详细信息里
   if (typeof summary.workshop === 'string' && summary.workshop !== '') {
-    head.append(el('span', 'wcard-workshop', summary.workshop));
+    const short = summary.workshop.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || summary.workshop;
+    const tag = el('span', 'wcard-workshop', short);
+    tag.title = `工作区：${summary.workshop}`;
+    head.append(tag);
   }
-  // 任务身份 = 工作区 + runId：runId 只在所属工作区的数据根下唯一，两个工作区可能撞号。
-  // 复制时带上工作区，粘到别处也不会被认成另一条任务。
   const taskKey = workshopTaskKey(summary);
   card.dataset.taskKey = taskKey;
   const copyButton = el('button', 'wcard-copy', taskKey.includes('::') ? '复制身份' : '复制 runId');
   copyButton.type = 'button';
+  copyButton.title = taskKey.includes('::') ? `复制「工作区 + runId」：${taskKey}` : `复制 runId：${taskKey}`;
   copyButton.onclick = () => copyText(taskKey, taskKey.includes('::') ? '工作区 + runId 已复制' : 'runId 已复制');
   head.append(copyButton);
   if (receipt.timedOut === true) head.append(el('span', 'wcard-wait', '还在跑，已经先回来了'));
   card.append(head);
+
+  // 失败原因直接可见：不用展开就知道哪一步错了
+  const failedStep = steps.find((step) => step.status === 'failed' || step.status === 'abandoned');
+  if (failedStep) {
+    const line = el('div', 'wcard-error');
+    line.textContent = `${failedStep.id}${failedStep.capability ? `（${failedStep.capability}）` : ''}：${failedStep.error || '这一步失败了（展开详细信息看完整输出）'}`;
+    card.append(line);
+  }
 
   const progress = workshopProgress(summary);
   if (progress) {
     card.append(el('div', 'wcard-line', `批量进度：已完成 ${progress.done}/${progress.total}（成功 ${progress.succeeded}，失败 ${progress.failed}${progress.running ? `，正在跑 ${progress.running}` : ''}）`));
   }
 
-  const steps = el('div', 'wcard-steps');
-  for (const [index, raw] of (summary.steps ?? []).entries()) {
-    const step = summarizeWorkshopStep(raw);
+  const acceptance = workshopAcceptance(summary);
+  if (acceptance) {
+    card.append(el('div', `wcard-line ${acceptance.passed ? 'ok' : 'bad'}`, acceptance.passed
+      ? `验收通过（${acceptance.total} 项）`
+      : `验收未过：${acceptance.failed.map((item) => `${item.step} ${item.error}`.trim()).join('；')}`));
+  }
+
+  /* ---------- 主要交付文件：默认就要能看到、能预览 ---------- */
+  const artifacts = workshopArtifacts(summary);
+  const panelUrl = workshopRunUrl(summary.runId, summary.programId, summary.workshop);
+  if (artifacts.length > 0) {
+    const box = el('div', 'wcard-files');
+    for (const item of artifacts.slice(0, 4)) {
+      const row = el('div', 'wcard-file');
+      row.append(el('span', `wcard-kind ${item.kind}`, item.kind === 'delivered' ? '交付' : '暂存'));
+      const name = String(item.path).split(/[\\/]/).pop() || item.path;
+      const nameNode = el('code', 'wcard-path', name);
+      nameNode.title = item.path;
+      row.append(nameNode);
+      if (item.bytes !== null) row.append(el('span', 'wcard-tag', item.bytes < 1024 ? `${item.bytes}B` : `${(item.bytes / 1024).toFixed(1)}KB`));
+      const copy = el('button', 'wcard-copy', '复制路径');
+      copy.type = 'button';
+      copy.onclick = () => copyText(item.path, '路径已复制');
+      row.append(copy);
+      const ext = String(item.path).toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? '';
+      if (panelUrl && ['svg', 'json', 'md', 'txt', 'csv', 'html', 'js', 'mjs', 'py'].includes(ext)) {
+        const preview = el('a', 'wcard-copy', '预览');
+        preview.href = panelUrl;
+        preview.target = '_blank';
+        preview.rel = 'noreferrer';
+        row.append(preview);
+      }
+      box.append(row);
+    }
+    if (artifacts.length > 4) box.append(el('div', 'wcard-line', `还有 ${artifacts.length - 4} 个产物，展开详细信息查看`));
+    card.append(box);
+  }
+
+  if (panelUrl !== '') {
+    const link = el('a', 'wcard-link', '在 my-workshop 面板里打开');
+    link.href = panelUrl;
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    card.append(link);
+  }
+
+  /* ---------- 第二层：审计细节，默认收起 ---------- */
+  const models = Array.isArray(summary.models) ? summary.models.filter((item) => typeof item === 'string' && item !== '') : [];
+  const usage = workshopUsage(summary);
+  const more = el('details', 'wcard-more');
+  const moreSummary = el('summary');
+  moreSummary.append(el('span', 'caret', '▶'), el('span', '', '详细信息'));
+  moreSummary.append(el('span', 'wcard-more-hint', [
+    `${steps.length} 步`,
+    models.length ? `模型 ${models.join('、')}` : '',
+    usage ? `${usage.total} token` : '',
+    summary.runId ? 'runId' : '',
+  ].filter(Boolean).join(' · ')));
+  more.append(moreSummary);
+
+  const detail = el('div', 'wcard-detail');
+  // 身份：runId 与工作区都要留着（多工作区同号时靠这两行区分）
+  const idLine = el('div', 'wcard-line');
+  idLine.append(el('span', 'wcard-label', 'runId'), el('code', 'wcard-path', String(summary.runId)));
+  if (typeof summary.workshop === 'string' && summary.workshop !== '') {
+    idLine.append(el('span', 'wcard-label', '工作区'), el('code', 'wcard-path', summary.workshop));
+  }
+  detail.append(idLine);
+  if (models.length) {
+    detail.append(el('div', 'wcard-line', `模型：${models.join('、')}${summary.modelIsDefaultOnly === true ? `（默认 ${String(summary.model ?? '')} 没用上）` : ''}`));
+  }
+  if (usage) detail.append(el('div', 'wcard-line', `模型用量：输入 ${usage.prompt} · 输出 ${usage.completion} · 合计 ${usage.total} token`));
+
+  const stepList = el('div', 'wcard-steps');
+  for (const [index, step] of steps.entries()) {
     const row = el('div', `wcard-step ${step.status}`);
     row.append(el('span', 'wcard-idx', String(index + 1).padStart(2, '0')));
     row.append(el('span', 'wcard-name', step.id));
@@ -620,67 +885,22 @@ function workshopCard(text) {
     if (step.durationMs !== null) row.append(el('span', 'wcard-tag', `${(step.durationMs / 1000).toFixed(1)}s`));
     row.append(el('span', `wcard-tag ${step.status}`, statusTextOf(step.status)));
     if (step.error) row.title = step.error;
-    steps.append(row);
-    if (step.error) steps.append(el('div', 'wcard-error', step.error));
+    stepList.append(row);
+    if (step.error) stepList.append(el('div', 'wcard-error', step.error));
   }
-  card.append(steps);
+  detail.append(stepList);
 
-  // 实际用到的模型：summary.model 只是配置里的默认值，用了 role / 显式 model 时不是真相。
-  // 多个模型就都列出来，别让人以为只跑了默认那一个。
-  const models = Array.isArray(summary.models) ? summary.models.filter((item) => typeof item === 'string' && item !== '') : [];
-  if (models.length > 0) {
-    card.append(el('div', 'wcard-line', `模型：${models.join('、')}${summary.modelIsDefaultOnly === true ? `（默认 ${String(summary.model ?? '')} 没用上）` : ''}`));
+  // 哈希与备份：审计要用，但不必占用默认视图
+  for (const item of artifacts) {
+    if (!item.sha256 && !item.backup) continue;
+    const bits = [`${String(item.path).split(/[\\/]/).pop() || item.path}`];
+    if (item.renamed) bits.push('重名，已改名');
+    if (item.sha256) bits.push(`sha256 ${item.sha256.slice(0, 12)}…`);
+    detail.append(el('div', 'wcard-line', bits.join(' · ')));
+    if (item.backup) detail.append(el('div', 'wcard-line', `旧文件已备份：${item.backup}`));
   }
-
-  const usage = workshopUsage(summary);
-  if (usage) card.append(el('div', 'wcard-line', `模型用量：输入 ${usage.prompt} · 输出 ${usage.completion} · 合计 ${usage.total} token`));
-
-  const acceptance = workshopAcceptance(summary);
-  if (acceptance) {
-    card.append(el('div', `wcard-line ${acceptance.passed ? 'ok' : 'bad'}`, acceptance.passed
-      ? `验收通过（${acceptance.total} 项）`
-      : `验收未过：${acceptance.failed.map((item) => `${item.step} ${item.error}`.trim()).join('；')}`));
-  }
-
-  const artifacts = workshopArtifacts(summary);
-  if (artifacts.length > 0) {
-    const box = el('div', 'wcard-files');
-    box.append(el('div', 'wcard-label', '产物'));
-    for (const item of artifacts) {
-      const row = el('div', 'wcard-file');
-      row.append(el('span', `wcard-kind ${item.kind}`, item.kind === 'delivered' ? '交付' : '暂存'));
-      row.append(el('code', 'wcard-path', item.path));
-      if (item.bytes !== null) row.append(el('span', 'wcard-tag', item.bytes < 1024 ? `${item.bytes}B` : `${(item.bytes / 1024).toFixed(1)}KB`));
-      if (item.sha256) row.append(el('span', 'wcard-tag', item.sha256.slice(0, 12)));
-      if (item.renamed) row.append(el('span', 'wcard-tag', '重名，已改名'));
-      const copy = el('button', 'wcard-copy', '复制路径');
-      copy.type = 'button';
-      copy.onclick = () => copyText(item.path, '路径已复制');
-      row.append(copy);
-      // 文本类产物给一个面板预览入口（内容仍在 my-workshop 那边，不搬进对话）
-      const ext = String(item.path).toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? '';
-      const previewUrl = workshopRunUrl(summary.runId, summary.programId, summary.workshop);
-      if (previewUrl && ['svg', 'json', 'md', 'txt', 'csv', 'html', 'js', 'mjs', 'py'].includes(ext)) {
-        const preview = el('a', 'wcard-copy', '预览');
-        preview.href = previewUrl;
-        preview.target = '_blank';
-        preview.rel = 'noreferrer';
-        row.append(preview);
-      }
-      box.append(row);
-      if (item.backup) box.append(el('div', 'wcard-line', `旧文件已备份：${item.backup}`));
-    }
-    card.append(box);
-  }
-
-  const panelUrl = workshopRunUrl(summary.runId, summary.programId, summary.workshop);
-  if (panelUrl !== '') {
-    const link = el('a', 'wcard-link', '在 my-workshop 面板里打开');
-    link.href = panelUrl;
-    link.target = '_blank';
-    link.rel = 'noreferrer';
-    card.append(link);
-  }
+  more.append(detail);
+  card.append(more);
 
   return card;
 }
@@ -746,20 +966,69 @@ function stepRow(step, result) {
   return wrap;
 }
 
-function thinkRow(text) {
+function thinkRow(text, { open = false } = {}) {
   const wrap = el('details', 'step think');
-  // 思考默认展开：只露三行，多了在框里滚；标题仍可点收回。
-  wrap.open = true;
+  // 默认收起：普通阅读先看结论。想看推理过程再点开（全文都在，不删）。
+  wrap.open = open;
   const summary = el('summary');
   summary.append(el('span', 'caret', '▶'), el('span', 'name', '思考'));
-  wrap.append(summary, el('div', 'think-body', text ?? ''));
+  const body = String(text ?? '');
+  if (body.trim()) summary.append(el('span', 'arg', `${body.trim().length} 字`));
+  wrap.append(summary, el('div', 'think-body', body));
   return wrap;
 }
 
+/** 「执行了 4 个步骤 · 6.2s · 1 步出错」：过程默认折成一行，要点开才看工具细节。 */
+/**
+ * 工具结果里是不是「嵌套的失败」：workshop 回执里 summary.status = failed，
+ * 或其中某一步失败。工具本身调用成功（completed），但任务失败了——这种也要让过程自动展开，
+ * 否则失败原因被折叠藏起来，要人自己点开一层层找。
+ */
+function resultHasFailure(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) return false;
+  let data = null;
+  try { data = JSON.parse(trimmed); } catch { return false; }
+  const summary = data?.summary && typeof data.summary === 'object' ? data.summary : data;
+  const status = String(summary?.status ?? '');
+  if (status === 'failed' || status === 'abandoned') return true;
+  const steps = Array.isArray(summary?.steps) ? summary.steps : [];
+  return steps.some((step) => step && (step.status === 'failed' || step.status === 'abandoned'));
+}
+
+/** 这个工具结果会不会画成一张卡（workshop 回执 / run 回执）：卡是「主要结果」，不能折进过程里。 */
+function hasCardResult(result) {
+  if (!result || typeof result.result !== 'string') return false;
+  if (workshopReceiptOf(result.result)) return true;
+  const text = result.result.trim();
+  if (!text.startsWith('{')) return false;
+  try { return typeof JSON.parse(text)?.runId === 'string'; } catch { return false; }
+}
+
+function procSummary(steps) {
+  const calls = steps.filter((step) => step.kind === 'call').length;
+  const results = steps.filter((step) => step.kind === 'result');
+  const failed = results.filter((step) => step.status && step.status !== 'completed').length;
+  const totalMs = results.reduce((sum, step) => sum + (Number.isFinite(step.durationMs) ? step.durationMs : 0), 0);
+  const bits = [`${calls} 个步骤`];
+  if (totalMs) bits.push(`${(totalMs / 1000).toFixed(1)}s`);
+  if (failed) bits.push(`${failed} 步出错`);
+  return bits.join(' · ');
+}
+
+/**
+ * 一轮里的过程（工具 + 思考）：
+ *   工具默认折成一行摘要（失败时自动展开，错在哪一步仍然一眼可见）；
+ *   思考单独一行、默认收起。
+ * 全部内容都还在（工具名、参数、输出、耗时、错误、完整思考），点开就能看到。
+ */
 function stepsBlock(steps) {
   const box = el('div', 'steps');
   const pending = new Map();
   const thinking = [];
+  const cards = [];   // 画成卡的结果放到过程外面：那是这次的主要结果，默认就该看见
+  let anyFailure = false;
   for (const step of steps) {
     // 思考統一放到最后（2026-12-13 委员长习惯：上面滚工具，下面看思考）。
     // 以前是按到达顺序插：思考往往在工具之前，就把它顶到上面了。
@@ -769,13 +1038,48 @@ function stepsBlock(steps) {
     if (call) {
       const row = stepRow(call, step);
       row.dataset.call = step.callId;
+      if ((step.status && step.status !== 'completed') || resultHasFailure(step.result)) {
+        anyFailure = true;
+        row.open = true;
+      }
       const old = [...box.querySelectorAll('details[data-call]')].find((node) => node.dataset.call === step.callId);
-      if (old) old.replaceWith(row);
+      if (hasCardResult(step)) cards.push(row);
+      else if (old) old.replaceWith(row);
       else box.append(row);
     }
   }
-  if (thinking.length) box.append(thinkRow(thinking.join('')));
-  return box;
+  const wrap = el('div', 'proc-wrap');
+  const cardCalls = steps.filter((step) => step.kind === 'result' && hasCardResult(step)).length;
+  const calls = steps.filter((step) => step.kind === 'call').length - cardCalls;
+  if (calls) {
+    const proc = el('details', 'proc');
+    // 失败时直接展开：错误原因不能被折叠藏起来。
+    proc.open = anyFailure;
+    const summary = el('summary');
+    summary.append(el('span', 'caret', '▶'), el('span', 'name', '执行过程'), el('span', 'arg', procSummary(steps)));
+    proc.append(summary, box);
+    wrap.append(proc);
+  }
+  for (const row of cards) wrap.append(row);
+  if (thinking.length) wrap.append(thinkRow(thinking.join('')));
+  return wrap;
+}
+
+/** 一轮里工具产出的文件路径（只认结果里带 path 的 JSON）：给人一个直接可点的入口。 */
+function artifactPaths(steps) {
+  const out = [];
+  for (const step of steps) {
+    if (step.kind !== 'result' || typeof step.result !== 'string') continue;
+    const text = step.result.trim();
+    if (!text.startsWith('{')) continue;
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { continue; }
+    const path = parsed?.path ?? parsed?.file ?? parsed?.output?.path;
+    if (typeof path === 'string' && path && !out.some((item) => item.path === path)) {
+      out.push({ path, step: step.callId });
+    }
+  }
+  return out;
 }
 
 function briefArgs(input) {
@@ -787,12 +1091,27 @@ function briefArgs(input) {
 }
 
 /* 错误框：只看真正的错，MCP 启动日志折进「完整输出」，不再把一屏 stderr 摊在对话里 */
+/** 常见内部错误 → 一句人话 + 去哪儿改。原文仍然保留在「完整输出」里，不吞。 */
+function friendlyHint(text) {
+  const raw = String(text ?? '');
+  if (/ENOENT|no such file/i.test(raw)) return '路径不存在：先确认目录/文件还在，或改委员的工作区设置。';
+  if (/MCP_CLOSED|MCP 没起来|mcp.*失败/i.test(raw)) return 'MCP 服务没起来：去委员设置里检查 MCP 条目，或在终端手动跑一次看它为什么退出。';
+  if (/UNKNOWN_PROVIDER|provider.*not.*found/i.test(raw)) return '模型提供方没配置：去设置页补一个 provider（baseURL + 模型）。';
+  if (/401|403|invalid.*api.*key|api key/i.test(raw)) return '模型接口鉴权失败：检查 API key（设置页里的密钥）。';
+  if (/ECONNREFUSED|ENOTFOUND|fetch failed|socket hang up/i.test(raw)) return '连不上模型接口：检查 baseURL、网络或代理。';
+  if (/WORKSPACE|writeRoot|EACCES|EPERM/i.test(raw)) return '写不进去：检查工作区目录是否存在、有没有写权限。';
+  if (/超时|timeout/i.test(raw)) return '这一步超时了：看看是不是网络或模型太慢，必要时调大超时。';
+  return '';
+}
+
 function errorBox(text, onRetry) {
   const lines = String(text ?? '').split(NL).map((line) => line.trim()).filter(Boolean);
   const box = el('div', 'errbox');
   const real = lines.filter((line) => !line.startsWith('[mcp-server]'));
   const head = real[real.length - 1] ?? lines[lines.length - 1] ?? '这一轮失败了，没有输出';
   box.append(el('div', '', head));
+  const hint = friendlyHint(text);
+  if (hint) box.append(el('div', 'hint', hint));
   const rest = lines.filter((line) => line !== head);
   if (rest.length) {
     const more = el('details', 'err-more');
@@ -830,6 +1149,22 @@ function renderTurn(item, ctx = {}) {
   const body = el('div', 'a-body');
   body.innerHTML = renderMarkdown(item.text ?? '');
   wrap.append(body);
+  // 主要产物入口：正文下面一行路径（点一下复制），不用先展开工具过程去找
+  if (Array.isArray(item.steps) && item.steps.length) {
+    const files = artifactPaths(item.steps).slice(0, 3);
+    if (files.length) {
+      const row = el('div', 'a-files');
+      row.append(el('span', 'k', '产物'));
+      for (const file of files) {
+        const chip = el('button', 'file-chip', file.path);
+        chip.type = 'button';
+        chip.title = `${file.path}（点击复制路径）`;
+        chip.onclick = () => copyText(file.path, '路径已复制');
+        row.append(chip);
+      }
+      wrap.append(row);
+    }
+  }
   if (String(item.error ?? '') === '已停止') wrap.append(el('div', 'stopped-note', '已停止'));
   else if (item.error) wrap.append(errorBox(item.error, ctx.retry ?? null));
   wrap.append(metaRow(item, ctx));
@@ -904,7 +1239,13 @@ async function renderTranscript() {
       const retry = item.role === 'assistant' && canRetry
         ? () => sendTurn({ text: lastUser.text, attachments: lastUser.attachments, mode: planMode ? 'plan' : '' })
         : null;
-      box.append(renderTurn(item, { retry }));
+      // 单条渲染失败不能把整段对话吞掉：画一条说明，其余照常显示。
+      try {
+        box.append(renderTurn(item, { retry }));
+      } catch (error) {
+        console.error('这一条渲染失败', error);
+        box.append(el('div', 'gap-note', `这一条没能渲染出来（数据可能不完整）：${error?.message ?? error}`));
+      }
       // 刷新后如果某条用户消息后面没有回答（面板/内核中途重启、轮次被中断），别留一片空白：
       // 说清这一轮没留下回答。正在跑的最后一条由实时区占位，不重复提示。
       if (item.role === 'user') {
@@ -1302,6 +1643,20 @@ async function sendTurn(payload) {
     try { await ensureSession(); } catch (error) { return toast(`建会话失败：${error.message}`); }
   }
   if (!currentSession) return toast('先建一个会话');
+
+  // 提交状态：先落一份 outbox，再清输入区。失败时靠它把内容还给人。
+  const submission = {
+    id: `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    sessionId: currentSession.id,
+    text,
+    attachments,
+    mode,
+    at: Date.now(),
+    state: 'pending',
+  };
+  writeOutbox(submission);
+  activeSubmission = submission.id;
+
   const box = $('transcript');
   box.querySelector('.empty-note')?.remove();
   box.append(renderTurn({ role: 'user', text, attachments, at: new Date().toISOString() }));
@@ -1328,13 +1683,18 @@ async function sendTurn(payload) {
   renderHead();
   setStatus('run', '启动中…');
   let receivedDone = false;
+  let accepted = false;
+  let failure = null;
   try {
     const response = await fetch(`/api/members/${member.id}/sessions/${currentSession.id}/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
       body: JSON.stringify({ text, attachments, ...(mode === 'plan' ? { mode: 'plan' } : {}) }),
     });
-    if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok || !response.body) {
+      // 明确被服务器拒（4xx/5xx）：这条肯定没被接受，带上状态码让人能判断
+      throw new Error(`HTTP ${response.status}`);
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -1350,12 +1710,19 @@ async function sendTurn(payload) {
         if (!line) continue;
         let event;
         try { event = JSON.parse(line.slice(6)); } catch { continue; }
+        if (event.type === 'accepted') {
+          // 服务端确实收下了这一轮：从这里开始，失败也不再需要把内容放回输入框
+          accepted = true;
+          submission.state = 'accepted';
+          writeOutbox(submission);
+        }
         handle(event);
         if (event.type === 'done') { finished = true; receivedDone = true; }
       }
     }
+    if (!receivedDone) throw new Error('连接在收完之前断了');
   } catch (error) {
-    toast(`发送失败：${error.message}`);
+    failure = error;
   } finally {
     streaming = false;
     // 这里以前多写了一句 liveState.usage = event.usage —— event 在这个作用域里不存在，
@@ -1367,12 +1734,51 @@ async function sendTurn(payload) {
     $('input')?.focus();
     // 只刷新侧栏/头部（标题可能变了），不重建 transcript：
     // 重建会闪一下，并把已经展开的工具步骤全部折回去。
-    await loadQueue();
-    if (!document.hidden) await markSessionRead(currentSession?.id);
+    // 收尾刷新失败（断网、面板连不上）不能把后面的「这次发送到底成功没有」判断吞掉：
+    // finally 里抛出去会直接顶掉失败处理，人就永远等不到提示。
+    try { await loadQueue(); } catch { /* 队列读不到不影响这次收尾 */ }
+    try { if (!document.hidden) await markSessionRead(currentSession?.id); } catch { /* 同上 */ }
     live = null;
     // 正常收尾时只刷新侧栏/头部；中途断流才重画 transcript 补上真实状态。
-    await load({ transcript: !receivedDone, state: false });
+    try { await load({ transcript: !receivedDone, state: false }); } catch { /* 同上 */ }
   }
+
+  if (!failure) {
+    // 完整跑完：这条已经确认落地，清掉 outbox
+    writeOutbox(null);
+    activeSubmission = '';
+    return;
+  }
+
+  // 失败分三种：确认已接受 / 确认没接受 / 无法确认。绝不自动重发。
+  const verdict = accepted ? { outcome: 'accepted', via: 'event' } : await resolveSubmission(submission);
+  if (verdict.outcome === 'accepted') {
+    writeOutbox(null);
+    sendNotice(verdict.via === 'running'
+      ? '这条消息服务端已经收到（这一轮还在跑），只是这边连接断了。跑完会自动出现在下面的记录里，不会重复发送。'
+      : '这条消息服务端已经收到，只是这边连接断了。下面显示的是已保存的对话，不会重复发送。');
+    activeSubmission = '';
+    await load({ transcript: true, state: false });
+    return;
+  }
+  if (verdict.outcome === 'not-accepted') {
+    writeOutbox(null);
+    restoreSubmission(submission, `发送失败（${failure.message}），内容已放回输入框，附件也在；确认后再发一次。`);
+    // 乐观插入的那条用户消息没被服务端记住：重画 transcript，别在界面上留一条假的
+    activeSubmission = '';
+    await load({ transcript: true, state: false });
+    return;
+  }
+  // 无法核对（比如整个面板都连不上）：保留 outbox，不擅自放回也不重发
+  activeSubmission = '';
+  sendNotice(`发送没有成功（${failure.message}），也无法确认服务器是否收到。草稿已保存，刷新也不会丢；先看下面的对话记录再决定要不要重发。`, [
+    ['放回输入框', () => {
+      const pending = readOutbox() ?? submission;
+      restoreSubmission(pending, '已放回输入框。注意：若上面已经有这条消息，重发会产生重复。');
+      writeOutbox(null);
+    }],
+  ]);
+  await load({ transcript: true, state: false });
 }
 
 let lastPaint = 0;
@@ -2113,10 +2519,16 @@ $('input').addEventListener('keydown', (event) => {
   sendTurn();
 });
 
-// 运行中按 Esc 就停这一轮：比拿鼠标找那个方块按钮快。输入命令菜单开着时，
-// 输入框自己的 keydown 已经 stopPropagation 了，不会误触。
+// Esc 的两种用途（都是「退回去」）：先关侧栏抽屉，再考虑停这一轮。
+// 以前手机上只能点遮罩关抽屉，键盘用户没有退路。
 document.addEventListener('keydown', (event) => {
-  if (event.key !== 'Escape' || !streaming) return;
+  if (event.key !== 'Escape') return;
+  if ($('side')?.classList.contains('drawer')) {
+    event.preventDefault();
+    toggleDrawer(false);
+    return;
+  }
+  if (!streaming) return;
   event.preventDefault();
   stopTurn();
 });

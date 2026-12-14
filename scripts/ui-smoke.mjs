@@ -95,14 +95,29 @@ try {
   const leftovers = JSON.parse(await memberPage.evaluate(`(() => { const body = document.querySelector('.think-body'); const think = document.querySelector('.think'); return JSON.stringify({ metaButtons: document.querySelectorAll('#transcript .a-meta .a-copy').length, thinkArg: document.querySelectorAll('.think > summary .arg').length, thinkOpen: think ? think.open : null, thinkMax: body ? getComputedStyle(body).maxHeight : 'none' }); })()`));
   console.log(`${leftovers.metaButtons === 0 ? '通过' : '失败'}  消息底部不再有复制/路径/重跑按钮（${leftovers.metaButtons}）`);
   if (leftovers.metaButtons !== 0) failed = true;
-  console.log(`${leftovers.thinkArg === 0 ? '通过' : '失败'}  思考标题不再带省略预览`);
-  if (leftovers.thinkArg !== 0) failed = true;
-  console.log(`${leftovers.thinkOpen === true && leftovers.thinkMax === '67px' ? '通过' : '失败'}  思考默认展开三行（open=${leftovers.thinkOpen} / max-height=${leftovers.thinkMax}）`);
-  if (!(leftovers.thinkOpen === true && leftovers.thinkMax === '67px')) failed = true;
-  const usage = await memberPage.evaluate(`JSON.stringify({ parts: document.querySelectorAll('#cusage .u').length, hasIn: !!document.querySelector('#cusage .u-in'), hasOut: !!document.querySelector('#cusage .u-out'), hasCtx: !!document.querySelector('#cusage .u-ctx') })`);
+  // 思考标题现在带「N 字」（不是原来的第一行省略预览），且默认收起
+  console.log(`${leftovers.thinkArg >= 1 ? '通过' : '失败'}  思考标题带字数（${leftovers.thinkArg} 处）`);
+  if (leftovers.thinkArg < 1) failed = true;
+  console.log(`${leftovers.thinkOpen === false ? '通过' : '失败'}  思考默认收起（open=${leftovers.thinkOpen}）`);
+  if (leftovers.thinkOpen !== false) failed = true;
+  const thinkExpand = JSON.parse(await memberPage.evaluate(`(() => {
+    const think = document.querySelector('.think');
+    if (!think) return JSON.stringify({ ok: false });
+    think.open = true;
+    const body = think.querySelector('.think-body');
+    return JSON.stringify({ ok: true, text: (body?.textContent ?? '').length, max: getComputedStyle(body).maxHeight });
+  })()`));
+  console.log(`${thinkExpand.ok && thinkExpand.text > 20 ? '通过' : '失败'}  展开后能看到完整思考（${thinkExpand.text} 字）`);
+  if (!(thinkExpand.ok && thinkExpand.text > 20)) failed = true;
+  // 用量行改成「只留 1–3 个读数」，其余细节收进 title（悬停可见）
+  const usage = await memberPage.evaluate(`JSON.stringify({ parts: document.querySelectorAll('#cusage .u').length, hasAll: !!document.querySelector('#cusage .u-all'), title: document.querySelector('#cusage')?.title ?? '' })`);
   const usageData = JSON.parse(usage);
-  console.log(`${usageData.hasIn && usageData.hasOut && usageData.hasCtx && usageData.parts >= 4 ? '通过' : '失败'}  用量行分色（${usageData.parts} 段）`);
-  if (!(usageData.hasIn && usageData.hasOut && usageData.hasCtx && usageData.parts >= 4)) failed = true;
+  console.log(`${usageData.hasAll && usageData.parts >= 1 && usageData.parts <= 3 ? '通过' : '失败'}  用量行只留关键读数（${usageData.parts} 段）`);
+  if (!(usageData.hasAll && usageData.parts >= 1 && usageData.parts <= 3)) failed = true;
+  // 没有用量读数时 title 只会有「还没有用量读数」+ 压缩说明两项，两行即可
+  const detailInTitle = /自动压缩/.test(usageData.title) && (usageData.title.split('\n').length >= 2);
+  console.log(`${detailInTitle ? '通过' : '失败'}  用量细节收进悬停说明（${usageData.title.split('\n').length} 行）`);
+  if (!detailInTitle) failed = true;
   const scroll = await memberPage.evaluate(`(async () => { await new Promise((r) => setTimeout(r, 800)); const box = document.querySelector('#scroll'); return JSON.stringify({ top: box?.scrollTop ?? -1, arrow: document.querySelector('#tobottom')?.classList.contains('on') ?? false }); })()`);
   const scrollData = JSON.parse(scroll);
   console.log(`${scrollData.top < 20 ? '通过' : '失败'}  打开长会话不自动滚到底（scrollTop=${scrollData.top}）`);

@@ -9,6 +9,6 @@
     "turn": "node run.mjs",
     "test": "node --test",
     "benchmark": "node benchmarks/run.mjs",
-    "ui:check": "node scripts/ui-smoke.mjs"
+    "ui:check": "node scripts/ui-smoke.mjs && node scripts/ui-ux-check.mjs"
   }
 }

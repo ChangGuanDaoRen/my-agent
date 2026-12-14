@@ -1,0 +1,514 @@
+#!/usr/bin/env node
+// 交互体验回归（my-agent）：发送失败/断流的草稿恢复、键盘可达、回答与过程的层级、
+// 窄屏可用性。全部用真面板 + 真浏览器，模型用本地假端点，不碰真实网络与用户数据。
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { freePort, launchBrowser, openPage } from './cdp.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.dirname(HERE);
+// 注意：server/store.mjs 的 ROOT 由它自己所在位置决定（不读 MY_AGENT_HOME），
+// 所以这里和 ui-smoke 一样，数据和 models.json 都落在仓库里（均已 gitignore）；
+// 结束时把本次建的委员、附件与 models.json 复原，绝不覆盖用户真实的 models.json。
+const REPO_ROOT = REPO;
+const modelsFile = path.join(REPO_ROOT, 'models.json');
+const modelsBackup = await fsp.readFile(modelsFile, 'utf8').catch(() => null);
+
+let failed = 0;
+const check = (ok, label, detail = '') => {
+  console.log(`${ok ? '通过' : '失败'}  ${label}${detail ? `：${detail}` : ''}`);
+  if (!ok) failed += 1;
+};
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* ---------------- 假模型：OpenAI 兼容流式 ---------------- */
+const model = http.createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  send({ choices: [{ delta: { content: '收到，' } }] });
+  await sleep(30);
+  send({ choices: [{ delta: { content: '这是一段回答。' } }] });
+  send({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 } });
+  res.write('data: [DONE]\n\n');
+  res.end();
+});
+await new Promise((resolve) => model.listen(0, '127.0.0.1', resolve));
+const modelBase = `http://127.0.0.1:${model.address().port}/v1`;
+fs.writeFileSync(modelsFile, JSON.stringify({
+  default: { provider: 'ux-p', model: 'ux-m' },
+  providers: { 'ux-p': { baseURL: modelBase, models: [{ id: 'ux-m' }] } },
+}, null, 2), 'utf8');
+
+const store = await import('../server/store.mjs');
+const member = store.createMember({ name: `体验委员-${Date.now().toString(36)}` });
+const session = store.createSession(member, '体验会话');
+// 另一个会话专门放「长回答 + 多工具」的固定样本，避免和发送类用例互相污染
+const fixtureSession = store.createSession(member, '层级样本');
+const cardSession = store.createSession(member, '任务卡样本');
+
+// 长会话：40 条 + 一条带很多工具和思考的回答，用来看层级
+{
+  const lines = [];
+  for (let i = 0; i < 6; i += 1) {
+    lines.push(JSON.stringify({ at: new Date(Date.now() - 60000 * (20 - i)).toISOString(), role: i % 2 === 0 ? 'user' : 'assistant', text: `第 ${i} 条：${'内容'.repeat(20)}` }));
+  }
+  const steps = [];
+  for (let i = 0; i < 6; i += 1) {
+    steps.push({ kind: 'call', callId: `c${i}`, tool: `tool_${i}`, input: { q: `查询 ${i}`, path: `C:/agent/very/long/path/number/${i}/file.txt` } });
+    steps.push({ kind: 'result', callId: `c${i}`, status: 'completed', durationMs: 1200, result: `工具 ${i} 的输出：${'结果'.repeat(30)}` });
+  }
+  steps.push({ kind: 'thinking', text: '先确认需求；再核对数据；最后给出结论。'.repeat(6) });
+  steps.push({ kind: 'call', callId: 'w1', tool: 'write', input: { path: 'C:/agent/out/report.md' } });
+  steps.push({ kind: 'result', callId: 'w1', status: 'completed', durationMs: 90, result: JSON.stringify({ path: 'C:/agent/out/report.md', bytes: 2048 }) });
+  lines.push(JSON.stringify({
+    at: new Date().toISOString(),
+    role: 'assistant',
+    text: `## 结论\n\n这是最终回答，应该不用展开任何东西就能看到。\n\n${'正文段落。'.repeat(40)}`,
+    steps,
+    durationMs: 8000,
+    usageTotal: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+  }));
+  const sessionPath = store.sessionFile(member.id, fixtureSession.id);
+  fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
+  fs.writeFileSync(sessionPath, `${lines.join('\n')}\n`, 'utf8');
+}
+
+// 任务卡样本：两张同 runId、不同工作区的回执（一张成功、一张失败）
+{
+  const receipt = (workshop, status, fail) => ({
+    state: status,
+    summary: {
+      runId: 'run-20261214-001',
+      programId: 'report-shop',
+      workshop,
+      status,
+      models: ['ux-m'],
+      usage: { prompt_tokens: 1200, completion_tokens: 800, total_tokens: 2000 },
+      steps: [
+        { id: 'read', capability: 'read-file', status: 'succeeded', durationMs: 120 },
+        {
+          id: 'draft', capability: 'draft', status: fail ? 'failed' : 'succeeded', durationMs: 5200,
+          ...(fail ? { error: 'MODEL_TIMEOUT：模型 30s 没回包' } : {}),
+        },
+        { id: 'check', capability: 'judge', status: fail ? 'skipped' : 'succeeded', durationMs: 400 },
+        {
+          id: 'save', capability: 'promote-file', status: fail ? 'pending' : 'succeeded', durationMs: 40,
+          output: { path: 'C:/work/shop/out/report.md', bytes: 4096, sha256: 'a'.repeat(64) },
+        },
+      ],
+    },
+  });
+  const lines = [
+    JSON.stringify({ at: new Date(Date.now() - 5000).toISOString(), role: 'user', text: '跑一下 report-shop' }),
+    JSON.stringify({
+      at: new Date().toISOString(),
+      role: 'assistant',
+      text: '两个工作区都跑了一遍。',
+      steps: [
+        { kind: 'call', callId: 'c1', tool: 'workshop_run', input: { program: 'report-shop' } },
+        { kind: 'result', callId: 'c1', status: 'completed', durationMs: 6000, result: JSON.stringify(receipt('C:/work/shop-a', 'succeeded', false)) },
+        { kind: 'call', callId: 'c2', tool: 'workshop_run', input: { program: 'report-shop' } },
+        { kind: 'result', callId: 'c2', status: 'completed', durationMs: 6000, result: JSON.stringify(receipt('C:/work/shop-b', 'failed', true)) },
+      ],
+    }),
+  ];
+  const file = store.sessionFile(member.id, cardSession.id);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+}
+
+/* ---------------- 面板 + 前置代理（模拟断网/断流） ---------------- */
+const panelPort = await freePort();
+const panel = spawn(process.execPath, [path.join(REPO, 'server.mjs')], {
+  env: { ...process.env, MY_AGENT_PANEL_PORT: String(panelPort), MY_AGENT_NO_SIDECARS: '1', MY_AGENT_NO_BROWSER: '1' },
+  stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+});
+let panelErr = '';
+panel.stderr.on('data', (chunk) => { panelErr += chunk; });
+
+const state = { mode: 'pass', messages: 0 };
+const proxy = http.createServer((req, res) => {
+  const target = { hostname: '127.0.0.1', port: panelPort, path: req.url, method: req.method, headers: req.headers };
+  const isMessages = req.method === 'POST' && /\/messages(\?|$)/.test(req.url);
+  if (isMessages) state.messages += 1;
+  if (state.mode === 'reject' && isMessages) {
+    res.writeHead(502, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: '代理拒绝连接（测试用）' }));
+    return;
+  }
+  if (state.mode === 'blackhole' && (isMessages || (req.method === 'GET' && req.url.startsWith('/api/members')))) {
+    res.writeHead(502, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: '代理拒绝连接（测试用）' }));
+    return;
+  }
+  const upstream = http.request(target, (up) => {
+    res.writeHead(up.statusCode ?? 502, up.headers);
+    if (state.mode === 'cut' && isMessages) {
+      let seen = false;
+      up.on('data', (chunk) => {
+        res.write(chunk);
+        if (!seen && chunk.toString('utf8').includes('"type":"accepted"')) {
+          seen = true;
+          // 已经让浏览器看到「服务端收下了」，然后真的把连接掐断
+          setTimeout(() => { try { res.destroy(); } catch { /* 已断 */ } }, 20);
+        }
+      });
+      up.on('end', () => { try { res.end(); } catch { /* 已断 */ } });
+      return;
+    }
+    up.pipe(res);
+  });
+  upstream.on('error', () => { try { res.writeHead(502); res.end('{}'); } catch { /* 已断 */ } });
+  req.pipe(upstream);
+});
+await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+const proxyBase = `http://127.0.0.1:${proxy.address().port}`;
+
+let browser = null;
+try {
+  let ready = false;
+  for (let i = 0; i < 120; i += 1) {
+    try { if ((await fetch(`${proxyBase}/api/models`)).ok) { ready = true; break; } } catch { /* 还没起来 */ }
+    await sleep(100);
+  }
+  if (!ready) throw new Error(`面板没起来：${panelErr.slice(-400)}`);
+  browser = await launchBrowser({ timeoutMs: 15000 });
+
+  /* ---------- 1) 请求没到服务端：正文与附件都恢复，且不重复发送 ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${session.id}`, { timeoutMs: 15000 });
+    await page.evaluate(`(async () => {
+      for (let i = 0; i < 100; i += 1) { if (document.querySelector('#input')) return true; await new Promise((r) => setTimeout(r, 120)); }
+      return false;
+    })()`);
+    // 造一个「已上传」的附件（面板只接受 /uploads/ 下的 URL）
+    const uploadName = `ux-${Date.now()}.txt`;
+    const uploadDir = path.join(REPO_ROOT, 'data', 'uploads');
+    fs.mkdirSync(uploadDir, { recursive: true });
+    fs.writeFileSync(path.join(uploadDir, uploadName), '附件内容', { encoding: 'utf8' });
+    state.mode = 'reject';
+    const before = state.messages;
+    const out = await page.evaluate(`(async () => {
+      const input = document.querySelector('#input');
+      input.value = '这条应该被放回输入框';
+      input.dispatchEvent(new Event('input'));
+      // 直接把附件塞进待发列表（模拟已经选好附件）
+      const list = [{ url: '/uploads/${uploadName}', name: 'ux.txt', type: 'text/plain', size: 4, isImage: false }];
+      window.__uxAttachments = list;
+      document.querySelector('#sendBtn, .send')?.click();
+      for (let i = 0; i < 120; i += 1) {
+        const notice = document.querySelector('.send-notice');
+        if (notice) return { notice: notice.textContent, input: document.querySelector('#input').value, attachments: document.querySelectorAll('.u-att .att, .att-chip').length };
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return { notice: '(没有提示)', input: document.querySelector('#input').value };
+    })()`);
+    check(state.messages === before + 1, '确实尝试发送了一次', `${before} → ${state.messages}`);
+    check(out.input === '这条应该被放回输入框', '失败后正文回到输入框', JSON.stringify(out.input));
+    check(/放回输入框/.test(out.notice ?? ''), '给出「已放回输入框」的说明', String(out.notice));
+    const transcriptUsers = await page.evaluate(`[...document.querySelectorAll('#transcript .u-bubble')].filter((n) => n.textContent.includes('这条应该被放回输入框')).length`);
+    check(transcriptUsers === 0, '没发出去的消息不在对话里留假条目', String(transcriptUsers));
+    // 刷新页面后草稿仍在（localStorage 的草稿 + outbox 已清）
+    await page.evaluate(`location.reload()`);
+    await sleep(1200);
+    const afterReload = await page.evaluate(`(async () => {
+      for (let i = 0; i < 100; i += 1) { if (document.querySelector('#input')) break; await new Promise((r) => setTimeout(r, 120)); }
+      return document.querySelector('#input')?.value ?? '';
+    })()`);
+    check(afterReload === '这条应该被放回输入框', '刷新后草稿还在', JSON.stringify(afterReload));
+    await page.close();
+  }
+
+  /* ---------- 2) 服务端已接受、SSE 中途断：不重复、不误恢复 ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${session.id}`, { timeoutMs: 15000 });
+    await page.evaluate(`(async () => { for (let i = 0; i < 100; i += 1) { if (document.querySelector('#input')) return; await new Promise((r) => setTimeout(r, 120)); } })()`);
+    state.mode = 'cut';
+    const before = state.messages;
+    const out = await page.evaluate(`(async () => {
+      const input = document.querySelector('#input');
+      input.value = '接受之后断开的这一句';
+      input.dispatchEvent(new Event('input'));
+      document.querySelector('#sendBtn, .send')?.click();
+      for (let i = 0; i < 150; i += 1) {
+        const notice = document.querySelector('.send-notice');
+        if (notice) return { notice: notice.textContent, input: document.querySelector('#input').value };
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return { notice: '(没有提示)', input: document.querySelector('#input').value };
+    })()`);
+    state.mode = 'pass';
+    check(state.messages === before + 1, '只发了一次请求', `${before} → ${state.messages}`);
+    check(/已经收到|还在跑/.test(out.notice ?? ''), '提示「服务端已经收到」', String(out.notice));
+    check(out.input === '', '已接受的消息不再放回输入框（避免重发）', JSON.stringify(out.input));
+    // 等服务端把这一轮落盘，确认只有一条
+    let occurrences = -1;
+    for (let i = 0; i < 80; i += 1) {
+      const transcript = await (await fetch(`${proxyBase}/api/members/${member.id}/sessions/${session.id}`)).json();
+      const list = transcript.transcript ?? [];
+      occurrences = list.filter((item) => item.role === 'user' && String(item.text).includes('接受之后断开的这一句')).length;
+      const done = list.some((item) => item.role === 'assistant' && String(item.text).includes('这是一段回答'));
+      if (occurrences >= 1 && done) break;
+      await sleep(250);
+    }
+    check(occurrences === 1, '会话记录里这条消息只有一条（没有重复）', String(occurrences));
+    await page.close();
+  }
+
+  /* ---------- 3) 无法确认：保留草稿，不自动重发 ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${session.id}`, { timeoutMs: 15000 });
+    // 先在正常模式下把页面起来（不然连会话都加载不出来，点发送不会走到真实流程）
+    await page.evaluate(`(async () => {
+      for (let i = 0; i < 120; i += 1) {
+        if (document.querySelectorAll('#transcript .turn').length) return true;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      return false;
+    })()`);
+    state.mode = 'blackhole';
+    const before = state.messages;
+    const out = await page.evaluate(`(async () => {
+      const input = document.querySelector('#input');
+      input.value = '无法确认的一条';
+      input.dispatchEvent(new Event('input'));
+      document.querySelector('#sendBtn, .send')?.click();
+      for (let i = 0; i < 150; i += 1) {
+        const notice = document.querySelector('.send-notice');
+        if (notice) return { notice: notice.textContent, outbox: localStorage.getItem('my-agent:outbox:${member.id}') };
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return { notice: '(没有提示)', outbox: localStorage.getItem('my-agent:outbox:${member.id}') };
+    })()`);
+    await sleep(1500);
+    const again = state.messages;
+    state.mode = 'pass';
+    check(/无法确认|没有成功/.test(out.notice ?? ''), '无法确认时说明「不能确定是否收到」', String(out.notice));
+    check(Boolean(out.outbox) && out.outbox.includes('无法确认的一条'), '草稿留在 outbox（刷新也不丢）', String(out.outbox).slice(0, 60));
+    check(again === before + 1, '没有自动重发', `${before} → ${again}`);
+    await page.close();
+  }
+
+  /* ---------- 4) 键盘：控制台核心入口 ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/`, { timeoutMs: 15000 });
+    await page.evaluate(`(async () => { for (let i = 0; i < 100; i += 1) { if (document.querySelector('.member-card')) return; await new Promise((r) => setTimeout(r, 120)); } })()`);
+    const kinds = await page.evaluate(`(() => {
+      const card = document.querySelector('.member-card:not(.new-card)');
+      const feed = document.querySelector('.feed-item');
+      const add = document.querySelector('.new-card');
+      const describe = (node) => node ? {
+        tag: node.tagName,
+        type: node.getAttribute('type'),
+        tab: node.tabIndex,
+        href: node.getAttribute('href') ?? '',
+      } : null;
+      return { card: describe(card), feed: describe(feed), add: describe(add) };
+    })()`);
+    check(kinds.card?.tag === 'A' && /^\/member\//.test(kinds.card.href), '委员卡片是原生链接（Enter / 右键新标签都自然可用）', JSON.stringify(kinds.card));
+    check(kinds.feed?.tag === 'BUTTON' && kinds.feed.type === 'button' && kinds.feed.tab === 0, '最近活动条目是 button（Tab / Enter / Space）', JSON.stringify(kinds.feed));
+    check(kinds.add?.tag === 'BUTTON' && kinds.add.type === 'button', '新建委员卡片是 button', JSON.stringify(kinds.add));
+
+    // 上面的写法依赖辅助函数；这里直接用 CDP 发真实 Tab 键
+    const focused = [];
+    for (let i = 0; i < 14; i += 1) {
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+      const info = await page.evaluate(`(() => { const a = document.activeElement; if (!a) return null; const style = getComputedStyle(a); return { tag: a.tagName, cls: a.className, outline: style.outlineStyle + ' ' + style.outlineWidth, href: a.getAttribute('href') ?? '' }; })()`);
+      focused.push(info);
+    }
+    check(focused.some((item) => item?.tag === 'A' && /member-card/.test(item.cls)), 'Tab 能定位到委员卡片', JSON.stringify(focused.map((f) => `${f?.tag}.${String(f?.cls ?? '').split(' ')[0]}`)));
+    // 最近活动在委员卡片之后：用「是否在自然 Tab 顺序里」判断，不靠数到第几个
+    const feedInOrder = await page.evaluate(`(() => { const node = document.querySelector('.feed-item'); if (!node) return null; node.focus(); return document.activeElement === node; })()`);
+    check(feedInOrder === true, '最近活动条目在 Tab 顺序里（可获得焦点）', String(feedInOrder));
+    const visibleFocus = focused.some((item) => /solid/.test(String(item?.outline ?? '')) && !/0px/.test(String(item?.outline ?? '')));
+    check(visibleFocus, '焦点有可见轮廓', JSON.stringify(focused.map((f) => f?.outline)));
+    // 新建委员弹窗：填了一半按 Esc，先问一句
+    const escGuard = await page.evaluate(`(async () => {
+      document.querySelector('#newMember').click();
+      await new Promise((r) => setTimeout(r, 120));
+      const name = document.querySelector('#mName');
+      if (!name) return { ok: false };
+      name.value = '半截委员';
+      window.confirm = () => false;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 80));
+      const stillOpen = !document.querySelector('#modal').classList.contains('hidden');
+      window.confirm = () => true;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 80));
+      return { ok: true, stillOpen, closed: document.querySelector('#modal').classList.contains('hidden') };
+    })()`);
+    check(escGuard.ok === true && escGuard.stillOpen === true && escGuard.closed === true, '新建委员填了一半按 Esc：先问一句，确认后才关', JSON.stringify(escGuard));
+    await page.close();
+  }
+
+  /* ---------- 5) 长回答 + 多工具：最终回答先看到，过程折叠 ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${fixtureSession.id}`, { timeoutMs: 15000 });
+    const out = await page.evaluate(`(async () => { try {
+      for (let i = 0; i < 60; i += 1) { if (document.querySelector('details.proc')) break; await new Promise((r) => setTimeout(r, 120)); }
+      const turns = [...document.querySelectorAll('#transcript .turn')];
+      const turn = turns[turns.length - 1];
+      const proc = turn.querySelector('details.proc');
+      const body = turn.querySelector('.a-body');
+      const steps = turn.querySelectorAll('details.step').length;
+      const files = [...turn.querySelectorAll('.a-files .file-chip')].map((n) => n.textContent);
+      return {
+        procOpen: proc ? proc.open : null,
+        procText: proc?.querySelector('summary')?.textContent ?? '',
+        steps,
+        bodyTop: body ? Math.round(body.getBoundingClientRect().top) : -1,
+        bodyText: body?.textContent?.slice(0, 40) ?? '',
+        files,
+        thinks: turn.querySelectorAll('details.think').length,
+        thinkOpen: turn.querySelector('details.think')?.open ?? null,
+      };
+    } catch (error) { return { error: String(error && error.message), turns: document.querySelectorAll('#transcript .turn').length }; } })()`);
+    check(out.procOpen === false, '过程默认折叠（一行摘要）', String(out.procOpen));
+    check(/7 个步骤/.test(out.procText), '摘要写明几个步骤', out.procText.trim());
+    check(out.steps >= 7, '工具细节还在（折叠里至少 7 行）', String(out.steps));
+    check(/结论/.test(out.bodyText), '最终回答不展开就能看到', out.bodyText);
+    check(out.thinkOpen === false && out.thinks === 1, '思考默认收起', `open=${out.thinkOpen}`);
+    check(out.files.length >= 1 && /report\.md/.test(out.files.join(' ')), '产物入口在正文下方直接可见', JSON.stringify(out.files));
+    // 展开过程后能看到工具名与输出
+    const expanded = await page.evaluate(`(() => {
+      const turn = [...document.querySelectorAll('#transcript .turn')].pop();
+      const proc = turn.querySelector('details.proc');
+      proc.open = true;
+      const names = [...proc.querySelectorAll('details.step summary .name')].map((n) => n.textContent);
+      return { names, errorVisible: !!proc.querySelector('.step pre') };
+    })()`);
+    check(expanded.names.includes('tool_0') && expanded.names.includes('write'), '展开后工具名都在', JSON.stringify(expanded.names.slice(0, 4)));
+    await page.close();
+  }
+
+  /* ---------- 6) 任务卡：默认摘要 / 详细信息两层 ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${cardSession.id}`, { timeoutMs: 15000 });
+    const out = await page.evaluate(`(async () => {
+      for (let i = 0; i < 120; i += 1) { if (document.querySelectorAll('.wcard').length >= 2) break; await new Promise((r) => setTimeout(r, 120)); }
+      const cards = [...document.querySelectorAll('.wcard')];
+      return cards.map((card) => {
+        const proc = card.closest('.turn')?.querySelector('details.proc');
+        const more = card.querySelector('details.wcard-more');
+        return {
+          head: card.querySelector('.wcard-head')?.textContent ?? '',
+          text: card.textContent,
+          moreOpen: more ? more.open : null,
+          moreHint: more?.querySelector('.wcard-more-hint')?.textContent ?? '',
+          files: [...card.querySelectorAll('.wcard-file .wcard-path')].map((n) => n.textContent),
+          error: card.querySelector('.wcard-error')?.textContent ?? '',
+          procOpen: proc ? proc.open : null,
+          detailHidden: more ? !more.open : true,
+        };
+      });
+    })()`);
+    check(out.length === 2, '两个工作区的任务卡都渲染出来', String(out.length));
+    const [ok, bad] = out;
+    check(/report-shop/.test(ok.head) && /已完成/.test(ok.head), '默认视图有工序名与状态', ok.head);
+    check(/report\.md/.test(ok.files.join(' ')), '默认视图直接给出交付文件名', JSON.stringify(ok.files));
+    check(!/run-2026/.test(ok.head), 'runId 默认不占头部（收进详细信息）', ok.head);
+    check(ok.moreOpen === false && ok.detailHidden === true, '详细信息默认收起', String(ok.moreOpen));
+    check(/2 步|4 步|模型/.test(ok.moreHint), '收起时摘要写明几步/用什么模型', ok.moreHint);
+    check(/MODEL_TIMEOUT/.test(bad.error), '失败原因不用展开就能看到', bad.error);
+    // 任务卡本身是「主要结果」，不折进过程里：它不在任何收起状态的 details 内
+    const visible = await page.evaluate(`(() => {
+      const card = [...document.querySelectorAll('.wcard')].find((node) => node.textContent.includes('MODEL_TIMEOUT'));
+      if (!card) return null;
+      const closed = card.closest('details:not([open])');
+      return { hidden: closed !== null, closedCls: closed?.className ?? '' };
+    })()`);
+    check(visible?.hidden === false, '失败的任务卡没有被折进收起的过程里', JSON.stringify(visible));
+    // 展开详细信息：runId、工作区、sha256 都在
+    const detail = await page.evaluate(`(() => {
+      const card = document.querySelectorAll('.wcard')[0];
+      const more = card.querySelector('details.wcard-more');
+      more.open = true;
+      const text = more.querySelector('.wcard-detail')?.textContent ?? '';
+      return { text };
+    })()`);
+    check(/run-20261214-001/.test(detail.text), '展开后能看到 runId', detail.text.slice(0, 60));
+    check(/shop-a/.test(detail.text), '展开后能看到工作区身份', detail.text.slice(0, 80));
+    check(/sha256/.test(detail.text), '展开后能看到哈希', detail.text.slice(0, 120));
+    // 两张同 runId 的卡要能区分工作区
+    const tags = await page.evaluate(`[...document.querySelectorAll('.wcard-workshop')].map((n) => n.textContent)`);
+    check(tags.length === 2 && new Set(tags).size === 2, '同 runId 的两张卡靠工作区标签区分', JSON.stringify(tags));
+    await page.close();
+  }
+
+  /* ---------- 7) 窄屏：主要操作可达 ---------- */
+  for (const [width, height, label] of [[320, 640, '320px'], [375, 700, '375px'], [768, 900, '768px']]) {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${session.id}`, { timeoutMs: 15000 });
+    await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    const metrics = await page.evaluate(`(async () => {
+      for (let i = 0; i < 120; i += 1) { if (document.querySelector('#input')) break; await new Promise((r) => setTimeout(r, 120)); }
+      const doc = document.documentElement;
+      const send = document.querySelector('#sendBtn, .send')?.getBoundingClientRect();
+      const box = document.querySelector('#input')?.getBoundingClientRect();
+      return {
+        overflow: doc.scrollWidth - doc.clientWidth,
+        sendIn: send ? send.right <= innerWidth + 1 && send.bottom <= innerHeight + 2 && send.left >= -1 : false,
+        inputIn: box ? box.right <= innerWidth + 1 : false,
+      };
+    })()`);
+    check(metrics.overflow <= 1, `${label} 委员页没有横向溢出`, `溢出 ${metrics.overflow}px`);
+    check(metrics.sendIn, `${label} 发送键在屏幕内`, JSON.stringify(metrics));
+    check(metrics.inputIn, `${label} 输入框在屏幕内`, JSON.stringify(metrics));
+    if (width <= 375) {
+      // 侧栏抽屉与模态窗口
+      const drawer = await page.evaluate(`(async () => {
+        document.querySelector('.menu-btn, #menuBtn, [title="会话列表"]')?.click();
+        await new Promise((r) => setTimeout(r, 200));
+        const side = document.querySelector('#side');
+        const open = side ? side.classList.contains('drawer') || getComputedStyle(side).display !== 'none' : false;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+        await new Promise((r) => setTimeout(r, 200));
+        return { open, closed: side ? !side.classList.contains('drawer') : true };
+      })()`);
+      check(drawer.open === true && drawer.closed === true, `${label} 侧栏能开、Esc 能关`, JSON.stringify(drawer));
+      const modal = await page.evaluate(`(async () => { try {
+        const mask = document.createElement('div');
+        mask.className = 'modal';
+        mask.id = 'uxModal';
+        // 真实弹窗不会自己设高度：内容长，靠 .modal-box 的 max-height + overflow 滚
+        mask.innerHTML = '<div class="modal-box form"><p style="height:1600px">高内容</p></div>';
+        document.body.append(mask);
+        await new Promise((r) => setTimeout(r, 100));
+        const node = document.getElementById('uxModal');
+        const sheet = node.querySelector('.modal-box');
+        const style = getComputedStyle(sheet);
+        sheet.scrollTop = 400; // 真滚一下：能滚出内容才算可滚动
+        const scrolled = sheet.scrollTop > 0;
+        const fits = sheet.getBoundingClientRect().height <= innerHeight + 1;
+        const scrollable = scrolled && fits && (style.overflowY === 'auto' || style.overflowY === 'scroll');
+        const out = { scrollable, scrolled, fits, height: Math.round(sheet.getBoundingClientRect().height), win: innerHeight };
+        node.remove();
+        return out;
+      } catch (error) { return { scrollable: false, error: String(error && error.message) }; } })()`);
+      check(modal.scrollable === true, `${label} 模态窗口内容过长时可滚动`, JSON.stringify(modal));
+    }
+    await page.send('Emulation.clearDeviceMetricsOverride');
+    await page.close();
+  }
+} catch (error) {
+  console.error(`交互回归失败：${error.message}`);
+  failed += 1;
+} finally {
+  if (browser) await browser.close().catch(() => {});
+  panel.kill();
+  proxy.close();
+  model.close();
+  // 复原：删掉本次建的委员（含它的会话与工作区）与上传的附件
+  await fsp.rm(path.join(REPO_ROOT, 'data', 'members', member.id), { recursive: true, force: true }).catch(() => {});
+  if (modelsBackup === null) await fsp.rm(modelsFile, { force: true }).catch(() => {});
+  else await fsp.writeFile(modelsFile, modelsBackup, 'utf8').catch(() => {});
+}
+if (failed) process.exitCode = 1;

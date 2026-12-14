@@ -372,6 +372,10 @@ export function memberSummary(member) {
     workspaces: Array.isArray(member.workspaces) ? member.workspaces : [],
     writeRoot: member.writeRoot,
     writeRoots: (member.writeRoots ?? [member.writeRoot]).filter(Boolean),
+    // 写根不在了（被删/被移走）要让人一眼看到：否则第一次发消息只会得到一句 ENOENT。
+    writeRootExists: (() => {
+      try { return fs.existsSync(member.writeRoot); } catch { return false; }
+    })(),
     model: member.model,
     mcp: member.mcp,
     sessionCount: member.sessions.length,

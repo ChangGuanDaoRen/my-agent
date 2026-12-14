@@ -62,7 +62,9 @@ function renderFeed() {
     return;
   }
   for (const session of recent) {
-    const row = document.createElement('div');
+    // 整条就是一个动作：用 button，天生可 Tab、Enter/Space 都能触发，也有焦点框。
+    const row = document.createElement('button');
+    row.type = 'button';
     row.className = 'feed-item';
     const who = document.createElement('div');
     who.className = 'who';
@@ -76,7 +78,7 @@ function renderFeed() {
     else if (session.unread) { stampNode.textContent = '未读'; stampNode.classList.add('unread'); }
     else stampNode.textContent = when2(session.updatedAt ?? session.createdAt);
     row.append(who, what, stampNode);
-    row.onclick = () => { if (hasSelection()) return; location.href = `/member/${session.memberId}?session=${session.id}`; };
+    row.addEventListener('click', (event) => { if (hasSelection()) { event.preventDefault(); return; } location.href = `/member/${session.memberId}?session=${session.id}`; });
     box.append(row);
   }
 }
@@ -105,7 +107,8 @@ function renderMembers() {
   const box = $('members');
   box.innerHTML = '';
   for (const member of state.members) box.appendChild(memberCard(member));
-  const add = document.createElement('div');
+  const add = document.createElement('button');
+  add.type = 'button';
   add.className = 'member-card new-card';
   add.textContent = '＋ 新建委员';
   add.onclick = openCreate;
@@ -113,8 +116,11 @@ function renderMembers() {
 }
 
 function memberCard(member) {
-  const card = document.createElement('div');
+  // 用 <a>：整张卡片就是一个入口，Enter 打开、Tab 可达、能右键「在新标签打开」；
+  // 想复制里面的文字时，点和拖选都不会跳页（下面拦一下）。
+  const card = document.createElement('a');
   card.className = 'member-card';
+  card.href = `/member/${member.id}`;
   card.innerHTML = `
     <div class="top"><span class="status ${member.status}"><span class="d"></span>${member.status === 'running' ? '运行中' : '空闲'}</span><span class="badge ${member.kind}">${member.kind === 'central' ? '中央' : '特派'}</span></div>
     <div class="name">${h(member.name)}</div>
@@ -125,12 +131,14 @@ function memberCard(member) {
       <div class="row"><span>最近</span><span>${member.lastActiveAt ? when(member.lastActiveAt) : '—'}</span></div>
     </div>
 `;
-  card.onclick = (event) => {
+  card.addEventListener('click', (event) => {
     if (event.target.closest('button')) return;
     // 选中文字（要复制）时别跳页
-    if (hasSelection()) return;
+    if (hasSelection()) { event.preventDefault(); return; }
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return; // 交给浏览器按原生链接处理
+    event.preventDefault();
     location.href = `/member/${member.id}`;
-  };
+  });
   // 整张卡片就是入口，不再额外放「进入」按钮
   return card;
 }
@@ -184,7 +192,8 @@ function renderSearch(hits, query) {
     return;
   }
   for (const hit of hits) {
-    const row = document.createElement('div');
+    const row = document.createElement('button');
+    row.type = 'button';
     row.className = 'search-hit';
     const title = document.createElement('div');
     title.className = 't';
@@ -195,7 +204,10 @@ function renderSearch(hits, query) {
     const stamp = hit.createdAt ? `${when2(hit.createdAt)} · ` : '';
     snippet.textContent = `${stamp}${hit.snippet || '（正文没有可显示的片段）'}`;
     row.append(title, snippet);
-    row.onclick = () => { if (hasSelection()) return; location.href = `/member/${hit.memberId}?session=${hit.sessionId}`; };
+    row.addEventListener('click', (event) => {
+      if (hasSelection()) { event.preventDefault(); return; }
+      location.href = `/member/${hit.memberId}?session=${hit.sessionId}`;
+    });
     searchHits.append(row);
   }
   searchHits.classList.remove('hidden');
@@ -227,6 +239,30 @@ if (searchInput) {
   });
 }
 
+/**
+ * 首次使用最常见的拦路问题：一个模型提供方都没配。
+ * 以前这里什么都不说，人能建委员、能发消息，然后收到一句 provider 报错。
+ */
+function renderSetupWarning() {
+  const host = document.querySelector('.overview');
+  if (!host) return;
+  const providers = state?.models?.providers ?? {};
+  const empty = Object.keys(providers).length === 0;
+  let bar = document.getElementById('setupWarn');
+  if (!empty) { bar?.remove(); return; }
+  if (bar) return;
+  bar = document.createElement('div');
+  bar.className = 'setup-warn';
+  bar.id = 'setupWarn';
+  const text = document.createElement('span');
+  text.textContent = '还没有配置模型提供方：现在新建的委员会发不出消息。先加一个 provider（baseURL + 模型名），再回来。';
+  const link = document.createElement('a');
+  link.href = '/settings';
+  link.textContent = '去设置页配置 →';
+  bar.append(text, link);
+  host.querySelector('.stats')?.before(bar);
+}
+
 function openCreate() {
   $('mName').value = '';
   $('mTagline').value = '';
@@ -235,6 +271,13 @@ function openCreate() {
   $('mWorkspaceRow').style.display = 'none';
   fillModelOptions('');
   $('modal').classList.remove('hidden');
+  const noProviders = Object.keys(state?.models?.providers ?? {}).length === 0;
+  const note = $('mModelNote');
+  if (note) {
+    note.hidden = !noProviders;
+    note.textContent = noProviders ? '还没有配置模型提供方：可以先建委员，但要发消息之前得去设置页加一个 provider。' : '';
+  }
+  $('mCreate').disabled = false;
   $('mName').focus();
 }
 
@@ -243,6 +286,13 @@ function fillModelOptions(preferred) {
   const select = $('mModel');
   select.innerHTML = '';
   const providers = state?.models?.providers ?? {};
+  if (Object.keys(providers).length === 0) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = '（还没有配置模型提供方）';
+    select.append(option);
+    return;
+  }
   for (const [key, provider] of Object.entries(providers)) {
     const group = document.createElement('optgroup');
     group.label = provider.displayName || key;
@@ -260,7 +310,11 @@ function fillModelOptions(preferred) {
 }
 
 $('mKind').onchange = () => { $('mWorkspaceRow').style.display = $('mKind').value === 'dispatched' ? 'block' : 'none'; };
-$('mCancel').onclick = () => $('modal').classList.add('hidden');
+$('mCancel').onclick = () => {
+  const typed = `${$('mName').value}${$('mTagline').value}${$('mWorkspace').value}`.trim() !== '';
+  if (typed && !confirm('新建委员的表单还没提交，关掉就没了。确定关闭？')) return;
+  $('modal').classList.add('hidden');
+};
 $('newMember').onclick = openCreate;
 $('refresh').onclick = () => load().catch((error) => toast(`刷新失败: ${error.message}`));
 let creating = false;
@@ -300,14 +354,20 @@ $('mCreate').onclick = async () => {
   }
 };
 
-load().catch((error) => { $('stats').innerHTML = `<div class="empty">加载失败: ${h(error.message)}</div>`; });
+load()
+  .then(() => renderSetupWarning())
+  .catch((error) => { $('stats').innerHTML = `<div class="empty">加载失败: ${h(error.message)}</div>`; });
 // 新建委员的键盘出口：Esc 关窗（正在创建时不许关，不然会以为没建上又点一遍），
 // 名字框里回车直接创建。以前只能拿鼠标去点。
 document.addEventListener('keydown', (event) => {
   if ($('modal').classList.contains('hidden')) return;
   if (event.key === 'Escape') {
     event.preventDefault();
-    if (!creating) $('modal').classList.add('hidden');
+    if (creating) return;
+    // 已经填了东西就别默默关掉：新建委员的表单不长，但重填一遍也烦
+    const typed = `${$('mName').value}${$('mTagline').value}${$('mWorkspace').value}`.trim() !== '';
+    if (typed && !confirm('新建委员的表单还没提交，关掉就没了。确定关闭？')) return;
+    $('modal').classList.add('hidden');
   } else if (event.key === 'Enter' && event.target === $('mName')) {
     event.preventDefault();
     $('mCreate').click();

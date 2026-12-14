@@ -491,6 +491,8 @@ export async function openPage(browser, url, { timeoutMs = 20000, httpTimeoutMs 
 
     return {
       url,
+      /** 直接发一个 CDP 命令（Emulation.setDeviceMetricsOverride 这类没有便捷封装的方法用它）。 */
+      send: (method, params = {}) => call(method, params),
       /** 还没完成的 CDP 请求数（诊断与测试用；正常应当是 0） */
       pendingCount: () => pending.size,
       async evaluate(expression, { awaitPromise = true, timeoutMs: evalTimeout = 15000 } = {}) {

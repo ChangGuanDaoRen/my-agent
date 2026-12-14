@@ -318,7 +318,21 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 }
 
 server.on('error', (error) => {
-  console.error(`[server] 监听失败：${error.message}`);
+  // 启动失败要说清「怎么办」，不能只丢一个 EADDRINUSE：
+  // 面板最常见的启动失败就是「已经开着一个」，人看到英文错误码只会以为坏了。
+  const port = Number(process.env.MY_AGENT_PANEL_PORT || 8788);
+  if (error.code === 'EADDRINUSE') {
+    console.error(`[server] 端口 ${port} 已被占用：很可能本面板已经在运行了。`);
+    console.error(`  · 直接打开 http://127.0.0.1:${port} 就能用（不用再启动第二个）`);
+    console.error(`  · 想开第二个就换端口：MY_AGENT_PANEL_PORT=8790 node server.mjs`);
+  } else if (error.code === 'EACCES') {
+    console.error(`[server] 没有权限监听端口 ${port}（1024 以下的端口需要管理员）。`);
+    console.error('  · 换一个高位端口：MY_AGENT_PANEL_PORT=8788 node server.mjs');
+  } else {
+    console.error(`[server] 监听失败：${error.message}`);
+    console.error('  · 先确认端口没被别的程序占用；换端口用 MY_AGENT_PANEL_PORT=<数字>');
+  }
+  console.error(`  · 原始错误：${error.code ?? ''} ${error.message}`.trim());
   process.exit(1);
 });
 

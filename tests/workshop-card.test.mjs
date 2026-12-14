@@ -107,14 +107,15 @@ test('面板链接：按工作区挑 URL；没配的工作区宁缺勿错链；�
   assert.equal(workshopRunUrl('r', 'p', 'C:/w/alpha', {}), '');
 });
 
-test('状态文案：等待/运行中/正在取消/已取消/中断各说各的', async () => {
+test('状态文案：等待/运行中/正在停止/已取消/已中断各说各的', async () => {
   const { workshopStatusText } = await import('../public/assets/workshop-card.js');
-  assert.equal(workshopStatusText('pending'), '待跑');
+  // 与 my-workshop 面板同一套词（2026-12-14 统一）：已完成 / 等待执行 / 正在停止 / 已中断
+  assert.equal(workshopStatusText('pending'), '等待执行');
   assert.equal(workshopStatusText('running'), '运行中');
-  assert.equal(workshopStatusText('cancelling'), '正在取消');
+  assert.equal(workshopStatusText('cancelling'), '正在停止');
   assert.equal(workshopStatusText('cancelled'), '已取消');
-  assert.equal(workshopStatusText('abandoned'), '中断');
-  assert.equal(workshopStatusText('succeeded'), '成功');
+  assert.equal(workshopStatusText('abandoned'), '已中断');
+  assert.equal(workshopStatusText('succeeded'), '已完成');
   assert.equal(workshopStatusText('failed'), '失败');
   // 不能把「等待中」说成「运行中」
   assert.notEqual(workshopStatusText('pending'), workshopStatusText('running'));

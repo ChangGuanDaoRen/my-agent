@@ -482,8 +482,8 @@ button, input, select, textarea { font: inherit; }
 .think-body {
   margin: 2px 0 8px 18px;
   padding: 2px 0 2px 12px;
-  /* 默认展开三行：3×21px 正文 + 上下 2px 内边距 = 67px，再多就在框里滚。 */
-  max-height: 67px;
+  /* 展开后给足空间读推理（默认是收起的，见 thinkRow）；再长在框里滚。 */
+  max-height: 280px;
   overflow-y: auto;
   scrollbar-gutter: stable;
   border-left: 2px solid var(--hair-2);
@@ -1061,3 +1061,43 @@ button, input, select, textarea { font: inherit; }
     scroll-behavior: auto !important;
   }
 }
+
+/* 执行过程：默认折成一行摘要（「执行过程 · 4 个步骤 · 6.2s」），点开才是工具细节 */
+.proc-wrap { display: flex; flex-direction: column; gap: 2px; margin: 2px 0 8px; }
+.proc > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 2px;
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+  list-style: none;
+}
+.proc > summary::-webkit-details-marker { display: none; }
+.proc > summary .caret { flex: none; width: 10px; color: var(--ink-4); font-size: 10px; line-height: 1; transition: transform 120ms ease; }
+.proc > summary .name { color: var(--ink-2); }
+.proc > summary .arg { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.proc[open] > summary .caret { transform: rotate(90deg); }
+.proc > .steps { margin-left: 2px; }
+
+/* 正文下面的产物入口：一行小 chips，点一下复制路径 */
+.a-files { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin: 4px 0 2px; }
+.a-files .k { color: var(--ink-3); font-size: 11px; }
+.file-chip {
+  max-width: min(100%, 460px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border: 0.5px solid var(--hair-2);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--ink-2);
+  font-family: var(--uifont, ui-monospace, monospace);
+  font-size: 11px;
+  cursor: pointer;
+}
+.file-chip:hover { background: var(--hover); }
+.file-chip:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
