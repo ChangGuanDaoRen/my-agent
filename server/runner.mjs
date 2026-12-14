@@ -159,12 +159,19 @@ function finishTurn(member, session, text, answer, error, steps, emit, ok, attac
 
 function spawnHost(member) {
   const cwd = member.cwd ?? member.workspace;
-  const child = spawn(process.execPath, [path.join(ROOT, 'kernel', 'main.mjs'), '--serve'], {
-    cwd,
-    env: memberEnv(member),
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
+  let child;
+  try {
+    child = spawn(process.execPath, [path.join(ROOT, 'kernel', 'main.mjs'), '--serve'], {
+      cwd,
+      env: memberEnv(member),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (error) {
+    // spawn 也可能同步抛（cwd 不存在、参数非法）：包一层带上下文的错误，
+    // 否则调用方只看到一句 ENOENT，不知道是哪个目录/哪个进程起的。
+    throw new Error(`HOST_SPAWN_FAILED:cwd=${cwd} ${error?.code ?? ''} ${error?.message ?? error}`.trim());
+  }
 
   const host = {
     memberId: member.id,
@@ -247,11 +254,16 @@ function spawnOnce(member, session, text, mode = '') {
   const args = [path.join(ROOT, 'kernel', 'main.mjs'), '--json'];
   if (mode === 'plan') args.push('--mode', 'plan');
   args.push(text);
-  const child = spawn(process.execPath, args, {
-    cwd,
-    env: { ...memberEnv(member), MY_AGENT_SESSION_ID: session.id },
-    windowsHide: true,
-  });
+  let child;
+  try {
+    child = spawn(process.execPath, args, {
+      cwd,
+      env: { ...memberEnv(member), MY_AGENT_SESSION_ID: session.id },
+      windowsHide: true,
+    });
+  } catch (error) {
+    throw new Error(`TURN_SPAWN_FAILED:cwd=${cwd} ${error?.code ?? ''} ${error?.message ?? error}`.trim());
+  }
   children.set(`${member.id}/${session.id}`, child);
   return child;
 }
@@ -264,7 +276,18 @@ export function runTurn(member, session, text, options = {}) {
   running.add(key);
   beginTurn(member, session, text, attachments);
 
-  const child = spawnOnce(member, session, text, mode);
+  let child;
+  try {
+    child = spawnOnce(member, session, text, mode);
+  } catch (error) {
+    // 起不来也要收尾：否则这个会话会永久显示「正在跑」，面板再发消息全被拒。
+    running.delete(key);
+    children.delete(key);
+    appendTranscript(member.id, session.id, { role: 'assistant', text: '', error: friendlyError(String(error?.message ?? error)) });
+    saveTurnState(member, session);
+    poke('state', { memberId: member.id, sessionId: session.id });
+    return { ok: false, answer: '', error: friendlyError(String(error?.message ?? error)) };
+  }
   let buffered = '';
   let stderr = '';
   let finalText = '';
@@ -329,8 +352,12 @@ function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode 
   try {
     child = spawnOnce(member, session, text, mode);
   } catch (error) {
+    // 回退路径也起不来：释放 running 并交回一轮失败（而不是抛出去让调用方悬着）
     running.delete(key);
-    throw error;
+    children.delete(key);
+    return Promise.resolve(finishTurn(
+      member, session, text, '', String(error?.message ?? error), [], emit, false, attachments,
+    ));
   }
   let buffered = '';
   let stderr = '';
@@ -461,6 +488,8 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
             hosts.delete(member.id);
             try { host.child.kill(); } catch {}
           }, IDLE_MS);
+          // 空闲回收定时器不该把进程钉住：CLI / 测试 / 一次性脚本跑完就该能退
+          host.idleTimer.unref?.();
         }
         const finalEvent = events.find((event) => event.type === 'final');
         const ok = finalEvent ? finalEvent.reason?.kind !== 'error' && finalEvent.reason?.kind !== 'stopped' : false;
@@ -489,6 +518,10 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
   });
 }
 
+// 只给测试用：把三张表暴露出来，好在不启动真内核的情况下断言「停谁、状态怎么报」。
+// 生产代码不读取它，也不会写它；正常运行时它与 hosts/children/running 是同一份对象。
+export const _testState = { hosts, children, running };
+
 /** 这个会话此刻有没有一轮在跑（面板据此决定消息是追加还是直接发）。 */
 export function isRunning(memberId, sessionId) {
   return running.has(`${memberId}/${sessionId}`);
@@ -508,7 +541,12 @@ export function resolveStop({ pendingSessionIds = [], hasOnceChild = false, sess
   return { action: 'none' };
 }
 
-export function stopSession(memberId, sessionId) {
+export function stopSession(memberId, sessionId, options = {}) {
+  // 返回里同时保留老的 stopped 布尔，并补上新字段：
+  //   state: none / requested（请求已发出）/ terminating（进程正在退出）/ stopped（已确认停下）/ failed
+  //   requested：停止请求是否真的送到了目标（stdin 写失败就是 false）
+  //   confirmed：是否已确认停下（默认不等待，confirmMs>0 时会有界等一小会儿）
+  // 兼容性：stopped=true 仍然表示「我们这边已经把该做的做了」，老调用方不用改。
   const host = hosts.get(memberId);
   const pendingSessionIds = host && host.pending.size > 0
     ? [...host.pending.values()].map((waiter) => waiter.sessionId)
@@ -518,19 +556,81 @@ export function stopSession(memberId, sessionId) {
     hasOnceChild: children.has(`${memberId}/${sessionId}`),
     sessionId,
   });
+
   if (decision.action === 'signal-host') {
-    // 按会话停，不盲停“最后一个”：否则两个会话同时跑会停错人
+    // 按会话停，不盲停「最后一个」：否则两个会话同时跑会停错人
     const hit = [...host.pending.entries()].find(([, waiter]) => waiter.sessionId === sessionId);
-    if (hit) {
-      const [id] = hit;
-      try { host.child.stdin.write(`${JSON.stringify({ id, sessionId, action: 'stop' })}\n`); } catch {}
-      return { stopped: true };
+    if (!hit) return { stopped: false, state: 'none', requested: false, confirmed: false };
+    const [id, waiter] = hit;
+    try {
+      host.child.stdin.write(`${JSON.stringify({ id, sessionId, action: 'stop' })}\n`);
+    } catch (error) {
+      // 写不进去（stdin 已销毁 / 管道断开）＝请求根本没送到，不能报 stopped
+      return {
+        stopped: false,
+        state: 'failed',
+        requested: false,
+        confirmed: false,
+        error: `STOP_SIGNAL_FAILED:${error?.code ?? ''} ${error?.message ?? error}`.trim(),
+      };
     }
-    return { stopped: false };
+    waiter.stopRequestedAt = Date.now();
+    return confirmStop({ memberId, sessionId, host, waiter, state: 'requested', options });
   }
+
   if (decision.action === 'kill-once') {
-    try { children.get(`${memberId}/${sessionId}`)?.kill(); } catch {}
-    return { stopped: true };
+    const child = children.get(`${memberId}/${sessionId}`);
+    try {
+      child?.kill();
+    } catch (error) {
+      return {
+        stopped: false,
+        state: 'failed',
+        requested: false,
+        confirmed: false,
+        error: `STOP_KILL_FAILED:${error?.code ?? ''} ${error?.message ?? error}`.trim(),
+      };
+    }
+    return confirmStop({ memberId, sessionId, child, state: 'terminating', options });
   }
-  return { stopped: false };
+
+  return { stopped: false, state: 'none', requested: false, confirmed: false };
+}
+
+/**
+ * 「请求已发出」不等于「已经停下」。默认立刻返回 requested/terminating；
+ * 调用方给了 confirmMs 时，有界地等一小会儿再如实报告是 stopped 还是还没停。
+ * 注意：等不到不是错误——内核可能正卡在一个长工具调用里，状态如实写 terminating 即可。
+ */
+function confirmStop({ memberId, sessionId, host, child, waiter, state, options }) {
+  const confirmMs = Number.isFinite(options?.confirmMs) ? Math.max(0, options.confirmMs) : 0;
+  const stillRunning = () => running.has(`${memberId}/${sessionId}`);
+  if (confirmMs === 0) {
+    return { stopped: true, state, requested: true, confirmed: false };
+  }
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const done = !stillRunning();
+      if (done) {
+        clearInterval(timer);
+        resolve({ stopped: true, state: 'stopped', requested: true, confirmed: true });
+        return;
+      }
+      if (Date.now() - started >= confirmMs) {
+        clearInterval(timer);
+        resolve({ stopped: true, state, requested: true, confirmed: false });
+      }
+    }, 40);
+    timer.unref?.();
+    // 进程提前退出也立刻收尾（一次性进程被杀 / 常驻进程崩了）
+    child?.once?.('exit', () => {
+      clearInterval(timer);
+      resolve({ stopped: true, state: 'stopped', requested: true, confirmed: true });
+    });
+    if (state === 'requested' && !waiter) {
+      clearInterval(timer);
+      resolve({ stopped: false, state: 'none', requested: false, confirmed: false });
+    }
+  });
 }

@@ -1,5 +1,13 @@
-// 极简 CDP 客户端：无第三方依赖，只够跑界面冒烟（起无头 Edge、开页、轮询选择器、取文本）。
+// 极简 CDP 客户端：无第三方依赖，只够跑界面冒烟（起无头 Edge、开页、导航、求值、关页）。
 // Node 26 自带 fetch 与 WebSocket。
+//
+// 这一版重点修的是「进程与请求的生命周期」：
+//   - 端口不再由我们先 bind 再放掉（那是 TOCTOU）：交给浏览器自己分配，读它写的
+//     DevToolsActivePort 文件拿真实端口；
+//   - 浏览器启动失败 / 启动即退出 / 超时，都要立刻失败并清理临时 profile，不留垃圾目录；
+//   - 关闭时要等进程真的退出再删 profile，删不掉要给出诊断，不能静默吞掉；
+//   - 每个 CDP 请求有自己的超时与清理，WebSocket 关闭/出错时把所有 pending 一次性拒绝，
+//     请求只可能完成一次，不会永远挂着。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import net from 'node:net';
@@ -55,95 +63,317 @@ async function resolveBrowser() {
   return null;
 }
 
+/** 等进程退出（有上限）；退不掉再强杀一次并如实报告。 */
+async function stopChild(child, { timeoutMs = 4000 } = {}) {
+  if (!child || child.exitCode !== null) return { exited: true, code: child?.exitCode ?? null, signal: null, forced: false };
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ exited: true, code, signal })));
+  try { child.kill(); } catch { /* 可能已经退出 */ }
+  const first = await Promise.race([exited, sleep(timeoutMs).then(() => null)]);
+  if (first) return { ...first, forced: false };
+  try { child.kill('SIGKILL'); } catch { /* 忽略 */ }
+  const second = await Promise.race([exited, sleep(2000).then(() => null)]);
+  if (second) return { ...second, forced: true };
+  return { exited: false, code: child.exitCode, signal: null, forced: true };
+}
+
+/** 删临时 profile：Windows 上刚退出的进程可能还占着句柄，所以要重试几次。 */
+async function removeProfile(profile, { attempts = 6, baseDelayMs = 120 } = {}) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await fs.rm(profile, { recursive: true, force: true, maxRetries: 2 });
+      return { ok: true };
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts) break;
+      await sleep(baseDelayMs * attempt);
+    }
+  }
+  return { ok: false, error: `${lastError?.code ?? ''} ${lastError?.message ?? lastError}`.trim() };
+}
+
+/**
+ * 起一个无头浏览器。
+ * 返回 { port, executable, profile, start, close(), diagnostics() }。
+ * close() 幂等：等进程退出 → 删 profile → 删不掉就在 diagnostics 里留原因并 console.warn。
+ */
 export async function launchBrowser({ timeoutMs = 20000 } = {}) {
   const executable = await resolveBrowser();
   if (executable === null) {
     throw new Error(`找不到可用浏览器（试过：${CANDIDATES.join('、')}）；用 MY_UI_EDGE 指定路径`);
   }
-  const port = await freePort();
+
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'my-ui-profile-'));
-  const child = spawn(executable, [
-    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    '--disable-extensions', '--mute-audio',
-    // 容器 / CI 里常以 root 跑，不加这两个 Chrome 直接退；桌面上加也无害
-    ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
-    `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
-  const started = Date.now();
-  for (;;) {
-    if (Date.now() - started > timeoutMs) {
-      child.kill();
-      throw new Error(`无头浏览器没起来（${executable}：CDP 端口 ${port} 无响应）`);
+  const notes = [];
+  let child = null;
+  let spawnError = null;
+  try {
+    child = spawn(executable, [
+      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+      '--disable-extensions', '--mute-audio',
+      // 容器 / CI 里常以 root 跑，不加这两个 Chrome 直接退；桌面上加也无害
+      ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+      // 端口交给浏览器分配：先 bind 再放掉会有 TOCTOU 窗口，别的进程可能正好抢走。
+      '--remote-debugging-port=0',
+      `--user-data-dir=${profile}`, 'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+
+    // spawn 失败（ENOENT / EACCES / ENOEXEC）是异步事件；不接住会变成未捕获异常把整个进程带走。
+    child.once('error', (error) => { spawnError = error; });
+    const exitInfo = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+
+    const portFile = path.join(profile, 'DevToolsActivePort');
+    const deadline = Date.now() + timeoutMs;
+    let port = null;
+    for (;;) {
+      if (spawnError) {
+        throw new Error(`浏览器启动失败（${executable}）：${spawnError.code ?? ''} ${spawnError.message}`.trim());
+      }
+      const exited = await Promise.race([exitInfo, sleep(100).then(() => null)]);
+      if (exited) {
+        throw new Error(`浏览器启动即退出（${executable}，code=${exited.code} signal=${exited.signal}）`);
+      }
+      try {
+        const text = await fs.readFile(portFile, 'utf8');
+        const first = text.split('\n')[0].trim();
+        if (/^\d+$/.test(first) && Number(first) > 0) { port = Number(first); break; }
+      } catch { /* 还没写出来 */ }
+      if (Date.now() > deadline) {
+        throw new Error(`浏览器没在 ${timeoutMs}ms 内报出 CDP 端口（${executable}；profile=${profile}）`);
+      }
     }
+
+    // 端口有了再探一次 /json/version：这一步失败说明浏览器活着但调试口不通
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/version`);
-      if (response.ok) {
-        const info = await response.json();
-        return {
-          port,
-          start: Date.now(),
-          close: async () => {
-            try { child.kill(); } catch { /* 已退出 */ }
-            await sleep(200);
-            await fs.rm(profile, { recursive: true, force: true }).catch(() => {});
-          },
-        };
-      }
-    } catch { /* 还没起来 */ }
-    await sleep(100);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      throw new Error(`CDP 端口 ${port} 不通：${error?.message ?? error}`);
+    }
+
+    let closing = null;
+    const browser = {
+      port,
+      executable,
+      profile,
+      start: Date.now(),
+      diagnostics: () => ({ executable, profile, pid: child.pid, notes: [...notes] }),
+      close: () => {
+        if (closing) return closing;
+        closing = (async () => {
+          const stopped = await stopChild(child);
+          if (!stopped.exited) {
+            notes.push(`浏览器进程 ${child.pid} 没能在超时内退出`);
+            console.warn(`[cdp] 浏览器进程 ${child.pid} 没能退出（可能存在残留进程）`);
+          } else if (stopped.forced) {
+            notes.push(`浏览器进程 ${child.pid} 需要强杀才退出`);
+          }
+          const removed = await removeProfile(profile);
+          if (!removed.ok) {
+            notes.push(`临时 profile 删除失败：${removed.error}`);
+            console.warn(`[cdp] 临时 profile 删除失败（${profile}）：${removed.error}`);
+          }
+          return { closed: true, profileRemoved: removed.ok, notes: [...notes] };
+        })();
+        return closing;
+      },
+    };
+    return browser;
+  } catch (caught) {
+    // spawn 也可能**同步**抛错（Windows 上给一个不是有效 PE 的文件就报 'spawn UNKNOWN'），
+    // 那种错误里没有路径信息，直接透出去只会看到一句「spawn UNKNOWN」，查不到是哪个程序。
+    const error = caught && /^spawn\b/.test(String(caught.message))
+      ? new Error(`浏览器启动失败（${executable}）：${caught.code ?? ''} ${caught.message}`.trim())
+      : caught;
+    // 启动失败：先把进程收掉，再清 profile；清不掉就把原因带在错误消息里（不静默）
+    const stopped = await stopChild(child);
+    if (!stopped.exited) error.message += `；且浏览器进程（pid=${child?.pid}）未能退出`;
+    const removed = await removeProfile(profile);
+    if (!removed.ok) {
+      error.message += `；临时 profile 未能删除（${profile}）：${removed.error}`;
+    }
+    throw error;
   }
 }
 
-/** 开一个页签并导航到 url，返回可反复求值的会话（同一页，不重开）。 */
+/** 关掉一个页签（best effort，失败不抛）。 */
+async function closeTarget(browser, targetId) {
+  try {
+    await fetch(`http://127.0.0.1:${browser.port}/json/close/${targetId}`);
+  } catch { /* 浏览器可能已经没了 */ }
+}
+
+function normalizeUrl(raw) {
+  try {
+    const url = new URL(raw);
+    url.hash = '';
+    return url.href.replace(/\/$/, '');
+  } catch {
+    return String(raw ?? '');
+  }
+}
+
+/**
+ * 开一个页签并导航到 url，返回可反复求值的会话（同一页，不重开）。
+ *
+ * 请求生命周期：每个请求都有自己的超时定时器，结束时（成功/失败/超时）从 pending 里删掉并清定时器；
+ * WebSocket 关闭或出错时，把所有还没完成的请求一次性拒绝。请求只可能落定一次。
+ */
 export async function openPage(browser, url, { timeoutMs = 20000 } = {}) {
   const target = await fetch(`http://127.0.0.1:${browser.port}/json/new`, { method: 'PUT' }).then((r) => r.json());
   if (!target?.webSocketDebuggerUrl) throw new Error(`开页失败：${JSON.stringify(target).slice(0, 200)}`);
+
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   const pending = new Map();
   let nextId = 1;
-  const call = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = nextId++;
-    pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params }));
+  let wsClosed = false;
+  let pageClosed = false;
+  const committedUrls = [];
+  let loadEvents = 0;
+
+  const failAll = (message) => {
+    for (const [, entry] of pending) entry.settle(new Error(message));
+    pending.clear();
+  };
+
+  const call = (method, params = {}, callTimeoutMs = 15000) => new Promise((resolve, reject) => {
+    if (wsClosed || pageClosed) {
+      reject(new Error(`CDP_CLOSED:${method}`));
+      return;
+    }
+    const id = nextId;
+    nextId += 1;
+    let settled = false;
+    const entry = {
+      timer: null,
+      settle: (error, value) => {
+        if (settled) return;
+        settled = true;
+        if (entry.timer) clearTimeout(entry.timer);
+        pending.delete(id);
+        if (error) reject(error);
+        else resolve(value);
+      },
+    };
+    if (callTimeoutMs > 0) {
+      entry.timer = setTimeout(() => {
+        entry.settle(new Error(`CDP_TIMEOUT:${method}:${callTimeoutMs}ms`));
+      }, callTimeoutMs);
+      entry.timer.unref?.();
+    }
+    pending.set(id, entry);
+    try {
+      ws.send(JSON.stringify({ id, method, params }));
+    } catch (error) {
+      entry.settle(error);
+    }
   });
-  await new Promise((resolve, reject) => {
-    ws.onopen = resolve;
-    ws.onerror = () => reject(new Error('CDP 连接失败'));
-  });
+
+  // 事件（没有 id 的帧）单独处理：导航完成判断要用它们
+  const onEvent = (data) => {
+    if (data.method === 'Page.loadEventFired') loadEvents += 1;
+    if (data.method === 'Page.frameNavigated' && data.params?.frame?.parentId === undefined) {
+      const frameUrl = data.params?.frame?.url;
+      if (typeof frameUrl === 'string' && frameUrl !== '') committedUrls.push(frameUrl);
+    }
+  };
+
   ws.onmessage = (message) => {
     let data = null;
     try { data = JSON.parse(String(message.data)); } catch { return; }
+    if (data?.id === undefined || data?.id === null) { onEvent(data); return; }
     const entry = pending.get(data.id);
     if (!entry) return;
-    pending.delete(data.id);
-    if (data.error) entry.reject(new Error(`CDP 错误：${data.error.message ?? JSON.stringify(data.error)}`));
-    else if (data.result?.exceptionDetails) entry.reject(new Error(`页面脚本异常：${data.result.exceptionDetails.text ?? 'unknown'}`));
-    else entry.resolve(data.result);
+    if (data.error) {
+      entry.settle(new Error(`CDP 错误：${data.error.message ?? JSON.stringify(data.error)}`));
+      return;
+    }
+    if (data.result?.exceptionDetails) {
+      const text = data.result.exceptionDetails.text
+        ?? data.result.exceptionDetails.exception?.description
+        ?? 'unknown';
+      entry.settle(new Error(`页面脚本异常：${text}`));
+      return;
+    }
+    entry.settle(null, data.result);
   };
-  const deadline = Date.now() + timeoutMs;
-  await call('Page.enable');
-  await call('Page.navigate', { url });
-  for (;;) {
-    if (Date.now() > deadline) throw new Error(`页面加载超时（${timeoutMs}ms）`);
-    try {
-      const ready = await call('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true });
-      if (ready?.result?.value === 'complete') break;
-    } catch { /* 导航重建上下文时会失败，等一会重试 */ }
-    await sleep(150);
+  ws.onerror = () => {
+    wsClosed = true;
+    failAll('CDP_WS_ERROR:连接出错，未完成的请求已全部取消');
+  };
+  ws.onclose = () => {
+    wsClosed = true;
+    failAll('CDP_CLOSED:连接已关闭，未完成的请求已全部取消');
+  };
+
+  const cleanup = async () => {
+    pageClosed = true;
+    failAll('CDP_CLOSED:页面已关闭');
+    try { ws.close(); } catch { /* 已经关了 */ }
+    await closeTarget(browser, target.id);
+  };
+
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('CDP 连接超时（WebSocket 未在 10s 内打开）')), 10_000);
+      timer.unref?.();
+      ws.onopen = () => { clearTimeout(timer); resolve(); };
+    });
+
+    await call('Page.enable', {}, 10_000);
+    const nav = await call('Page.navigate', { url }, 15_000);
+    if (nav?.errorText) throw new Error(`CDP_NAV_FAILED:${nav.errorText}（${url}）`);
+
+    // 导航完成：不能只看 document.readyState === 'complete'——旧页面本来就是 complete，
+    // 新导航还没提交时会立刻「完成」，然后对着旧页面求值。这里要求三件事同时成立：
+    //   1) 导航之后真的收到过 loadEventFired；
+    //   2) 当前 readyState 是 complete；
+    //   3) 当前 href 是本次请求的地址或某个已经提交的地址（重定向后就是后者）。
+    const expected = normalizeUrl(url);
+    const deadline = Date.now() + timeoutMs;
+    let last = null;
+    for (;;) {
+      if (wsClosed || pageClosed) throw new Error('CDP_CLOSED:等待页面加载时连接被关闭');
+      try {
+        const state = await call('Runtime.evaluate', {
+          expression: '({ href: location.href, readyState: document.readyState })',
+          returnByValue: true,
+        }, 5000);
+        last = state?.result?.value ?? null;
+      } catch (error) {
+        // 导航过程中执行上下文会被销毁，这是预期的，等下一轮
+        if (!/Execution context was destroyed|Cannot find context|CDP_TIMEOUT/.test(String(error.message))) throw error;
+      }
+      const href = typeof last?.href === 'string' ? normalizeUrl(last.href) : '';
+      const hrefOk = href !== '' && href !== 'about:blank'
+        && (href === expected || committedUrls.some((item) => normalizeUrl(item) === href));
+      if (loadEvents > 0 && last?.readyState === 'complete' && hrefOk) break;
+      if (Date.now() > deadline) {
+        throw new Error(`CDP_NAV_TIMEOUT:${url}（最后状态 href=${last?.href ?? '未知'} readyState=${last?.readyState ?? '未知'} load 事件 ${loadEvents} 次）`);
+      }
+      await sleep(120);
+    }
+
+    return {
+      url,
+      /** 还没完成的 CDP 请求数（诊断与测试用；正常应当是 0） */
+      pendingCount: () => pending.size,
+      async evaluate(expression, { awaitPromise = true, timeoutMs: evalTimeout = 15000 } = {}) {
+        const out = await call('Runtime.evaluate', {
+          expression, awaitPromise, returnByValue: true, userGesture: true,
+        }, evalTimeout);
+        return out?.result?.value;
+      },
+      async close() {
+        if (pageClosed) return;
+        await cleanup();
+      },
+    };
+  } catch (error) {
+    // 导航失败 / 超时：把这一页连同连接一起收掉，不留下半开的 WebSocket
+    await cleanup().catch(() => {});
+    throw error;
   }
-  return {
-    async evaluate(expression, { awaitPromise = true, timeoutMs: evalTimeout = 15000 } = {}) {
-      const out = await Promise.race([
-        call('Runtime.evaluate', { expression, awaitPromise, returnByValue: true, userGesture: true }),
-        sleep(evalTimeout).then(() => { throw new Error(`页面求值超时（${evalTimeout}ms）`); }),
-      ]);
-      return out?.result?.value;
-    },
-    async close() {
-      ws.close();
-      await fetch(`http://127.0.0.1:${browser.port}/json/close/${target.id}`).catch(() => {});
-    },
-  };
 }
 
 /** 一次性求值：开一个页、跑一段、关掉。 */
@@ -152,7 +382,7 @@ export async function evaluatePage(browser, url, expression, options = {}) {
   try {
     return await page.evaluate(expression, options);
   } finally {
-    await page.close();
+    await page.close().catch(() => {});
   }
 }
 
@@ -165,7 +395,7 @@ export async function evaluatePageRetry(browser, url, expression, options = {}) 
     } catch (error) {
       lastError = error;
       if (!/Execution context was destroyed|Cannot find context/.test(String(error.message))) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await sleep(300);
     }
   }
   throw lastError;
