@@ -37,10 +37,11 @@ test('my-workshop 的 env 带上委员的模型与思考档位', () => {
   });
   const shop = servers.find((server) => server.serverName === 'my-workshop');
   assert.ok(shop, '要起一个 my-workshop');
+  assert.equal(shop.env.AGENT_TOOLKIT_LLM_BASE_URL, 'http://127.0.0.1:8788/v1');
+  assert.equal(shop.env.AGENT_TOOLKIT_LLM_MODEL, 'm1');
+  assert.equal(shop.env.AGENT_TOOLKIT_LLM_KEY, 'sk-test-only');
   assert.equal(shop.env.MY_WORKSHOP_LLM_BASE_URL, 'http://127.0.0.1:8788/v1');
-  assert.equal(shop.env.MY_WORKSHOP_LLM_MODEL, 'm1');
-  assert.equal(shop.env.MY_WORKSHOP_LLM_KEY, 'sk-test-only');
-  const spec = JSON.parse(shop.env.MY_WORKSHOP_LLM_THINKING);
+  const spec = JSON.parse(shop.env.AGENT_TOOLKIT_LLM_THINKING);
   assert.equal(spec.level, 'high');
   assert.equal(spec.reasoning_effort, 'high');
   assert.deepEqual(spec.thinking, { type: 'enabled' });
@@ -55,5 +56,6 @@ test('模型配置不全时不挂 env，不拦 MCP 启动', () => {
   });
   const shop = servers.find((server) => server.serverName === 'my-workshop');
   assert.ok(shop);
+  assert.equal(shop.env.AGENT_TOOLKIT_LLM_MODEL, undefined);
   assert.equal(shop.env.MY_WORKSHOP_LLM_MODEL, undefined);
 });

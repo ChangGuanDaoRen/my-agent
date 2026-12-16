@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   discoverSkills, parseSkillMarkdown, availableSkills, renderSkillsIndex,
-  loadSkill, readSkillReference, readSkillConfig, catalogSkills, SkillError,
+  loadSkill, readSkillReference, readSkillConfig, catalogSkills, saveSkillCatalog, SkillError,
 } from '../kernel/prompt/skills.mjs';
 
 const roots = [];
@@ -112,4 +112,33 @@ test('旧格式兼容：没有标准目录时回退 data/skills.json 与 data/sk
   const loaded = loadSkill({ name: 'sk-old', root });
   assert.equal(loaded.legacy, true);
   assert.equal(loaded.body, '旧正文');
+});
+
+test('saveSkillCatalog：标准格式新增/更新，移除的 Skill 归档到 .archive 不物理删除', () => {
+  const root = makeRoot('save');
+  const saved = saveSkillCatalog({ root, skills: [
+    { id: 'demo-one', name: '演示一', description: '用途一', content: '正文一', requiresMcp: 'agent-toolkit' },
+  ] });
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].id, 'demo-one');
+  assert.equal(saved[0].content, '正文一');
+  const raw = fs.readFileSync(path.join(root, 'data', 'skills', 'demo-one', 'SKILL.md'), 'utf8');
+  assert.match(raw, /name: demo-one/);
+  assert.match(raw, /requires-mcp: "agent-toolkit"/);
+  assert.match(raw, /display-name: "演示一"/);
+  const updated = saveSkillCatalog({ root, skills: [
+    { id: 'demo-one', name: '演示一改', description: '用途一改', content: '正文一改' },
+    { id: 'demo-two', name: '演示二', description: '用途二', content: '正文二' },
+  ] });
+  assert.deepEqual(updated.map((item) => item.id).sort(), ['demo-one', 'demo-two']);
+  assert.equal(updated.find((item) => item.id === 'demo-one').content, '正文一改');
+  const afterRemove = saveSkillCatalog({ root, skills: [
+    { id: 'demo-two', name: '演示二', description: '用途二', content: '正文二' },
+  ] });
+  assert.deepEqual(afterRemove.map((item) => item.id), ['demo-two']);
+  assert.equal(fs.existsSync(path.join(root, 'data', 'skills', 'demo-one')), false);
+  const archiveDir = path.join(root, 'data', 'skills', '.archive');
+  assert.equal(fs.existsSync(archiveDir), true);
+  const archived = fs.readdirSync(archiveDir)[0];
+  assert.equal(fs.existsSync(path.join(archiveDir, archived, 'demo-one', 'SKILL.md')), true);
 });

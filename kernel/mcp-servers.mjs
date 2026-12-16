@@ -40,12 +40,20 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
         thinking: llm.thinking ?? (llm.thinkingType ? { type: llm.thinkingType } : null),
         reasoning_effort: llm.reasoningEffort ?? null,
       };
-      return {
-        ...(llm.baseUrl ? { MY_WORKSHOP_LLM_BASE_URL: llm.baseUrl } : {}),
-        ...(llm.apiKey ? { MY_WORKSHOP_LLM_KEY: llm.apiKey } : {}),
-        ...(llm.model ? { MY_WORKSHOP_LLM_MODEL: llm.model } : {}),
-        MY_WORKSHOP_LLM_THINKING: JSON.stringify(spec),
+      // 新前缀 AGENT_TOOLKIT_* 为主；同时写旧 MY_WORKSHOP_* 供旧 my-workshop 服务兼容。
+      const pairs = {
+        LLM_BASE_URL: llm.baseUrl,
+        LLM_KEY: llm.apiKey,
+        LLM_MODEL: llm.model,
+        LLM_THINKING: JSON.stringify(spec),
       };
+      const env = {};
+      for (const [key, value] of Object.entries(pairs)) {
+        if (value === undefined || value === null || value === '') continue;
+        env[`AGENT_TOOLKIT_${key}`] = value;
+        env[`MY_WORKSHOP_${key}`] = value;
+      }
+      return env;
     } catch {
       return {};
     }
@@ -75,9 +83,11 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
       const mapping = workshopMap.length > 0 ? workshopMap : workshopServers(name, targets, takenNames);
       if (mapping.length === 0) { push(name, baseArgs, baseEnv, ''); continue; }
       for (const { serverName, workspace } of mapping) {
-        const args = [...baseArgs, '--workshop', workspace];
+        const useNewWorkspaceFlag = spec.workspaceArg === true && name === 'agent-toolkit';
+        const args = [...baseArgs, useNewWorkspaceFlag ? '--workspace' : '--workshop', workspace];
         const env = { ...baseEnv, ...workshopLlmEnv };
         delete env.MY_WORKSHOP_DATA_DIR;
+        delete env.AGENT_TOOLKIT_DATA_DIR;
         push(serverName, args, env, workspace);
       }
       continue;

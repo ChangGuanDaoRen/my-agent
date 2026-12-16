@@ -168,7 +168,7 @@ test('buildMcpServers：多工作区的名字稳定，workspace 字段与启动�
   const forward = build([alpha, beta]);
   const backward = build([beta, alpha]);
   const nameOf = (servers, dir) => {
-    const shop = servers.find((server) => server.args[server.args.indexOf('--workshop') + 1] === dir);
+    const shop = servers.find((server) => (server.args[server.args.indexOf('--workspace') + 1] || server.args[server.args.indexOf('--workshop') + 1]) === dir);
     return shop?.serverName;
   };
   assert.equal(nameOf(forward, alpha), nameOf(backward, alpha));
@@ -176,9 +176,10 @@ test('buildMcpServers：多工作区的名字稳定，workspace 字段与启动�
   assert.notEqual(nameOf(forward, alpha), nameOf(forward, beta));
   for (const servers of [forward, backward]) {
     assert.equal(servers.length, 2);
+    assert.equal(servers.every((server) => server.args.includes('--workspace') && !server.args.includes('--workshop')), true, 'agent-toolkit 统一用 --workspace');
     for (const server of servers) {
-      const dir = server.args[server.args.indexOf('--workshop') + 1];
-      assert.equal(server.workspace, dir, 'spec.workspace 必须与 --workshop 参数一致');
+      const dir = server.args[server.args.indexOf('--workspace') + 1] || server.args[server.args.indexOf('--workshop') + 1];
+      assert.equal(server.workspace, dir, 'spec.workspace 必须与工作区参数一致');
       assert.equal(nameOf(servers, dir), server.serverName);
     }
   }
