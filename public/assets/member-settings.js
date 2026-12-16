@@ -302,20 +302,20 @@ function viewDispatch(box) {
   const central = member.kind === 'central';
   const pick = el('div', 'kindpick');
   const centralBtn = el('button', central ? 'on' : '');
-  centralBtn.append(el('b', '', '中央委员'), el('span', '', '在委员会办公，写根固定 C:/agent'));
+  centralBtn.append(el('b', '', '中央委员'), el('span', '', '在委员会办公，写根固定 C:/central（内置文件工具限制）'));
   const dispatchedBtn = el('button', central ? '' : 'on');
-  dispatchedBtn.append(el('b', '', '特派委员'), el('span', '', '驻一组工作区，写根仍是 C:/agent'));
+  dispatchedBtn.append(el('b', '', '特派委员'), el('span', '', '驻一组工作区，无写根限制（可写任意路径）'));
   pick.append(centralBtn, dispatchedBtn);
   box.append(pick);
 
   const workspace = el('textarea', '');
-  workspace.placeholder = 'C:/agent\\projects\\A\nC:/agent\\notes';
+  workspace.placeholder = 'C:/projects/A\nC:/projects/B';
   workspace.rows = 3;
   workspace.value = central ? '' : (member.workspaces ?? []).join(String.fromCharCode(10));
   workspace.style.cssText = 'width:100%;margin-top:12px;padding:8px 12px;border:0.5px solid var(--hair-3);border-radius:var(--r-md);font-size:14px;line-height:22px;resize:vertical';
   const rootsNow = (member.writeRoots ?? [member.writeRoot]).join('、');
   const workspacesNow = (member.workspaces ?? []).join('、') || '（未派）';
-  box.append(workspace, el('div', 'note', `现在：${central ? '中央委员' : '特派委员'}。工作区（旧版兼容管理范围）：${workspacesNow}。写根固定 ${rootsNow}（文件工具强制；任务工作区不放宽）。这里填的工作区只作为旧版兼容；新任务可以在会话执行上下文里按任务指定工作区，Agent 身份不依赖固定目录。每行一个绝对路径。人格、记忆、技能、MCP、会话都保留。`));
+  box.append(workspace, el('div', 'note', `现在：${central ? '中央委员（写根固定 ' + rootsNow + '，文件工具强制）' : '特派委员（无写根限制，内置 write/edit 可写任意路径）'}。工作区（旧版兼容管理范围）：${workspacesNow}。这里填的工作区只作为旧版兼容；新任务可以在会话执行上下文里按任务指定工作区，Agent 身份不依赖固定目录。每行一个绝对路径。人格、记忆、技能、MCP、会话都保留。`));
 
   centralBtn.onclick = () => { centralBtn.classList.add('on'); dispatchedBtn.classList.remove('on'); workspace.disabled = true; };
   dispatchedBtn.onclick = () => { dispatchedBtn.classList.add('on'); centralBtn.classList.remove('on'); workspace.disabled = false; workspace.focus(); };
@@ -351,7 +351,7 @@ function viewInfo(box) {
     ['模型', `${state.models.providers[member.model.provider]?.displayName ?? member.model.provider} / ${member.model.model}`],
     ['进程目录', member.cwd ?? '—'],
     ['工作区', (member.workspaces ?? []).join('、') || '—'],
-    ['写根', (member.writeRoots ?? [member.writeRoot]).filter(Boolean).join('、') || '—'],
+    ['写根', member.kind === 'dispatched' ? '无限制（特派委员）' : ((member.writeRoots ?? [member.writeRoot]).filter(Boolean).join('、') || '—')],
     ['MCP', (member.mcp ?? []).join('、') || '未挂'],
     ['技能', `${(member.effectiveSkillIds ?? []).length} 个已启用`],
     ['会话', `${member.sessions.length} 个`],

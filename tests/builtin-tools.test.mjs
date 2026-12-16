@@ -72,6 +72,32 @@ test('文件工具：read/write/edit/ls/grep/glob/find 正常，写边界按真�
   assert.equal(await fs.stat(outside).then(() => true).catch(() => false), false);
 });
 
+test('文件工具：特派委员无写根限制，可写 writeRoots 之外的路径；中央委员仍按写根限制', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'myagent-dispatch-write-'));
+  dirs.push(root);
+  const writable = path.join(root, 'writable');
+  const memberDir = path.join(root, 'member');
+  const skillsRoot = path.join(root, 'skills');
+  await fs.mkdir(writable, { recursive: true });
+  await fs.mkdir(path.join(memberDir, 'memory'), { recursive: true });
+  await fs.mkdir(skillsRoot, { recursive: true });
+  const dispatchedTools = createHostTools({ member: { kind: 'dispatched' }, memberDir, root, skillsRoot, writeRoots: [writable] });
+  const dispatchedByName = new Map(dispatchedTools.map((tool) => [tool.name, tool]));
+  const outside = path.join(root, 'outside.md');
+  await dispatchedByName.get('write').execute({ file_path: outside, content: '特派委员可写任意路径' });
+  assert.equal(await fs.readFile(outside, 'utf8'), '特派委员可写任意路径');
+  await dispatchedByName.get('edit').execute({ file_path: outside, oldText: '任意路径', newText: '完全不受限' });
+  assert.equal(await fs.readFile(outside, 'utf8'), '特派委员可写完全不受限');
+  const ctx = JSON.parse(await dispatchedByName.get('execution_context_read').execute({}));
+  assert.equal(ctx.writeUnrestricted, true);
+  assert.deepEqual(ctx.writableRoots, []);
+
+  const centralTools = createHostTools({ member: { kind: 'central' }, memberDir, root, skillsRoot, writeRoots: [writable] });
+  const centralByName = new Map(centralTools.map((tool) => [tool.name, tool]));
+  const blocked = path.join(root, 'blocked.md');
+  await assert.rejects(() => centralByName.get('write').execute({ file_path: blocked, content: 'x' }), /WRITE_OUTSIDE/);
+});
+
 test('文件工具：junction/符号链接越界仍拒绝', async (t) => {
   const { writable, byName, root } = await fixture();
   const outsideDir = path.join(root, 'outside-dir');

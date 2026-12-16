@@ -42,7 +42,7 @@
 2. 用户通过 Host API `POST /api/members/:id/goals/:gid/confirm` 确认目标（要求没有未回答的问题）。模型没有确认工具。
 3. 模型用 `strategy_propose` 提出可行路径（写清优缺点/依赖/风险）；用户通过 `POST .../strategies/:sid/select` 选定。
 4. 模型用 `plan_create` 创建关联当前 `goalRevision + strategyId` 的 Plan（初始 `proposed`）；`plan_revise` 修订会生成新 Plan Revision 并清空旧批准。
-5. 用户通过 `POST .../plans/:pid/approve` 批准执行（绑定 `goalRevision + strategyId + planRevision`，`scope: plan_execution`），或 `.../reject` 否决。批准只允许该 Plan 执行，不授予工具/目录/网络权限；具体执行仍受 Host 文件写根与 agent-toolkit 审批/安全策略约束。
+5. 用户通过 `POST .../plans/:pid/approve` 批准执行（绑定 `goalRevision + strategyId + planRevision`，`scope: plan_execution`），或 `.../reject` 否决。批准只允许该 Plan 执行，不授予工具/目录/网络权限；具体执行仍受 Host 写根策略（中央委员固定 `C:/central`，特派委员无写根限制）与 agent-toolkit 审批/安全策略约束。
 6. 执行中用 `goal_checkpoint` 记录阶段/结果（可带 `execution: { tool, workspace, runId }` 关联 agent-toolkit run）；只有有效批准的 Plan 能记录 checkpoint。
 7. 目标或策略变化：旧确认/选择失效，旧 Plan 标 `stale`（保留）；需要重新确认/选策略/修订/批准。执行失败后可 `plan_revise` 重新规划。
 8. 恢复：`goal_history` / `plan_restore` / `goal_restore` 基于历史 Revision 生成新 Revision，不覆盖旧历史，也不自动批准。

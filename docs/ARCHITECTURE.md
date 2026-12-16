@@ -68,7 +68,7 @@ my-agent（Agent Host）
 
 ### 3.3 内置工具与文件安全边界
 
-- 文件工具由 Host 直接维护：`write`/`edit` 只允许写 `member.writeRoots`；按真实路径展开（junction/符号链接越界拒绝）；原子写、CRLF/LF 兼容、统一 diff、分段读取与二进制探测保留自原 agent-base 成熟实现。
+- 文件工具由 Host 直接维护：中央委员的 `write`/`edit` 只允许写 `member.writeRoots`（`C:/central`），按真实路径展开（junction/符号链接越界拒绝）；特派委员无写根限制（2026-12-16 用户令）；原子写、CRLF/LF 兼容、统一 diff、分段读取与二进制探测保留自原 agent-base 成熟实现。
 - `remember` 写委员 `memory/inbox.jsonl`；长期记忆写入只走 memory MCP 的 `memory_add` / `memory_supersede`。
 - `handoff_update` / `handoff_read` 保持 `<memberDir>/handoff/<sessionId>.json` 原格式。
 - `write_plan` 是规划模式唯一写工具，只写 `<memberDir>/plans/`；规划模式用本地白名单过滤未知 MCP 工具与写工具。
@@ -138,7 +138,7 @@ my-agent（Agent Host）
 
 - 委员身份（`persona.md`、`memory/`、`sessions/`、模型/MCP 配置、`authority`）不依赖固定 Workspace；`workspace`/`workshop`/`workspaces` 仅兼容读取，归一化时 `workspaceMode` 区分 `legacy-workspaces` 与 `unbound`；`memberSummary` 返回 `legacyWorkspaceFields`。
 - 会话级 `session.executionContext` 保存任务目标、任务工作区（0/1/多个）、任务 cwd、资源路径、任务 env（键名进入提示词，值不进提示词）；API `GET/POST /api/members/:id/sessions/:sid/execution-context`；创建会话可携带上下文。
-- my-agent 按当前会话任务工作区复制 `agent-toolkit` 进程（`--workspace`），无上下文的 unbound 委员不会拿默认目录冒充工作区；任务 env 仅传给对应工作区服务进程；Host 内置文件工具写边界仍固定 `writeRoots`。
+- my-agent 按当前会话任务工作区复制 `agent-toolkit` 进程（`--workspace`），无上下文的 unbound 委员不会拿默认目录冒充工作区；任务 env 仅传给对应工作区服务进程；中央委员内置文件工具写边界固定 `writeRoots`，特派委员无写根限制。
 - 迁移脚本 `scripts/migrate-workspace-context.mjs`（`npm run migrate:workspaces`）默认 dry-run，`--apply` 先备份到 `data/workspace-migration-backups/` 再补 `authority.workspaces` / `workspaceMode` / `migration` 标记，旧字段不改不删。
 - agent-toolkit 工作区、Staging、Staging promotion/Delivery、路径真实边界沿用既有实现；README 明确工作区是任务/执行资源，不是 Agent 身份。
 

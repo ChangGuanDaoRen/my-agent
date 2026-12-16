@@ -242,12 +242,13 @@ async function walkFiles(root, { onFile, maxFiles = Infinity, maxDepth = 20 } = 
   return visited;
 }
 
-export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId }) {
+export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId, allowAnyWrite = false }) {
+  // 中央委员按 writeRoots 限制写入边界；特派委员（allowAnyWrite）取消写根限制，可写任意路径。
   // 一个委员可以管多个工作区（管理范围），工序车间仍是单值 workshop——两件事，不要混。
   const roots = (Array.isArray(writeRoots) ? writeRoots : []).filter(Boolean);
   if (roots.length === 0 && writeRoot) roots.push(writeRoot);
-  const insideAny = (file) => roots.some((root) => inside(file, root));
-  const where = roots.join('、');
+  const insideAny = (file) => (allowAnyWrite ? true : roots.some((root) => inside(file, root)));
+  const where = allowAnyWrite ? '任意路径（特派委员无写根限制）' : roots.join('、');
 
   return [
     {
@@ -288,12 +289,12 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
     },
     {
       name: 'write',
-      description: '写一个文本文件（覆盖，原子写）。何时用：新建文件或整篇重写；只改一处用 edit。失败时：WRITE_OUTSIDE 说明路径不在可写目录里。',
+      description: '写一个文本文件（覆盖，原子写）。何时用：新建文件或整篇重写；只改一处用 edit。失败时：WRITE_OUTSIDE 说明路径不在可写目录里（中央委员限制；特派委员无写根限制）。',
       parameters: {
         type: 'object',
         required: ['file_path', 'content'],
         properties: {
-          file_path: { type: 'string', description: '绝对路径，必须在授权目录内' },
+          file_path: { type: 'string', description: '绝对路径（中央委员必须在授权目录内；特派委员无写根限制）' },
           content: { type: 'string', description: '完整内容' },
         },
       },
@@ -320,12 +321,12 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
     },
     {
       name: 'edit',
-      description: '按锚点改文件：把oldText换成newText，返回diff。何时用：已有文件局部修改；整篇重写用write。锚点与文件换行不一致（CRLF/LF）会自动匹配，并按文件原换行写回。失败时：EDIT_NOT_UNIQUE 加长锚点或传all；EDIT_NOT_FOUND 先read确认原文。',
+      description: '按锚点改文件：把oldText换成newText，返回diff。何时用：已有文件局部修改；整篇重写用write。锚点与文件换行不一致（CRLF/LF）会自动匹配，并按文件原换行写回。失败时：EDIT_NOT_UNIQUE 加长锚点或传all；EDIT_NOT_FOUND 先read确认原文；EDIT_OUTSIDE 路径不在可写目录（中央委员限制，特派委员无写根限制）。',
       parameters: {
         type: 'object',
         required: ['file_path', 'oldText', 'newText'],
         properties: {
-          file_path: { type: 'string', description: '绝对路径，必须在授权目录内' },
+          file_path: { type: 'string', description: '绝对路径（中央委员必须在授权目录内；特派委员无写根限制）' },
           oldText: { type: 'string', description: '要被替换的原文，必须与文件里的内容逐字一致' },
           newText: { type: 'string', description: '替换成什么；空字符串表示删掉' },
           all: { type: 'boolean', description: 'true 时替换全部出现；默认要求唯一' },

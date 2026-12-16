@@ -69,13 +69,13 @@ Host 直接执行，不经过 MCP 子进程：
 
 | 工具 | 说明 |
 |---|---|
-| `read` / `write` / `edit` / `ls` / `grep` / `glob` / `find` | 文件读写检索；read 支持二进制探测与分段读；write 原子写；edit 返回统一 diff 并兼容 CRLF/LF；write/edit 只允许 `writeRoots` 内且按真实路径展开（junction/符号链接越界拒绝） |
+| `read` / `write` / `edit` / `ls` / `grep` / `glob` / `find` | 文件读写检索；read 支持二进制探测与分段读；write 原子写；edit 返回统一 diff 并兼容 CRLF/LF；中央委员的 write/edit 只允许 `writeRoots`（固定 `C:/central`）内且按真实路径展开（junction/符号链接越界拒绝）；**特派委员无写根限制，可写任意路径** |
 | `search_sessions` | 在委员 `kernel/*.jsonl` 历史中按关键词搜消息 |
 | `remember` | 追加到委员 `memory/inbox.jsonl` 待确认记忆箱（去重、带 sessionId） |
 | `handoff_update` / `handoff_read` | 长任务交接 JSON（追加去重，`replace:true` 整段替换；兼容旧格式） |
 | `write_plan` | 旧版规划 Markdown 草稿写入 `<memberDir>/plans/<时间>-<标题>.md`（兼容；新流程用 Goal/Plan） |
 | `goal_*` / `strategy_propose` / `plan_*` | Goal Discovery：创建/修订 Goal（带 Revision）、一次一个澄清问题、记录回答、提出 Strategy、创建/修订 Plan、记录 checkpoint、历史与恢复；确认/选策略/批准不暴露给模型 |
-| `execution_context_read` | 读取当前会话的任务执行上下文、旧版工作区字段与固定写根（只读，不授权） |
+| `execution_context_read` | 读取当前会话的任务执行上下文、旧版工作区字段、写根状态与 `writeUnrestricted`（只读，不授权） |
 | `skill_load` / `skill_read_reference` | 标准 Skill 按需加载与 references 读取 |
 
 Host 不默认提供通用 Shell；文件工具是路径校验不是操作系统沙箱，检查与写入间仍有 TOCTOU 窗口。
@@ -117,7 +117,7 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
 
 - Agent 身份（Persona/Memory/Sessions/配置/Authority）不绑定固定 Workspace；Workspace 是由任务执行上下文提供的执行资源，由 agent-toolkit 的 Staging/Output/Delivery 体系管理。
 - 旧 `member.json` 的 `workspace` / `workshop` / `workspaces` 字段继续读取兼容，归一化时标 `workspaceMode: 'legacy-workspaces'`；新委员不指定工作区时为 `workspaceMode: 'unbound'`；`authority.workspaces` 记录允许池，`memberSummary` 返回 `legacyWorkspaceFields` 便于诊断。
-- 执行上下文按会话保存：`session.executionContext = { task, workspaces, cwd, resources, env }`；设置时校验路径存在，env 键值限长且不在提示词中显示值；写根仍固定 `writeRoots`，任务工作区不放宽内置文件工具写边界。
+- 执行上下文按会话保存：`session.executionContext = { task, workspaces, cwd, resources, env }`；设置时校验路径存在，env 键值限长且不在提示词中显示值。写权限策略只按委员类型区分：中央委员固定写根 `C:/central`；特派委员无写根限制（可写任意路径）。
 - API：
   - `GET /api/members/:id/sessions/:sid/execution-context`
   - `POST /api/members/:id/sessions/:sid/execution-context` `{ task?, workspace? | workspaces?, cwd?, resources?, env?, clear? }`
@@ -135,7 +135,7 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
 ## 委员、会话与面板
 
 - 委员目录 `data/members/<id>/` 保存 `member.json`、`persona.md`、`brief.md`、`memory/`、`kernel/`、`handoff/`、`plans/`、`sessions/`。
-- 委员类型：中央与特派（特派默认挂执行引擎能力，但不再要求创建时必须固定工作区）；写根统一由 Host 写根策略约束；旧 `workspaces` 仍兼容，多工作区任务由会话执行上下文给出，每个工作区一套执行引擎服务名（稳定由目录名决定）。
+- 委员类型：中央与特派（特派默认挂执行引擎能力，但不再要求创建时必须固定工作区）；**2026-12-16 起特派委员取消写根限制（`writeRoots: []`，内置 write/edit 可写任意路径），中央委员仍固定 `C:/central` 写根**；旧 `workspaces` 仍兼容，多工作区任务由会话执行上下文给出，每个工作区一套执行引擎服务名（稳定由目录名决定）。
 - 面板路由：概览 `/`、委员页 `/member/<id>`、全局设置 `/settings`、统计 `/stats`；主要 API 覆盖委员/会话/模型/MCP/技能/记忆/上传；默认只监听 `127.0.0.1`，对外暴露需 `MY_AGENT_TOKEN`。
 - 模型配置在 `models.json`（用户文件，不进仓库），密钥从 vault 读取（`keyEnv`）；支持模型角色与思考档位映射；API Key 不进日志与响应。
 
@@ -180,7 +180,7 @@ npm run ui:check    # 本机 Edge 面板冒烟（Windows）
 
 ## 已知边界
 
-- 文件工具边界是路径校验（真实路径解析 + 写根检查），不是操作系统沙箱；TOCTOU 窗口仍在。
+- 文件工具边界：中央委员是路径校验（真实路径解析 + 写根检查），不是操作系统沙箱（TOCTOU 窗口仍在）；特派委员无写根限制。
 - MCP 服务自述只是服务自述，Host 不根据它自动授权；未知工具默认按潜在外部写处理。
 - `agent-rules`、`agent-skills`、`agent-config` 目前是本地项目（未创建远程仓库、未声明许可证）；部署到其他机器时通过 `MY_AGENT_RULES_DIR` / `MY_AGENT_SKILLS_DIR` 与 `agent-config` Profile 指定路径。
 - Goal/Plan 的确认/批准目前通过 Host API 提供，面板 UI 尚未新增专门按钮；模型工具不能自确认或自批准。

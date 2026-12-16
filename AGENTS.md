@@ -34,10 +34,10 @@
 ## 架构边界
 
 - my-agent 不依赖 agent-base / agent-persona MCP；人格、核心记忆、基础文件工具、规划、交接、Skill/Rules 加载都由 Host 自己完成。旧 `persona` / `my-agent-base` / `agent-base` 配置在运行时被忽略（只做旧配置读取兼容）。
-- 内置文件工具写边界按真实路径展开后判断（junction/符号链接越界拒绝），`write`/`edit` 只允许写 `member.writeRoots`；这是路径校验，不是操作系统沙箱，别把它说成沙箱。
+- 内置文件工具写边界：中央委员按真实路径展开后判断（junction/符号链接越界拒绝），`write`/`edit` 只允许写 `member.writeRoots`（固定 C:/central）；**特派委员无写根限制（2026-12-16 用户令），可写任意路径**；这不是操作系统沙箱，别把它说成沙箱。
 - Rules 由 `kernel/prompt/rules.mjs` 每轮现场读取（`global/` → `hosts/my-agent/` 或旧扁平文件 → 项目 AGENTS.md），支持 `data/rules.json` 禁用；修改下一轮生效，不交给模型决定是否加载；Rules 是提示词约束，不是技术权限。
 - Skills 采用标准目录 `skills/<name>/SKILL.md`（兼容直接 `<name>/SKILL.md`）：提示词只给 `name + description` 索引，模型用 `skill_load` 按需读全文、`skill_read_reference` 读 `references/`；Skill 不依赖 MCP 源码或运行时。
-- Workspace 是任务/执行资源，不是 Agent 身份：旧 workspace/workshop/workspaces 只读兼容；任务工作区由会话 `executionContext` 提供，写入仍只走固定 `writeRoots`。
+- Workspace 是任务/执行资源，不是 Agent 身份：旧 workspace/workshop/workspaces 只读兼容；任务工作区由会话 `executionContext` 提供；中央委员写根固定 `C:/central`，特派委员无写根限制。
 - 模型工具不能确认 Goal、选 Strategy 或批准 Plan（只有用户 API 的 trusted 函数能做）；目标确认 ≠ 选策略 ≠ 批准执行，批准不授予工具或目录权限。
 - MCP 服务自述（initialize instructions）由 Manager 记录进元数据，由 Prompt Composer 作为服务说明消费；不标成全局规则、不自行授权。并行只读、规划模式白名单与审批只看 Host 本地策略（`kernel/mcp/policy.mjs`），不看外部 `readOnlyHint`。
 - machine-facts 只提供机器事实，不再提供 RULES 或 `machine_rules`；任务相关时按需查询，不每轮全量注入。

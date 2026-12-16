@@ -11,7 +11,8 @@ function readText(file) {
   }
 }
 
-function envSection({ workspaces = [], workspace = '', writeRoots = [], cwd = '', mounted = [], executionContext = null, resources = [], envKeys = [] }) {
+function envSection({ member = {}, workspaces = [], workspace = '', writeRoots = [], cwd = '', mounted = [], executionContext = null, resources = [], envKeys = [] }) {
+  const writeUnrestricted = member?.kind === 'dispatched';
   const now = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short',
   }).format(new Date());
@@ -30,7 +31,7 @@ function envSection({ workspaces = [], workspace = '', writeRoots = [], cwd = ''
       `  - 任务 cwd：${executionContext.cwd || '（未单独指定）'}`,
       `  - 资源路径（只作为上下文引用，不自动授予权限）：${resources.length ? resources.join('、') : '（无）'}`,
       `  - 任务环境变量名（不显示值）：${envKeys.length ? envKeys.join('、') : '（无）'}`,
-      '  - Workspace 由当前任务的执行上下文决定，不是 Agent 身份属性；写权限边界仍按下方可写目录强制。',
+      '  - Workspace 由当前任务的执行上下文决定，不是 Agent 身份属性；写权限边界仍按下方可写目录规则执行。',
     );
   } else {
     lines.push(
@@ -39,7 +40,9 @@ function envSection({ workspaces = [], workspace = '', writeRoots = [], cwd = ''
     );
   }
   lines.push(
-    `- 可写目录（内置 write/edit 强制边界，任务工作区不放宽它）：${writeRoots.length ? writeRoots.join('、') : '（未配置，写操作会被拒）'}`,
+    writeUnrestricted
+      ? '- 可写目录：特派委员无写根限制（内置 write/edit 可写任意路径）'
+      : `- 可写目录（内置 write/edit 强制边界）：${writeRoots.length ? writeRoots.join('、') : '（未配置，写操作会被拒）'}`,
     `- 已接的 MCP：${mounted.length ? mounted.join('、') : '（无）'}`,
     '- 基础文件工具 read/write/edit/ls/grep/glob/find 与会话、记忆草稿、交接、规划、Skill 工具由 Host 直接提供，不依赖 MCP。',
     '- 机器事实（路径、端口、版本、进程）按任务需要查 machine 服务，不要猜；未查到时说不确定，不要把整份机器事实库塞进上下文。',
@@ -58,7 +61,9 @@ function workshopSection({ member = {}, workspace = '', workspaces = [], worksho
     ? writeRoots
     : (Array.isArray(member.writeRoots) && member.writeRoots.length > 0 ? member.writeRoots : []);
   const writable = roots.length ? roots.join('、') : '（未配置，写操作会被拒）';
-  const writeRule = `内置 write/edit 只允许写 ${writable}（由 Host 文件工具按真实路径强制，不靠自觉）；工作区里的成品交给工作流引擎的交付能力（例如 agent-toolkit 的 promote_file / commit）交付，不要用内置 write/edit 直接往工作区写。`;
+  const writeRule = member.kind === 'dispatched'
+    ? '内置 write/edit 对特派委员没有写根限制，可直接写任意路径（包括工作区）；工作流引擎仍用于多步、确定性执行与交付，不强制所有写入都走它。'
+    : `内置 write/edit 只允许写 ${writable}（由 Host 文件工具按真实路径强制，不靠自觉）；工作区里的成品交给工作流引擎的交付能力（例如 agent-toolkit 的 promote_file / commit）交付，不要用内置 write/edit 直接往工作区写。`;
   if (targets.length === 0) return `## 角色与工作区\n${kind}。Agent 身份不绑定固定工作区；当前任务未指定执行工作区（任务级 Workspace 由宿主在会话执行上下文中配置）。${writeRule}`;
 
   const toolkitServers = (Array.isArray(workshopServers) ? workshopServers : [])
@@ -124,7 +129,7 @@ function preferencesSection({ root = '' }) {
 
 export function buildContextSections({ member = {}, memberDir = '', root = '', runtime = {}, workspace = '', workspaces = [], workshopServers = [], writeRoots = [], cwd = '', mounted = [], executionContext = null, resources = [], envKeys = [] } = {}) {
   const sections = [];
-  sections.push(envSection({ workspaces, workspace, writeRoots, cwd, mounted, executionContext, resources, envKeys }));
+  sections.push(envSection({ member, workspaces, workspace, writeRoots, cwd, mounted, executionContext, resources, envKeys }));
   const shop = workshopSection({ member, workspace, workspaces, workshopServers, writeRoots, mounted, hasExecutionContext: Boolean(executionContext) });
   if (shop) sections.push(shop);
   const brief = briefSection({ memberDir });
