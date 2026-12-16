@@ -11,6 +11,7 @@ import { MEMBERS, MCP_FILE, ensureDir, writeJson, createMember } from './store.m
 import { refreshModelCapabilities } from './models-live.mjs';
 import { remoteIsLoopback, tokenFrom, tokenMatches, sameOrigin } from './auth.mjs';
 import { createRemoteGate } from './remote.mjs';
+import { createCloudflaredLease } from './cloudflared-lease.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -236,7 +237,21 @@ if (fs.readdirSync(MEMBERS).length === 0) {
 // 测试或多实例可用 MY_AGENT_NO_REMOTE=1 关闭；端口可用 MY_AGENT_REMOTE_PORT 覆盖。
 const REMOTE_PORT = Number(process.env.MY_AGENT_REMOTE_PORT ?? 8789);
 const NO_REMOTE = process.env.MY_AGENT_NO_REMOTE === '1';
+const NO_CLOUDFLARED = process.env.MY_AGENT_NO_CLOUDFLARED === '1';
 let remoteGate = null;
+let cloudflaredLease = null;
+
+function startCloudflaredLease() {
+  if (NO_CLOUDFLARED) {
+    console.log('[cloudflared] MY_AGENT_NO_CLOUDFLARED=1，不申请租约');
+    return;
+  }
+  if (cloudflaredLease) return;
+  cloudflaredLease = createCloudflaredLease({
+    onError: (error) => console.error(`[cloudflared] 租约客户端失败：${error.message}`),
+  });
+  cloudflaredLease.acquire();
+}
 
 function startRemote() {
   if (NO_REMOTE) {
@@ -256,6 +271,7 @@ function startRemote() {
     });
     remoteGate.server.listen(REMOTE_PORT, '127.0.0.1', () => {
       console.log(`[remote] 已随面板启动：http://127.0.0.1:${REMOTE_PORT} → ${HOST}:${PORT}`);
+      startCloudflaredLease();
     });
   } catch (error) {
     console.error(`[remote] 启动失败：${error.message}`);
@@ -264,6 +280,10 @@ function startRemote() {
 }
 
 function stopRemote() {
+  if (cloudflaredLease) {
+    cloudflaredLease.release();
+    cloudflaredLease = null;
+  }
   if (!remoteGate) return;
   const gate = remoteGate;
   remoteGate = null;

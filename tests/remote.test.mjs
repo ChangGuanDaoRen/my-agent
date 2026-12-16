@@ -346,6 +346,7 @@ test('my-agent 进程：远程入口随面板启动并在退出时关闭', async
       MY_AGENT_REMOTE_PORT: String(remotePort),
       MY_AGENT_NO_BROWSER: '1',
       MY_AGENT_NO_REMOTE: '',
+      MY_AGENT_NO_CLOUDFLARED: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
