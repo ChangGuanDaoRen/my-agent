@@ -110,14 +110,6 @@ export function defaultModel() {
   return MODELS.default ?? { provider: 'work-hub', model: 'deepseek-v4.1-flash' };
 }
 
-/** 标准 Skill 目录里要求某个 MCP 的技能名（兼容旧 requiresMcp 字段；旧 my-workshop 映射到 agent-toolkit）。 */
-function autoSkills(mcpName) {
-  const wanted = mcpName === 'my-workshop' ? 'agent-toolkit' : mcpName;
-  return catalogSkills({ root: ROOT })
-    .filter((skill) => skill && (skill.requiresMcp === mcpName || skill.requiresMcp === wanted) && typeof skill.name === 'string')
-    .map((skill) => skill.id);
-}
-
 export function createMember({ name, kind = 'central', workspace, workspaces, persona, tagline, model }) {
   const memberId = id('m');
   const central = kind !== 'dispatched';

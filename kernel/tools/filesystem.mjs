@@ -1,6 +1,6 @@
 // my-agent 内置文件工具：read / write / edit / ls / grep / glob（find 在 index.mjs 里作为别名）。
 // 从 agent-base/tools.mjs 迁入并保持原有真实路径、junction/符号链接写边界、原子写、diff 与分段读取能力。
-// 这些是委员自己的手，不是车间的工人——工人由 MCP 提供。
+// 这些是 Host 内置的日常文件工具，不是工作流引擎的暂存/交付能力。
 //
 // 2026-12-12 A档改造：
 //   read   二进制探测、任意大小分段读、首行给总行数与本次范围（原来 512KB 直接拒）
