@@ -1,6 +1,12 @@
-// handoff_update / handoff_read 的工具定义：由 my-agent-base MCP 挂出来，不是内核私有工具。
-// 会话 id 由内核在调用前注入（和 remember 一样），MCP 进程自己不知道当前会话。
+// Host 内置长任务交接工具（原 agent-base/handoff-tools.mjs 迁入）。
+// 会话 id 通过 tool ctx 传入，不再依赖 MCP 进程上下文；保留 session_id 参数兼容旧调用。
 import { emptyHandoff, mergeHandoff, readHandoff, renderHandoff, writeHandoff } from './handoff.mjs';
+
+function sessionIdOf(input, ctx) {
+  const fromArg = typeof input?.session_id === 'string' ? input.session_id : '';
+  const fromCtx = typeof ctx?.sessionId === 'string' ? ctx.sessionId : '';
+  return fromArg || fromCtx;
+}
 
 export function createHandoffTools(memberDir) {
   return [
@@ -21,12 +27,12 @@ export function createHandoffTools(memberDir) {
           open: { type: 'array', items: { type: 'string' } },
           next: { type: 'array', items: { type: 'string' } },
           replace: { type: 'boolean' },
-          session_id: { type: 'string', description: '内核注入，模型不用填' },
+          session_id: { type: 'string', description: 'Host 自动注入，模型不用填' },
         },
       },
-      execute: async (input = {}) => {
-        const sessionId = String(input?.session_id ?? '');
-        if (!memberDir || sessionId === '') throw new Error('HANDOFF_NO_CONTEXT:缺少委员目录或会话 id');
+      execute: async (input = {}, ctx = {}) => {
+        const sessionId = sessionIdOf(input, ctx);
+        if (!memberDir || !sessionId) throw new Error('HANDOFF_NO_CONTEXT:缺少委员目录或会话 id');
         const patch = { ...input };
         delete patch.session_id;
         const current = (await readHandoff(memberDir, sessionId)) ?? emptyHandoff();
@@ -38,10 +44,10 @@ export function createHandoffTools(memberDir) {
     {
       name: 'handoff_read',
       description: '读本会话当前的交接记录（JSON）。每轮开头已经自动放进系统提示词，通常不用再调。',
-      parameters: { type: 'object', properties: { session_id: { type: 'string', description: '内核注入，模型不用填' } } },
-      execute: async (input = {}) => {
-        const sessionId = String(input?.session_id ?? '');
-        if (!memberDir || sessionId === '') throw new Error('HANDOFF_NO_CONTEXT:缺少委员目录或会话 id');
+      parameters: { type: 'object', properties: { session_id: { type: 'string', description: 'Host 自动注入，模型不用填' } } },
+      execute: async (input = {}, ctx = {}) => {
+        const sessionId = sessionIdOf(input, ctx);
+        if (!memberDir || !sessionId) throw new Error('HANDOFF_NO_CONTEXT:缺少委员目录或会话 id');
         return JSON.stringify((await readHandoff(memberDir, sessionId)) ?? emptyHandoff(), null, 2);
       },
     },

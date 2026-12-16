@@ -1,5 +1,5 @@
-// 我们自己的文件工具：read / write / edit / ls / grep / glob / remember。
-// 写只允许落在委员被授权的目录里；读不限，但会拦二进制与大文件。
+// my-agent 内置文件工具：read / write / edit / ls / grep / glob（find 在 index.mjs 里作为别名）。
+// 从 agent-base/tools.mjs 迁入并保持原有真实路径、junction/符号链接写边界、原子写、diff 与分段读取能力。
 // 这些是委员自己的手，不是车间的工人——工人由 MCP 提供。
 //
 // 2026-12-12 A档改造：
@@ -11,7 +11,6 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
-import { searchSessions } from './session.mjs';
 
 // 二进制探测只看开头这么多字节。
 const BINARY_SNIFF_BYTES = 8 * 1024;
@@ -513,70 +512,6 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
         if (found.length === 0) return `没有匹配（${root}；模式 ${pattern}）`;
         const capped = found.length >= maxResults ? `${String.fromCharCode(10)}（已到上限 ${maxResults} 条）` : '';
         return `找到 ${found.length} 个${String.fromCharCode(10)}${found.join(String.fromCharCode(10))}${capped}`;
-      },
-    },
-    {
-      name: 'search_sessions',
-      description: '在当前委员的历史会话里按关键词搜消息（跨会话）。何时用：想找「以前哪次聊过这件事」、翻了半天面板会话列表时。失败时：没有命中会直说，不会编。',
-      parameters: {
-        type: 'object',
-        required: ['query'],
-        properties: {
-          query: { type: 'string', description: '关键词，中文不用分词，按子串匹配' },
-          limit: { type: 'number', description: '最多返回几条，默认 20，上限 50' },
-        },
-      },
-      async execute(args) {
-        const query = String(args?.query ?? '').trim();
-        if (query === '') throw new Error('SEARCH_SESSIONS_NO_QUERY');
-        if (!memberDir) throw new Error('SEARCH_SESSIONS_NO_MEMBER_DIR');
-        const limit = Math.max(1, Number(args?.limit) || 20);
-        const hits = searchSessions(memberDir, query, limit);
-        if (hits.length === 0) return `没有命中（关键词：${query}）`;
-        const lines = hits.map((hit) => `[${hit.sessionId}] ${hit.role === 'user' ? '你' : '我'}：${hit.snippet}`);
-        return `命中 ${hits.length} 条${String.fromCharCode(10)}${lines.join(String.fromCharCode(10))}`;
-      },
-    },
-    {
-      name: 'remember',
-      description: '把一句值得跨会话留下的话写进待确认的记忆箱。何时用：委员长明确的口径与禁令、踩过的坑、定下的方案。不要记读数和临时状态；面板确认后才会进核心记忆。',
-      parameters: {
-        type: 'object',
-        required: ['text'],
-        properties: {
-          text: { type: 'string', description: '一句话一义，不超过 500 字' },
-          type: { type: 'string', enum: ['事实', '偏好', '决策', '禁止'], description: '这条属于哪一类' },
-        },
-      },
-      async execute(args) {
-        const text = String(args?.text ?? '').trim();
-        if (text === '') throw new Error('REMEMBER_EMPTY');
-        if (text.length > 500) throw new Error(`REMEMBER_TOO_LONG:${text.length}`);
-        if (!memberDir) throw new Error('REMEMBER_NO_MEMBER_DIR');
-
-        const inbox = path.join(memberDir, 'memory', 'inbox.jsonl');
-        await fsp.mkdir(path.dirname(inbox), { recursive: true });
-        // 同一句话不重复记：先看已有条目（inbox 通常只有几十条）
-        try {
-          const existing = (await fsp.readFile(inbox, 'utf8'))
-            .split(String.fromCharCode(10))
-            .filter(Boolean)
-            .map((line) => {
-              try { return JSON.parse(line); } catch { return null; }
-            })
-            .filter(Boolean);
-          if (existing.some((item) => item.text === text)) return '这句话已经在待确认的记忆箱里，没有重复记。';
-        } catch (error) {
-          if (error?.code !== 'ENOENT') throw error;
-        }
-
-        // MCP 服务器是委员级进程，不知道当前会话；内核调用 remember 时会补一个隐藏的 session_id。
-        const sessionId = typeof args?.session_id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(args.session_id)
-          ? args.session_id
-          : (typeof getSessionId === 'function' ? getSessionId() : '');
-        const entry = { at: new Date().toISOString(), type: String(args?.type ?? '事实'), text, ...(sessionId ? { sessionId } : {}) };
-        await fsp.appendFile(inbox, `${JSON.stringify(entry)}${String.fromCharCode(10)}`, 'utf8');
-        return '已记入待确认的记忆箱；在面板「记忆」里确认后才会进核心记忆。';
       },
     },
   ];

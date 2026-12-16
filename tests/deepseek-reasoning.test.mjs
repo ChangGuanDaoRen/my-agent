@@ -246,9 +246,12 @@ test('压缩后：summary 在前，tool 配对不乱，reasoning_content 不丢'
     });
     assert.equal(out, '压缩后的回答。');
     const body = server.requests[1];
-    assert.match(body.messages[0].content, /之前对话的摘要/);
+    // Host 自己的系统提示词现在由 Prompt Composer 组装；摘要应是 system 之后的第一条历史消息
+    assert.equal(body.messages[0].role, 'system');
+    assert.match(body.messages[0].content, /运行环境/);
+    assert.match(body.messages[1].content, /之前对话的摘要/);
     // 保留区不能以孤立的 tool 消息开头
-    const afterSummary = body.messages.slice(2);
+    const afterSummary = body.messages.slice(3);
     assert.notEqual(afterSummary[0]?.role, 'tool', '切分点落在工具结果上会把配对拆散');
     for (const [index, message] of body.messages.entries()) {
       if (message.role !== 'tool') continue;

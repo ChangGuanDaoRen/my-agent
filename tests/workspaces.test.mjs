@@ -10,7 +10,6 @@ import path from 'node:path';
 import { normalizeMember, dispatchMember, revertMember, WRITE_ROOT } from '../server/store.mjs';
 import { workshopServers, workshopTargets, slugForServer } from '../kernel/workshops.mjs';
 import { buildMcpServers } from '../kernel/mcp-servers.mjs';
-import { createFileTools } from '../kernel/tools.mjs';
 
 const dirs = [];
 after(async () => {
@@ -127,7 +126,7 @@ test('workshopServers：顺序变化 / 增删工作区，任何目录的名字�
   assert.ok(!taken.includes(avoided.find((i) => i.workspace === alpha).serverName));
 });
 
-test('buildMcpServers：一个工作区一份 my-workshop，基础包的上下文带上映射', async () => {
+test('buildMcpServers：一个工作区一份 agent-toolkit/legacy my-workshop，退休基础包不再启动', async () => {
   const alpha = await workspace('alpha');
   const beta = await workspace('beta');
   const catalog = {
@@ -147,95 +146,53 @@ test('buildMcpServers：一个工作区一份 my-workshop，基础包的上下�
   assert.match(shops[1].serverName, /^my-workshop-/);
   assert.notEqual(shops[0].serverName, shops[1].serverName);
 
-  const base = servers.find((server) => server.serverName === 'my-agent-base');
-  const context = JSON.parse(Buffer.from(base.args[base.args.indexOf('--context') + 1], 'base64').toString('utf8'));
-  assert.deepEqual(context.workspaces, [alpha, beta]);
-  assert.deepEqual(context.writeRoots, [WRITE_ROOT]);
-  assert.deepEqual(context.workshopServers.map((item) => item.workspace), [alpha, beta]);
-  assert.equal(context.workshopServers[0].serverName, shops[0].serverName);
+  assert.equal(servers.some((server) => server.serverName === 'my-agent-base'), false, '基础包 MCP 已退役，不再启动');
+  assert.deepEqual(shops.map((server) => server.workspace), [alpha, beta], '工作区参数要带到 spec 里供 Host 生成提示词');
+  // 服务名只由目录决定，和顺序无关
+  assert.match(shops[0].serverName, /^my-workshop-/);
+  assert.match(shops[1].serverName, /^my-workshop-/);
 });
 
-test('buildMcpServers：多工作区的名字与 prompt 映射一致，且不随顺序变化', async () => {
+test('buildMcpServers：多工作区的名字稳定，workspace 字段与启动参数一一对应（agent-toolkit/workspaceArg）', async () => {
   const alpha = await workspace('alpha');
   const beta = await workspace('beta');
   const catalog = {
-    'my-workshop': { transport: 'stdio', command: 'node', args: ['mcp.mjs'], workshopArg: true },
-    'my-agent-base': { transport: 'stdio', command: 'node', args: ['base.mjs'], contextArg: true },
+    'agent-toolkit': { transport: 'stdio', command: 'node', args: ['mcp.mjs'], workspaceArg: true },
   };
   const build = (list) => {
-    const member = normalizeMember({ id: 'm-test', kind: 'dispatched', mcp: ['my-agent-base', 'my-workshop'] });
+    const member = normalizeMember({ id: 'm-test', kind: 'dispatched', mcp: ['agent-toolkit'] });
     dispatchMember(member, list);
     return buildMcpServers({ member, memberDir: 'C:/tmp/member', catalog, root: 'C:/agent' });
-  };
-  const shopsOf = (servers) => servers.filter((server) => server.serverName.startsWith('my-workshop'));
-  const contextOf = (servers) => {
-    const base = servers.find((server) => server.serverName === 'my-agent-base');
-    return JSON.parse(Buffer.from(base.args[base.args.indexOf('--context') + 1], 'base64').toString('utf8'));
   };
 
   const forward = build([alpha, beta]);
   const backward = build([beta, alpha]);
-  // 同名工作区的服务名必须双向一致：alpha 在两个顺序里都是同一个名字
   const nameOf = (servers, dir) => {
-    const shop = shopsOf(servers).find((server) => server.args[server.args.indexOf('--workshop') + 1] === dir);
+    const shop = servers.find((server) => server.args[server.args.indexOf('--workshop') + 1] === dir);
     return shop?.serverName;
   };
   assert.equal(nameOf(forward, alpha), nameOf(backward, alpha));
   assert.equal(nameOf(forward, beta), nameOf(backward, beta));
   assert.notEqual(nameOf(forward, alpha), nameOf(forward, beta));
-
-  // 基础包上下文里的映射必须与真实起的进程一一对应（提示词与工具不会错位）
   for (const servers of [forward, backward]) {
-    const context = contextOf(servers);
-    for (const item of context.workshopServers) {
-      assert.equal(nameOf(servers, item.workspace), item.serverName);
+    assert.equal(servers.length, 2);
+    for (const server of servers) {
+      const dir = server.args[server.args.indexOf('--workshop') + 1];
+      assert.equal(server.workspace, dir, 'spec.workspace 必须与 --workshop 参数一致');
+      assert.equal(nameOf(servers, dir), server.serverName);
     }
-    assert.equal(context.workshopServers.length, 2);
   }
 });
 
-test('buildMcpServers：没挂 my-workshop 时不起车间进程，上下文也没有映射', async () => {
+test('buildMcpServers：旧基础包/人格配置不再启动任何进程', async () => {
   const alpha = await workspace('alpha');
   const catalog = {
     'my-agent-base': { transport: 'stdio', command: 'node', args: ['base.mjs'], contextArg: true },
+    persona: { transport: 'stdio', command: 'node', args: ['persona.mjs'], contextArg: true },
   };
-  const member = normalizeMember({ id: 'm-test', kind: 'dispatched', mcp: ['my-agent-base'] });
+  const member = normalizeMember({ id: 'm-test', kind: 'dispatched', mcp: ['my-agent-base', 'persona'] });
   dispatchMember(member, [alpha]);
-  // 派遣会自动挂上 my-workshop（管工作区要用它）；这里模拟用户又把它取消勾选
-  member.mcp = member.mcp.filter((name) => name !== 'my-workshop');
+  member.mcp = ['my-agent-base', 'persona'];
   const servers = buildMcpServers({ member, memberDir: 'C:/tmp/member', catalog, root: 'C:/agent' });
-  assert.equal(servers.length, 1);
-  const base = servers[0];
-  const context = JSON.parse(Buffer.from(base.args[base.args.indexOf('--context') + 1], 'base64').toString('utf8'));
-  assert.deepEqual(context.workshopServers, []);
-  assert.deepEqual(context.workspaces, [alpha]);
-});
-
-test('文件工具：特派委员也写不进工作区，只能写 C:/agent', async () => {
-  const alpha = await workspace('alpha');
-  const member = normalizeMember({ id: 'm-test', kind: 'central', mcp: [] });
-  dispatchMember(member, [alpha]);
-  const tools = createFileTools({
-    writeRoot: member.writeRoot, writeRoots: member.writeRoots, memberDir: 'C:/tmp/member', getSessionId: () => '',
-  });
-  const write = tools.find((tool) => tool.name === 'write');
-  const edit = tools.find((tool) => tool.name === 'edit');
-  await assert.rejects(() => write.execute({ file_path: path.join(alpha, 'x.txt'), content: 'x' }), /WRITE_OUTSIDE/);
-  await assert.rejects(() => edit.execute({ file_path: path.join(alpha, 'x.txt'), oldText: 'a', newText: 'b' }), /EDIT_OUTSIDE/);
-});
-
-test('dispatchMember：派出去时自动挂上 my-workshop（目录里有这个服务才挂）', async () => {
-  const alpha = await workspace('alpha');
-  const catalog = { 'my-workshop': { transport: 'stdio' } };
-  const member = normalizeMember({ id: 'm-test', kind: 'central', mcp: ['persona', 'my-agent-base'] });
-  dispatchMember(member, [alpha], catalog);
-  assert.ok(member.mcp.includes('my-workshop'));
-  const again = normalizeMember({ id: 'm-test2', kind: 'central', mcp: ['persona'] });
-  dispatchMember(again, [alpha], catalog);
-  assert.equal(again.mcp.filter((name) => name === 'my-workshop').length, 1);
-
-  // 目录里没有 my-workshop（例如刚克隆、data/mcp.json 还没建）就不硬塞
-  const bare = normalizeMember({ id: 'm-test3', kind: 'central', mcp: ['persona'] });
-  dispatchMember(bare, [alpha], {});
-  assert.equal(bare.mcp.includes('my-workshop'), false);
+  assert.equal(servers.length, 0);
 });

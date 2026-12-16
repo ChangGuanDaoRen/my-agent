@@ -105,12 +105,13 @@ function buildPrompt({ userText, batch, prev, last }) {
 const registry = new Map();
 const keyOf = (member, session) => `${member.id}/${session.id}`;
 
-/* 旁白能不能跑，看这位委员的 my-agent-base 这个 MCP 开没开（2026-12-13 用户令）：
-   它属于 my-agent-base 那一组的开关，同开同关。关掉时就一句话也不说，
-   但那条三行区域照旧占位（屏幕不跳）。member.mcp 是老数据里没写全的委员：按开算，不凭猜一键全关。 */
+/* 旁白是 Host 自己的功能，不再由外部基础包 MCP 开关决定：
+   默认开启；用户或 Host 配置可显式关闭（member.narration === false 或 MY_AGENT_NARRATE=off）。
+   关掉时就一句话也不说，但那条三行区域照旧占位（屏幕不跳）。 */
 function narrationEnabled(member) {
-  if (!Array.isArray(member?.mcp)) return true;
-  return member.mcp.includes('my-agent-base');
+  if (process.env.MY_AGENT_NARRATE === 'off') return false;
+  if (member?.narration === false) return false;
+  return true;
 }
 
 export function createNarrator({ member, session, text, emit }) {

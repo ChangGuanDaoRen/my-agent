@@ -5,7 +5,7 @@
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
-  ROOT, memberDir, loadMember, saveMember, now, appendTranscript, suggestTitle,
+  ROOT, CODE_ROOT, memberDir, loadMember, saveMember, now, appendTranscript, suggestTitle,
 } from './store.mjs';
 import { running, children } from './runtime.mjs';
 import { poke } from './events.mjs';
@@ -172,7 +172,7 @@ function spawnHost(member) {
   const cwd = member.cwd ?? member.workspace;
   let child;
   try {
-    child = spawn(process.execPath, [path.join(ROOT, 'kernel', 'main.mjs'), '--serve'], {
+    child = spawn(process.execPath, [path.join(CODE_ROOT, 'kernel', 'main.mjs'), '--serve'], {
       cwd,
       env: memberEnv(member),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -282,7 +282,7 @@ function ensureHost(member) {
 
 function spawnOnce(member, session, text, mode = '') {
   const cwd = prepareSession(member, session);
-  const args = [path.join(ROOT, 'kernel', 'main.mjs'), '--json'];
+  const args = [path.join(CODE_ROOT, 'kernel', 'main.mjs'), '--json'];
   if (mode === 'plan') args.push('--mode', 'plan');
   args.push(text);
   let child;

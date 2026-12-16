@@ -1,5 +1,4 @@
-// 人格提示词的纯函数实现：persona.md + memory/core.md。
-// 搬进 persona MCP 之后，委员挂不挂它决定有没有人格与核心记忆。
+// 人格与核心记忆纯函数（原 agent-persona/prompt.mjs 合并进 Host 内部 Prompt Composer）。
 import fs from 'node:fs';
 import path from 'node:path';
 

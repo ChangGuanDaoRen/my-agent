@@ -6,7 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { mergeHandoff, readHandoff, writeHandoff, handoffFileOf, renderHandoff, emptyHandoff } from '../kernel/handoff.mjs';
-import { createHandoffTools } from '../kernel/handoff-tool.mjs';
+import { createHostTools } from '../kernel/tools/index.mjs';
 
 const dirs = [];
 after(async () => {
@@ -84,18 +84,6 @@ test('读写：原子落盘、坏文件当没有', async () => {
   assert.equal(await readHandoff(memberDir, 's-1'), null);
 });
 
-test('交接工具是 MCP 工具：execute 需要内核注入的 session_id，写完能读回', async () => {
-  const home = await tempHome();
-  const memberDir = path.join(home, 'member');
-  const [update, read] = createHandoffTools(memberDir);
-  assert.equal(update.name, 'handoff_update');
-  await update.execute({ session_id: 's-tool', goal: '工具测试', facts: [{ text: '甲', verified: true }] });
-  const back = JSON.parse(await read.execute({ session_id: 's-tool' }));
-  assert.equal(back.goal, '工具测试');
-  assert.equal(back.facts[0].verified, true);
-  await assert.rejects(() => update.execute({ goal: '没有会话' }), /HANDOFF_NO_CONTEXT/);
-});
-
 test('内核：交接进系统提示词；模型调 MCP 的 handoff_update 后下一轮能读到更新', async () => {
   const home = await tempHome();
   process.env.MY_AGENT_HOME = home;
@@ -103,7 +91,7 @@ test('内核：交接进系统提示词；模型调 MCP 的 handoff_update 后�
   await fs.mkdir(path.join(memberDir, 'memory'), { recursive: true });
   await writeHandoff(memberDir, 's-h', { goal: '把第三节改完', acceptance: ['字数不超过 800'] });
   const server = await mockServer([
-    call('mcp__my-agent-base__handoff_update', { facts: [{ text: '第三节已有 640 字', verified: true, source: 'read 第 12 行' }], next: ['压缩到 800 以内'] }),
+    call('handoff_update', { facts: [{ text: '第三节已有 640 字', verified: true, source: 'read 第 12 行' }], next: ['压缩到 800 以内'] }),
     text('已记下，继续。'),
     text('第二轮。'),
   ]);
@@ -111,7 +99,7 @@ test('内核：交接进系统提示词；模型调 MCP 的 handoff_update 后�
   try {
     const { runTurn } = await import('../kernel/agent.mjs');
     const runtime = {
-      tools: createHandoffTools(memberDir).map((tool) => ({ ...tool, name: `mcp__my-agent-base__${tool.name}` })),
+      tools: createHostTools({ memberDir, root: home, skillsRoot: path.join(home, 'data', 'skills'), writeRoots: [path.join(home, 'write')] }),
       stats: { mcpMs: 0 }, close() {},
     };
     const out = await runTurn({ member: { id: 'm', name: 't' }, memberDir, sessionId: 's-h', text: '继续', emit: (event) => events.push(event), llm: llmFor(server.baseUrl), runtime });

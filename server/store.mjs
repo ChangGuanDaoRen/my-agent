@@ -4,9 +4,14 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { running } from './runtime.mjs';
+import { catalogSkills, saveSkillCatalog, availableSkills } from '../kernel/prompt/skills.mjs';
+import { RETIRED_MCP_NAMES } from '../kernel/mcp/policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const ROOT = path.resolve(HERE, '..');
+// 2026-12-16：ROOT 尊重 MY_AGENT_HOME（与 kernel/model.mjs 一致）。
+// 以前写死仓库根，测试设了 MY_AGENT_HOME 也照样读真实 models.json、往真实 data/members 写。
+export const CODE_ROOT = path.resolve(HERE, '..');
+export const ROOT = process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGENT_HOME) : CODE_ROOT;
 export const DATA = path.join(ROOT, 'data');
 export const MEMBERS = path.join(DATA, 'members');
 export const MCP_FILE = path.join(DATA, 'mcp.json');
@@ -105,16 +110,12 @@ export function defaultModel() {
   return MODELS.default ?? { provider: 'work-hub', model: 'deepseek-v4.1-flash' };
 }
 
-/** 技能库里 requiresMcp 命中的技能 id（与运行时「挂 MCP 自动启用」同一套规则）。 */
+/** 标准 Skill 目录里要求某个 MCP 的技能名（兼容旧 requiresMcp 字段；旧 my-workshop 映射到 agent-toolkit）。 */
 function autoSkills(mcpName) {
-  try {
-    const data = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'skills.json'), 'utf8'));
-    return (data.skills ?? [])
-      .filter((skill) => skill && skill.requiresMcp === mcpName && typeof skill.id === 'string')
-      .map((skill) => skill.id);
-  } catch {
-    return [];
-  }
+  const wanted = mcpName === 'my-workshop' ? 'agent-toolkit' : mcpName;
+  return catalogSkills({ root: ROOT })
+    .filter((skill) => skill && (skill.requiresMcp === mcpName || skill.requiresMcp === wanted) && typeof skill.name === 'string')
+    .map((skill) => skill.id);
 }
 
 export function createMember({ name, kind = 'central', workspace, workspaces, persona, tagline, model }) {
@@ -150,14 +151,18 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
     writeRoot: WRITE_ROOT,
     writeRoots: [WRITE_ROOT],
     model: normalizeModel(model) ?? defaultModel(),
-    // 只默认挂目录里真实存在的服务器；目录为空时不要给委员一个“已接”的假象。
-    // 中央：基础包 + 记忆 + 搜索 + 机器事实；特派再加车间（以及车间相关的技能）。
-    mcp: (central
-      ? ['persona', 'my-agent-base', 'memory', 'search', 'machine']
-      : ['persona', 'my-agent-base', 'memory', 'search', 'machine', 'my-workshop']
-    ).filter((name) => Object.prototype.hasOwnProperty.call(mcpCatalog(), name)),
-    // 特派默认带上「 requiresMcp=my-workshop 」的技能，与挂 MCP 自动启用的规则一致。
-    skills: central ? [] : autoSkills('my-workshop'),
+    // 只默认挂目录里真实存在的 Domain MCP；内置工具、人格、规则、Skill 不再依赖外部 MCP。
+    // 中央：记忆 + 搜索 + 机器事实（如有浏览器服务也默认接上）；特派再加执行引擎 agent-toolkit（旧键 my-workshop 兼容）。
+    mcp: (() => {
+      const catalog = mcpCatalog();
+      const has = (name) => Object.prototype.hasOwnProperty.call(catalog, name);
+      const base = ['memory', 'search', 'machine', 'browser'].filter(has);
+      if (central) return base;
+      const engine = has('agent-toolkit') ? 'agent-toolkit' : (has('my-workshop') ? 'my-workshop' : '');
+      return engine ? [...base, engine] : base;
+    })(),
+    // 旧字段保留给面板迁移；标准 Skill 可用性由 skills 目录 + 禁用配置决定，空数组表示未做显式限定。
+    skills: [],
     sessions: [],
     createdAt: now(),
     lastActiveAt: null,
@@ -229,6 +234,9 @@ export function normalizeMember(member) {
   member.writeRoot = WRITE_ROOT;
   member.writeRoots = [WRITE_ROOT];
   if (!Array.isArray(member.mcp)) member.mcp = [];
+  // 旧成员记录里的 persona / my-agent-base 等已退役 MCP 读时忽略，不删盘上旧文件。
+  member.mcp = member.mcp.map(String).filter((name) => !RETIRED_MCP_NAMES.has(name));
+  member.mcp = [...new Set(member.mcp)];
   if (!Array.isArray(member.sessions)) member.sessions = [];
   if (!member.model || typeof member.model !== 'object' || !member.model.provider || !member.model.model) {
     member.model = defaultModel();
@@ -253,12 +261,13 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
   member.workspace = list[0];
   member.writeRoot = WRITE_ROOT;
   member.writeRoots = [WRITE_ROOT];
-  // 派出去就是要管工作区：没挂 my-workshop 的顺手挂上（目录里真有这个服务才挂）。
+  // 派出去就是要管工作区：没挂执行引擎的顺手挂上（优先 agent-toolkit，旧键 my-workshop 兼容）。
   // catalog 可传进来：目录里没有 data/mcp.json 时（例如刚克隆）测试也能覆盖这条规则。
   if (!Array.isArray(member.mcp)) member.mcp = [];
-  if (Object.prototype.hasOwnProperty.call(catalog, 'my-workshop') && !member.mcp.includes('my-workshop')) {
-    member.mcp = [...member.mcp, 'my-workshop'];
-  }
+  const engine = Object.prototype.hasOwnProperty.call(catalog, 'agent-toolkit')
+    ? 'agent-toolkit'
+    : (Object.prototype.hasOwnProperty.call(catalog, 'my-workshop') ? 'my-workshop' : '');
+  if (engine && !member.mcp.includes(engine)) member.mcp = [...member.mcp, engine];
   return member;
 }
 
@@ -388,20 +397,15 @@ export function memberSummary(member) {
 export const SKILLS_FILE = path.join(DATA, 'skills.json');
 
 export function skillsCatalog() {
-  const data = readJson(SKILLS_FILE, { skills: [] });
-  return Array.isArray(data.skills) ? data.skills : [];
+  return catalogSkills({ root: ROOT });
 }
 export function saveSkillsCatalog(skills) {
-  writeJson(SKILLS_FILE, { skills });
+  saveSkillCatalog({ root: ROOT, skills });
 }
 
-/** 有效技能：显式勾选的 + 「挂了某个 MCP 就自动启用」的。 */
-export function effectiveSkillIds(member, catalog = skillsCatalog()) {
-  const chosen = new Set(Array.isArray(member.skills) ? member.skills : []);
-  for (const skill of catalog) {
-    if (skill.requiresMcp && (member.mcp ?? []).includes(skill.requiresMcp)) chosen.add(skill.id);
-  }
-  return [...chosen];
+/** 有效技能名：标准 Skill 目录发现后按禁用配置与委员选择计算（空 skills 表示默认全部可用）。 */
+export function effectiveSkillIds(member) {
+  return availableSkills({ member, mounted: member.mcp ?? [], root: ROOT }).map((skill) => skill.name);
 }
 
 

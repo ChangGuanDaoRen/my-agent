@@ -3,14 +3,19 @@
 //   session / status / thinking / text / tool_call / tool_result / final
 // 约定：thinking 是增量（前端追加），text 是累计全文（前端覆盖）。
 import { streamChat } from './llm.mjs';
-import { connect, textOf } from './mcp.mjs';
+import { createRuntime } from './mcp/manager.mjs';
+import { isParallelReadOnly, isPlanAllowed } from './mcp/policy.mjs';
+import { composeSystemPrompt } from './prompt/composer.mjs';
 import { loadHistory, appendHistory, rewriteHistory, sessionFile, appendEvent } from './session.mjs';
 import { queueFileOf, takeQueue, appendQueueMany } from './queue.mjs';
-import { readHandoff, renderHandoff } from './handoff.mjs';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import pathMod from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+export { createRuntime } from './mcp/manager.mjs';
+export { isParallelReadOnly, isPlanAllowed } from './mcp/policy.mjs';
+export { renderMcpInstructions } from './prompt/composer.mjs';
 
 // 步数不再设上限（2026-12-12 用户要求）：只受停止信号与模型自己交回 final 约束。
 // 保留 llm.maxSteps 作为可选的手动阔值（models.json 里显式写了才会生效）。
@@ -19,18 +24,6 @@ const DEFAULT_MAX_STEPS = Infinity;
 // 中间被挖掉，模型看不到全量。设 0 表示不切。
 const RESULT_CLIP_CHARS = 0;
 
-// 可并行的可信只读工具：白名单写在这里，是本地策略。
-// 不读外部 MCP 自报的 readOnlyHint——那是远端自己说的，不能当权限用。
-const PARALLEL_READONLY = new Set(['read', 'ls', 'grep', 'glob', 'search_sessions', 'memory_context', 'memory_search', 'memory_get', 'memory_recall']);
-// MCP 的只读动词按后缀认：list / inspect / status / stats / result / wait / validate_program。
-const PARALLEL_READONLY_SUFFIX = /__(list|inspect|status|stats|result|wait|validate_program)$/;
-
-export function isParallelReadOnly(name) {
-  if (typeof name !== 'string' || name === '') return false;
-  if (PARALLEL_READONLY.has(name)) return true;
-  if (!name.startsWith('mcp__')) return false;
-  return PARALLEL_READONLY_SUFFIX.test(name);
-}
 // 同类调用的防刷阀也关掉（2026-12-13）：用 Infinity 而不是删代码，
 // 哪天真要重新收紧，改这一个数就行。
 const TOOL_CONSECUTIVE_LIMIT = Infinity;
@@ -75,65 +68,6 @@ function clipResult(text) {
 // 同一工具 + 同一参数连续调用超过这个次数就判空转。2026-12-13 按用户令关掉（Infinity）；
 // 这条是 2026-12-11 一轮里 memory_context 同参被调了 145 次之后才加的。
 const TOOL_REPEAT_LIMIT = Infinity;
-
-// 规划模式（2026-12-13 改名，参照 dsh 的 plan mode）：只调查与设计，不动手。
-// 与 dsh 的差别：dsh 把「硬性只读」交给沙箱轴，模式本身只贡献提示词；
-// 我们这套工具没有沙箱轴，所以仍用工具过滤把写类工具挡掉——两种做法目的相同：规划期间不能动东西。
-const PLAN_BLOCKED = new Set(['write', 'edit', 'remember', 'memory_add', 'memory_supersede', 'machine_append']);
-// 规划模式唯一允许的写操作：把规划写成一份文件（工具在 my-agent-base 里，只落在委员目录的 plans/ 下）。
-const PLAN_WRITE_TOOL = 'write_plan';
-const PLAN_SECTION = [
-  '## 当前模式：规划（只调查与设计，产出是一份文件）',
-  '- 这一轮只调查与设计：读文件、查资料、问委员长；不改其他文件、不派车间施工、不写记忆。',
-  '- 产出只有一样：把规划写成一份文件，用 write_plan（标题 + 正文）。它是规划模式里唯一能写东西的工具。',
-  '- 那份文件里写：目标；已核实的事实（每句带证据，没证据的标「我推断」）；步骤与验收；风险与不做的事；需要点头的决定（一次只问一件，说清不做的后果）。',
-  '- 聊天里只回两样：文件路径一行，以及需要点头的决定（没有就不写）。不要把规划的正文再抄一遍。',
-  '- 不确定的地方写「不确定」，不要用肯定句盖过去。',
-  '- 写完就停：等委员长点头再动手；非要动手才能验证的，在文件里写清需要做什么。',
-].join(String.fromCharCode(10));
-
-// 规划模式的工具白名单：只有明确列出的只读/查询工具放行，未知工具、未登记工具一律拒绝。
-// 以前是黑名单（没命中就放行）：新挂一个 MCP 就等于在规划模式下拿到了写权限。
-const PLAN_ALLOWED_SHORT = new Set([
-  // my-agent-base：读与查
-  'read', 'ls', 'glob', 'grep', 'search_sessions', 'handoff_read',
-  // 记忆：只许查不许写
-  'memory_search', 'memory_get',
-  // 联网检索：只读
-  'search', 'fetch',
-  // 本机事实：只读
-  'machine_sections', 'machine_get', 'machine_search',
-  // 人格与简报
-  'identity', 'briefing',
-  // GitHub 只读（基础包）
-  'github_read_file', 'github_list_issues', 'github_get_issue', 'github_search_repos', 'github_search_code',
-  // 规划模式唯一的写口子
-  PLAN_WRITE_TOOL,
-]);
-// 服务级白名单：只有本地可信的这几个 MCP 才可能进白名单。
-// 不读外部 MCP 自报的 readOnlyHint——它只是自述，不是本地策略。
-const PLAN_ALLOWED_SERVERS = new Set(['my-agent-base', 'memory', 'search', 'machine', 'persona']);
-
-function planAllows(tool) {
-  const name = String(tool?.name ?? '');
-  if (name === '') return false;
-  let server = '';
-  let shortName = name;
-  if (name.startsWith('mcp__')) {
-    const at = name.indexOf('__', 5);
-    if (at > 0) {
-      server = name.slice(5, at);
-      shortName = name.slice(at + 2);
-    }
-  }
-  if (server === '' || !PLAN_ALLOWED_SERVERS.has(server)) return false;
-  if (shortName === PLAN_WRITE_TOOL) return true;
-  return PLAN_ALLOWED_SHORT.has(shortName);
-}
-
-function wireToolName(server, tool) {
-  return `mcp__${server}__${tool}`;
-}
 
 /**
  * 给 assistant 消息补 reasoning_content（只在 provider 需要时）。
@@ -183,149 +117,6 @@ function parseArgs(raw) {
     };
   }
   return { ok: true, value: parsed };
-}
-
-/**
- * 组装一轮要用的工具：委员自己的 read/write + 每个 MCP 服务器暴露的工具。
- * 常驻模式下这个结果会被复用，不必每轮重连 MCP——那是每轮一两秒的开销。
- */
-export async function createRuntime({ member, memberDir, emit, getSessionId }) {
-  // 内置文件工具已搬进 my-agent-base MCP；内核不再自带任何工具，挂了才有。
-  const tools = [];
-  const specs = member.mcpServers ?? [];
-  const sessions = [];
-  const startedAt = Date.now();
-
-  // 并行连接：三个服务器串行时会串出 1～4 秒首字延迟。allSettled 保证
-  // 一个服务器挂了只影响它自己，其他工具照常可用。
-  const results = await Promise.allSettled(specs.map(async (spec) => {
-    const at = Date.now();
-    const session = connect(spec);
-    try {
-      const list = await session.start();
-      return { session, list, ms: Date.now() - at };
-    } catch (error) {
-      // start 失败时子进程可能已经拉起来了：不关就会留下一个没人管的服务器进程。
-      session.close();
-      throw error;
-    }
-  }));
-
-  const servers = [];
-  for (let index = 0; index < specs.length; index += 1) {
-    const spec = specs[index];
-    const settled = results[index];
-    if (settled.status === 'rejected') {
-      const error = settled.reason;
-      servers.push({ server: spec.serverName, ok: false, error: String(error?.message ?? error).slice(0, 200) });
-      emit?.({ type: 'status', phase: 'mcp_failed', server: spec.serverName, error: String(error?.message ?? error) });
-      continue;
-    }
-    const { session, list, ms } = settled.value;
-    sessions.push(session);
-    servers.push({ server: spec.serverName, ok: true, ms, tools: list.length });
-    for (const tool of list) {
-      const wireName = wireToolName(spec.serverName, tool.name);
-      // 同名工具不覆盖：覆盖会让先连上的服务器静默失效，排障时极难发现。
-      if (tools.some((item) => item.name === wireName)) {
-        emit?.({ type: 'status', phase: 'mcp_tool_conflict', server: spec.serverName, tool: wireName });
-        continue;
-      }
-      tools.push({
-        name: wireName,
-        description: tool.description ?? '',
-        parameters: tool.inputSchema ?? { type: 'object', properties: {} },
-        // signal 一路传到 MCP 的 tools/call：点停止时卡在工具里的调用要能立刻断。
-        execute: async (args, ctx = {}) => textOf(await session.call(tool.name, args, ctx.signal), {
-          serverName: spec.serverName,
-          toolName: tool.name,
-        }),
-      });
-    }
-  }
-
-  const mcpMs = Date.now() - startedAt;
-  if (specs.length > 0) emit?.({ type: 'status', phase: 'mcp_ready', ms: mcpMs, servers });
-  return {
-    tools,
-    stats: { mcpMs, servers },
-    close() {
-      for (const session of sessions) session.close();
-    },
-  };
-}
-
-/**
- * 每轮自动取记忆背景：
- *   1. 先调 memory_context（本地检索，带主题词覆盖判断）；
- *   2. 如果它说命中弱（weak_coverage / topic_miss / no_match…）或没条目，
- *      再用 memory_search 拿 top 5——疑问句往往只有 search 能命中。
- * 返回格式化文本；没有记忆 MCP / 都失败 → null（不拖垮整轮）。
- */
-const MEMORY_WEAK = new Set(['weak_coverage', 'topic_miss', 'topic_absent', 'low_confidence', 'no_match', 'budget_too_small', 'unconsolidated']);
-
-// 口语问句里的疑问词、人称、客套话会把检索带偏（"我师兄叫什么名字" 命中的全是无关条目）。
-// 去掉这些词，只留实词给 memory_search 用；memory_context 仍用原句（它要完整句子判主题）。
-const QUERY_STOP = [
-  '我们', '你们', '他们', '我', '你', '他', '她', '它',
-  '的', '了', '吗', '呢', '啊', '吧', '呀',
-  '什么', '啥', '叫', '名字', '称呼',
-  '直接答', '别调工具', '不要调工具', '帮我', '告诉我', '说一下', '一下',
-  '能不能', '可不可以', '是不是', '到底', '究竟', '为什么', '怎么', '如何', '多少', '哪里', '谁',
-  '查一下', '查查', '看看', '找找', '搜索', '请',
-  '？', '?', '！', '!', '。', '，', ',', '、', '：', ':', '；', ';', '\n',
-];
-
-function cleanQuery(text) {
-  let out = String(text ?? '');
-  for (const word of QUERY_STOP) out = out.split(word).join(' ');
-  return out.replace(/\s+/g, ' ').trim();
-}
-
-async function prefetchMemory(runtime, text) {
-  const ctxTool = runtime.tools.find((item) => item.name === 'mcp__memory__memory_context');
-  const searchTool = runtime.tools.find((item) => item.name === 'mcp__memory__memory_search');
-  if (!ctxTool && !searchTool) return null;
-
-  const task = String(text ?? '').slice(0, 300);
-  const keywords = cleanQuery(task);
-  let strong = null;
-
-  if (ctxTool) {
-    try {
-      const raw = await ctxTool.execute({ task, budget: 1500 });
-      const parsed = JSON.parse(String(raw ?? ''));
-      const memories = Array.isArray(parsed.memories) ? parsed.memories : [];
-      const weak = memories.length === 0 || (parsed.warnings ?? []).some((code) => MEMORY_WEAK.has(code));
-      if (!weak) strong = parsed;
-    } catch {
-      /* 上下文检索失败就退到 search */
-    }
-  }
-
-  const lines = [];
-  if (strong) {
-    if (strong.context_summary) lines.push(`摘要：${strong.context_summary}`);
-    for (const item of strong.memories ?? []) {
-      lines.push(`- [${item.id}] ${item.title}`);
-      if (item.body) lines.push(`  ${String(item.body).replace(/\s+/g, ' ').slice(0, 600)}`);
-    }
-    return lines.join(String.fromCharCode(10));
-  }
-
-  if (searchTool) {
-    try {
-      const raw = await searchTool.execute({ query: keywords || task, topK: 5 });
-      const items = JSON.parse(String(raw ?? ''));
-      for (const item of Array.isArray(items) ? items : []) {
-        const snippet = String(item.snippet ?? '').replace(/\s+/g, ' ').slice(0, 160);
-        lines.push(`- [${item.id}] ${item.title}（相关度 ${Number(item.score ?? 0).toFixed(0)}）${snippet ? `：${snippet}` : ''}`);
-      }
-    } catch {
-      /* 检索失败就不注入 */
-    }
-  }
-  return lines.length > 0 ? lines.join(String.fromCharCode(10)) : null;
 }
 
 // ---------------- 图片附件 ----------------
@@ -669,66 +460,16 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   const ownRuntime = runtime === undefined;
   const active = runtime ?? await createRuntime({ member, memberDir, emit, getSessionId: () => sessionId });
   const tools = active.tools;
-  const availableTools = planMode ? tools.filter(planAllows) : tools;
+  const availableTools = planMode ? tools.filter(isPlanAllowed) : tools;
 
-  // 人格与核心记忆由 persona MCP 提供；基础段落由 my-agent-base MCP 提供。
-  // 两个都不挂时系统提示词为空——这是「全部可关」的预期效果。
-  // 两个内部 MCP 并行取，首字延迟从「两者相加」变成「取较慢的那个」。
-  const personaTool = tools.find((tool) => tool.name === 'mcp__persona__identity');
-  const briefingTool = tools.find((tool) => tool.name === 'mcp__my-agent-base__briefing');
-  const identityTask = personaTool
-    ? (async () => {
-      try {
-        const value = await personaTool.execute({});
-        if (typeof value === 'string' && value.trim() !== '') {
-          emit({ type: 'status', phase: 'identity', chars: value.length });
-          return value.trim();
-        }
-      } catch (error) {
-        emit({ type: 'status', phase: 'identity_failed', error: String(error?.message ?? error) });
-      }
-      return '';
-    })()
-    : Promise.resolve('');
-  const briefingTask = briefingTool
-    ? (async () => {
-      try {
-        const value = await briefingTool.execute({});
-        if (typeof value === 'string' && value.trim() !== '') {
-          emit({ type: 'status', phase: 'briefed', chars: value.length });
-          return value.trim();
-        }
-      } catch (error) {
-        emit({ type: 'status', phase: 'briefing_failed', error: String(error?.message ?? error) });
-      }
-      return '';
-    })()
-    : Promise.resolve('');
-  // 身份、基础段、历史压缩、记忆预取互不依赖，一起等；首字前少串几次本地/网络往返。
   const historyTask = compactHistory({ memberDir, sessionId, history: loadHistory(memberDir, sessionId), llm, emit, signal, onUsage: (usage) => addUsage(turnUsage, usage) });
-  const memoryTask = prefetchMemory(active, text);
-  const [identityText, briefingText, history, memory] = await Promise.all([identityTask, briefingTask, historyTask, memoryTask]);
-  let system = '';
-  if (identityText) system = identityText;
-  if (briefingText) system += `${system ? String.fromCharCode(10, 10) : ''}${briefingText}`;
-  if (memory !== null) {
-    system += `${String.fromCharCode(10, 10)}## 记忆背景（每轮自动检索，已给过，不必再调 memory_context）${String.fromCharCode(10)}${memory}`;
-    emit({ type: 'status', phase: 'memory_prefetched', chars: memory.length });
-  }
-  if (planMode) {
-    system += `${String.fromCharCode(10, 10)}${PLAN_SECTION}`;
-    emit({ type: 'status', phase: 'plan_mode', blockedTools: tools.length - availableTools.length });
-  }
-
-  // 长任务交接：有记录就放进系统提示词（换模型、刷新、压缩之后仍能接上）。
-  const handoff = await readHandoff(memberDir, sessionId);
-  if (handoff) {
-    const text = renderHandoff(handoff);
-    if (text !== '') {
-      system += `${String.fromCharCode(10, 10)}## 任务交接（上次记的；标「未核实」的是推断）${String.fromCharCode(10)}${text}`;
-      emit({ type: 'status', phase: 'handoff_loaded', chars: text.length });
-    }
-  }
+  const [history, composed] = await Promise.all([
+    historyTask,
+    composeSystemPrompt({ member, memberDir, sessionId, runtime: active, text, emit, planMode }),
+  ]);
+  let system = composed.text;
+  if (planMode) emit({ type: 'status', phase: 'plan_mode', blockedTools: tools.length - availableTools.length });
+  system += `${String.fromCharCode(10, 10)}长任务（跨多轮、会换模型、中途要停）在阶段完成时用 handoff_update 记一笔：目标、验收、已核实事实（带来源）、已完成、产物路径、失败、未决、下一步；只记结论与指针，推断标 verified:false。`;
 
   const messages = [
     // 系统提示词为空时不要塞一条空 system 消息：多数服务会把它当真，白白占一个位置的解析成本。
@@ -748,13 +489,10 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   }
   // 用户原话产生即落盘（pi 的做法：每条消息 append 一次，不等整轮结束）
   appendHistory(memberDir, sessionId, [messages[turnStart]]);
-  // 这三个是「内部工具」：内核自己调用并把结果拼进提示词，不该再挂给模型，否则它会重复调。
-  // memory_context 在记忆已注入时才隐藏；identity / briefing 永远隐藏。
-  const hiddenTools = new Set(['mcp__persona__identity', 'mcp__my-agent-base__briefing']);
-  if (memory !== null) hiddenTools.add('mcp__memory__memory_context');
+  // memory_context 在记忆已注入时隐藏，避免模型重复调用；人格/规则/技能索引不是模型工具，由 Host 直接组装。
+  const hiddenTools = new Set();
+  if (composed.meta?.memoryPrefetched) hiddenTools.add('mcp__memory__memory_context');
   const chatTools = availableTools.filter((tool) => !hiddenTools.has(tool.name));
-
-  system += `${String.fromCharCode(10, 10)}长任务（跨多轮、会换模型、中途要停）在阶段完成时用 handoff_update 记一笔：目标、验收、已核实事实（带来源）、已完成、产物路径、失败、未决、下一步；只记结论与指针，推断标 verified:false。`;
 
   let answer = '';
   let lastUsage = null;
@@ -961,10 +699,10 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
             if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
             // remember 由委员级 MCP 提供，它自己不知道当前会话；这里补给来源会话。
             // remember 与交接工具由 MCP 提供，它们不知道当前会话：这里补给它们。
-            const toolArgs = /__(remember|handoff_update|handoff_read)$/.test(tool.name)
+            const toolArgs = /(?:^|__)(remember|handoff_update|handoff_read)$/.test(tool.name)
               ? { ...args, session_id: sessionId }
               : args;
-            resultText = await tool.execute(toolArgs, { signal });
+            resultText = await tool.execute(toolArgs, { signal, sessionId, memberDir, member });
           } catch (error) {
             status = 'error';
             if (error?.name === 'AbortError') throw error; // 停止不是工具出错，不能吞
@@ -987,7 +725,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           ms, bytes: Buffer.byteLength(resultText, 'utf8'),
         });
         // 交接写入发生在 MCP 进程里；内核只按工具名补一条事件，面板与后续排查能看到
-        if (status === 'completed' && call.function.name.endsWith('__handoff_update')) {
+        if (status === 'completed' && /(?:^|__)handoff_update$/.test(call.function.name)) {
           emit({ type: 'handoff_updated', at: new Date().toISOString() });
           appendEvent(memberDir, sessionId, { type: 'handoff/update' });
         }

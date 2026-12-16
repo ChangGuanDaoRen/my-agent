@@ -1,5 +1,9 @@
-// 内核不再注入任何提示词：人格与核心记忆搬进 persona MCP，基础段落搬进 my-agent-base MCP。
-// 两个 MCP 都不挂时系统提示词为空。
+// 兼容入口：Prompt Composer 已拆到 kernel/prompt/ 各模块；保留导出给旧测试/调用。
+export { composeSystemPrompt, renderMcpInstructions, collectProjectRules, resolveAgentRoot } from './prompt/composer.mjs';
+export { buildIdentity } from './prompt/persona.mjs';
+export { loadRules, renderRules } from './prompt/rules.mjs';
+export { availableSkills, discoverSkills, loadSkill, readSkillReference, resolveSkillsRoot } from './prompt/skills.mjs';
+
 export function buildSystemPrompt() {
   return '';
 }

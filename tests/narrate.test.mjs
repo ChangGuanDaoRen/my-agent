@@ -101,12 +101,12 @@ test('一个思考轮次里的多个工具只发一次请求，内容含结果',
   narrator.close();
 });
 
-test('my-agent-base 这个 MCP 关掉时，旁白不跑（但区域仍由前端常驻）', async () => {
+test('Host 显式关闭旁白（member.narration=false）时不再发请求（区域仍由前端常驻）', async () => {
   const seen = [];
   installFetch(seen);
   const got = [];
   const narrator = createNarrator({
-    member: { ...MEMBER, id: 'm-off', mcp: ['memory', 'search'] },
+    member: { ...MEMBER, id: 'm-off', narration: false },
     session: { id: 's-off' }, text: '随便',
     emit: (event) => got.push(event),
   });
@@ -116,6 +116,14 @@ test('my-agent-base 这个 MCP 关掉时，旁白不跑（但区域仍由前端�
   assert.equal(seen.length, 0, '关了开关还在发旁白请求');
   assert.equal(got.length, 0);
   assert.equal(takeNarration({ id: 'm-off' }, { id: 's-off' }), null);
+  // MY_AGENT_NARRATE=off 也能全局关闭（不依赖某个 MCP 是否存在）
+  process.env.MY_AGENT_NARRATE = 'off';
+  const seen2 = [];
+  installFetch(seen2);
+  const offGlobal = createNarrator({ member: { ...MEMBER, id: 'm-off2' }, session: { id: 's-off2' }, text: '随便', emit: () => {} });
+  offGlobal.observe({ type: 'status', phase: 'step_start', step: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(seen2.length, 0);
   delete process.env.MY_AGENT_NARRATE;
 });
 

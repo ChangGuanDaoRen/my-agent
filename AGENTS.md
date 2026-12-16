@@ -1,67 +1,59 @@
 # AGENTS.md — my-agent
 
-本仓库是「本地面板 + 委员服务」。改代码前先读 `README.md` 与 `kernel/`、`server/`、`mcp/` 的分工，不要按别的项目的习惯重排结构。
+本仓库是 Agent Host：组织委员、会话、模型、工具、Prompt、Skill、Rules、Memory 与面板。改代码前先读 `README.md` 与 `kernel/`、`server/` 及外部资产边界，不要重排结构。
 
 ## 环境与依赖
 
 - Windows 为主，Node 26，纯 JavaScript ES Modules（`.mjs`）。
-- **零第三方依赖**：只用 Node 内置模块。要加依赖先说明理由，通常不该加。
+- **零第三方依赖**：运行时只用 Node 内置模块（`node_modules/` 是历史遗留，别照着 import）。
 - 不引入 Python 项目、数据库、向量库、外部记忆服务；持久化只用本地 JSON / JSONL。
-- 不引 `node_modules` 里的东西当运行时依赖（目录里的包是历史遗留，别照着 import）。
+- 外部资产：Rules 在 `../agent-rules`（默认，可用 `MY_AGENT_RULES_DIR` 覆盖）；Skills 在 `../agent-skills`（默认，可用 `MY_AGENT_SKILLS_DIR` 覆盖）；Domain MCP 是独立仓库（cloudflare-mcp / github-mcp / agent-search / agent-browser / email-mcp / machine-facts-mcp / agent-toolkit）。
 
 ## 模块职责
 
 | 路径 | 管什么 |
 |---|---|
-| `kernel/llm.mjs` | OpenAI 兼容的流式客户端：组请求、读 SSE、吐事件（不含业务提示词） |
-| `kernel/model.mjs` | 把委员选的 provider/model 变成一次调用的参数（端点、密钥、思考档位） |
-| `kernel/agent.mjs` | 一轮循环：历史、工具、压缩、附件、用量 |
-| `kernel/session.mjs` | 模型历史与事件的 JSONL 读写 |
-| `kernel/tools.mjs` | 文件工具（read/write/edit/ls/grep/glob/remember）与写边界 |
-| `kernel/main.mjs` | 内核进程入口：常驻 `--serve`，或跑一轮 `--json` |
-| `kernel/mcp-servers.mjs` | 把 `data/mcp.json` 变成这一轮要起的进程（每个工作区一份 my-workshop） |
-| `server/index.mjs` | HTTP 入口、静态文件、访问控制、SSE 挂载 |
-| `server/api.mjs` | `/api` 路由（委员、会话、MCP、模型、上传、记忆） |
-| `server/runner.mjs` | 起内核进程、转发事件、写 transcript |
-| `server/store.mjs` | 委员、会话、记忆、模型的持久化 |
+| `kernel/agent.mjs` | 一轮循环：历史、压缩、工具执行、取消、用量；调用 Prompt Composer |
+| `kernel/tools/` | Host 内置工具：文件（read/write/edit/ls/grep/glob/find）、会话检索、remember、交接、write_plan、Skill 加载 |
+| `kernel/prompt/` | Prompt Composer：persona、Rules、Skills、上下文/偏好、MCP 服务自述、memory、handoff、plan mode |
+| `kernel/mcp/` | 自建 MCP Client、Manager、工具注册表与本地信任策略（不信任远程 annotations） |
+| `kernel/memory/` | 每轮长期记忆预取（只调用已连接的 memory MCP） |
+| `kernel/handoff.mjs`、`handoff-tools.mjs` | 长任务交接存储与工具 |
+| `kernel/plan.mjs` | 规划模式提示词与唯一写工具 write_plan |
+| `kernel/mcp-servers.mjs` | 把 `data/mcp.json` 与委员配置变成需启动的外部 MCP 进程（工作区型服务按工作区复制） |
+| `kernel/model.mjs`、`llm.mjs` | 模型配置解析与 OpenAI 兼容流式客户端 |
+| `kernel/session.mjs`、`queue.mjs` | 会话历史/事件、运行中队列 |
+| `kernel/workshops.mjs` | 多工作区到 MCP 服务名的稳定映射 |
+| `server/index.mjs`、`api.mjs`、`runner.mjs`、`store.mjs` | HTTP 面板、路由、内核进程转发、委员/会话/Skill 持久化 |
 | `public/` | 面板（原生 JS，无构建步骤） |
+
+## 架构边界
+
+- my-agent 不依赖 agent-base / agent-persona MCP；人格、核心记忆、基础文件工具、规划、交接、Skill/Rules 加载都由 Host 自己完成。旧 `persona` / `my-agent-base` / `agent-base` 配置在运行时被忽略（只做旧配置读取兼容）。
+- 内置文件工具写边界按真实路径展开后判断（junction/符号链接越界拒绝），`write`/`edit` 只允许写 `member.writeRoots`；这是路径校验，不是操作系统沙箱，别把它说成沙箱。
+- Rules 由 `kernel/prompt/rules.mjs` 每轮现场读取（global → hosts/my-agent → 项目 AGENTS.md），修改下一轮生效，不交给模型决定是否加载；Rules 是提示词约束，不是技术权限。
+- Skills 采用标准目录 `<name>/SKILL.md`：提示词只给 `name + description` 索引，模型用 `skill_load` 按需读全文、`skill_read_reference` 读 `references/`；Skill 不依赖 MCP 源码或运行时。
+- MCP 服务自述（initialize instructions）由 Manager 记录进元数据，由 Prompt Composer 作为服务说明消费；不标成全局规则、不自行授权。并行只读、规划模式白名单与审批只看 Host 本地策略（`kernel/mcp/policy.mjs`），不看外部 `readOnlyHint`。
+- machine-facts 只提供机器事实，不再提供 RULES 或 `machine_rules`；任务相关时按需查询，不每轮全量注入。
+- agent-toolkit（旧称 my-workshop）是独立执行引擎：Workflow、能力合同、审批、Detached Worker 不搬进 Host；Host 只做高层任务组织，工作区型服务按工作区复制进程。
 
 ## 数据与安全
 
-- 不修改用户已有的 `data/`、`models.json`、`vault.json` 或密钥；测试一律用临时目录（`MY_AGENT_HOME` / `MY_KEY_DIR`）。
+- 不修改用户已有 `data/`、`models.json`、`vault.json` 或密钥；测试一律用临时目录（`MY_AGENT_HOME` / `MY_KEY_DIR`）。
 - 真实 API Key 不进源码、日志、测试、提交。看到明文 key 先停下报告。
-- 写权限由 `kernel/tools.mjs` 的 `inside()` 在工具层强制；它是路径校验，不是操作系统沙箱，别把它说成沙箱。
 - 面板默认只监听 `127.0.0.1`；`MY_AGENT_HOST` 开局域网必须同时设 `MY_AGENT_TOKEN`。
-- 对外抓取（`mcp/search.mjs`）与模型端点不能成为访问本机或内网的通道。
+- 对外抓取（外部 `search` MCP）与模型端点不能成为访问本机或内网的通道。
 
 ## 测试
 
-- `npm test`（= `node --test`）必须全绿；失败要如实报告，不许写「应该通过」。
-- 新增行为配回归测试，优先用本地假服务器复现协议（不打真实 API、不依赖在线 MCP）。
-- 改动涉及协议字段（如 DeepSeek 的 `reasoning_content`、`thinking`）时，断言最终请求体，而不是只看中间变量。
+- `npm test`（= `node --test`）必须全绿；失败如实报告，不许写「应该通过」。
+- 新增行为配回归测试，优先临时目录/本地假服务器/假 MCP，不打真实 API、不依赖在线 MCP。
+- 改动涉及用户界面时跑 `npm run ui:check`（需要本机 Edge）；没跑要写「界面未验证」，不许拿单测替代。
+- 任何起临时面板的脚本必须设 `MY_AGENT_NO_BROWSER=1` 与 `MY_AGENT_NO_SIDECARS=1`，用随机空闲端口与系统临时目录；禁止在真实 `data/` 里建测试委员。
 
 ## 改法
 
-- 只做被要求的事；不为整洁而重构，不动与目标无关的文件。
+- 只做被要求的事；不为整洁重排无关目录。
 - 模型协议差异用 provider 能力配置表达，不按模型名到处 if。
-- 模型/上下文/附件这类会花钱的行为，改完要说清默认值来自哪里、怎么覆盖。
-- 没验证过的改动不要说成已验证；不确定就说不确定，并说明需要什么条件才能验。
-
-## 界面改动必须实测（2026-12-13）
-
-- 改 `public/`（HTML、JS、CSS）或任何影响界面的接口后，先跑 `npm run ui:check`：它起临时实例与无头 Edge（CDP），断言关键元素真的渲染出来。
-- 需要点交互（发消息、队列、菜单、运行键）的，用调试浏览器（`browser` 技能，CDP 9225）实际点一次；只跑单测不算验过界面。
-- 跑不了或没跑，报告里必须写「界面未验证」，不许用「代码通过」代替「功能可用」，也不许在开头写「全部完成」。
-- `ui:check` 依赖本机 Edge；没有 Edge 就明说缺什么条件，不许跳过不提。
-
-## 工具一律由 MCP 提供（2026-12-13，委员长要求）
-
-- 内核里不能挂「非 MCP」的工具：不往 `chatTools` 里塞本地工具，工具只能来自 MCP 服务（含 `my-agent-base` 这类内部服务）。
-- 需要会话上下文（session_id、memberDir）时，由内核在调用前注入参数，不要为此把工具搬回内核。
-- 新增工具先落到某个 MCP 的 `tools` 列表，再写测试；只加在内核里的工具视为不合规。
-
-## 测试与冒烟禁止弹浏览器（2026-12-13）
-
-- 任何起临时面板的脚本（`scripts/ui-smoke.mjs`、测试）必须设 `MY_AGENT_NO_BROWSER=1` 与 `MY_AGENT_NO_SIDECARS=1`，端口用随机空闲端口。
-- 否则面板启动时会把用户的默认浏览器打开到临时端口，脚本一结束就留下「连接被拒绝」的残页。
-- `MY_AGENT_HOME` 必须是系统临时目录；在真实 `data/` 里建测试委员属于事故。
+- 模型/上下文/附件这类会花钱的行为，改完说清默认值来源与覆盖方式。
+- 没验证过的改动不要说成已验证；不确定就说不确定，并说明还缺什么条件。

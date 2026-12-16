@@ -3,18 +3,31 @@
 // 服务名与目录的映射一旦错位，工序就会跑到别的工作区里。
 import { workshopTargets, workshopServers } from './workshops.mjs';
 import { loadModel } from './model.mjs';
+import { RETIRED_MCP_NAMES } from './mcp/policy.mjs';
 
 export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, root = '' } = {}) {
   const ROOT = root;
-  const mounted = Array.isArray(member.mcp) ? member.mcp : [];
+  // 已退役的 persona / agent-base / my-agent-base 不再启动；旧成员记录里的键被忽略。
+  // 旧服务键 my-workshop 与新键 agent-toolkit 按目录里真实存在的配置互相兼容。
+  const mounted = [...new Set((Array.isArray(member.mcp) ? member.mcp : [])
+    .filter((name) => !RETIRED_MCP_NAMES.has(name))
+    .map((name) => {
+      if (name === 'my-workshop' && !catalog['my-workshop'] && catalog['agent-toolkit']) return 'agent-toolkit';
+      if (name === 'agent-toolkit' && !catalog['agent-toolkit'] && catalog['my-workshop']) return 'my-workshop';
+      return name;
+    }))];
   // 工作区列表与「哪个工作区用哪个服务名」先算好：车间型服务按它逐个起进程，
   // 基础包也拿同一份映射写进提示词，两边才对得上。
   const targets = workshopTargets(member);
   // 车间型服务会被身体复制成多份，所以「已占用名」里要排除它自己，
   // 只算别的服务（memory / browser 那些）——否则单工作区也会被迫改名成 my-workshop-<目录>。
-  const takenNames = Object.keys(catalog).filter((name) => name !== 'my-workshop');
-  const workshopMap = mounted.includes('my-workshop')
-    ? workshopServers('my-workshop', targets, takenNames)
+  // 工作区型服务（spec.workshopArg / spec.workspaceArg）按目录复制成多份；名字由配置里的服务键决定，
+  // 以 agent-toolkit 为主，仍兼容旧键 my-workshop 与旧字段 workshopArg。
+  const isWorkspaceService = (name) => Boolean(catalog[name]?.workshopArg === true || catalog[name]?.workspaceArg === true);
+  const workshopServerName = mounted.find((name) => isWorkspaceService(name)) ?? null;
+  const takenNames = Object.keys(catalog).filter((name) => !isWorkspaceService(name));
+  const workshopMap = workshopServerName
+    ? workshopServers(workshopServerName, targets, takenNames)
     : [];
   // 车间里的模型默认跟当前委员同一个：把解析好的 provider/model/key 与思考档位传给 my-workshop。
   // 面板手动跑自己的实例时不经过这里，仍用 my-workshop 自己的配置。
@@ -44,9 +57,10 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
     if (spec.transport !== 'stdio') continue;
     const baseArgs = [...(spec.args ?? [])];
     const baseEnv = { ...(spec.env ?? {}) };
-    const push = (serverName, args, env) => {
+    const push = (serverName, args, env, workspace = '') => {
       servers.push({
         serverName,
+        ...(workspace ? { workspace } : {}),
         command: spec.command,
         args,
         env,
@@ -57,32 +71,18 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
       });
     };
     // 车间型服务：一个工作区一个进程，把该工作区目录传下去。
-    if (spec.workshopArg) {
-      const mapping = workshopMap.length > 0 ? workshopMap : workshopServers('my-workshop', targets, takenNames);
-      if (mapping.length === 0) { push(name, baseArgs, baseEnv); continue; }
+    if (isWorkspaceService(name)) {
+      const mapping = workshopMap.length > 0 ? workshopMap : workshopServers(name, targets, takenNames);
+      if (mapping.length === 0) { push(name, baseArgs, baseEnv, ''); continue; }
       for (const { serverName, workspace } of mapping) {
         const args = [...baseArgs, '--workshop', workspace];
         const env = { ...baseEnv, ...workshopLlmEnv };
         delete env.MY_WORKSHOP_DATA_DIR;
-        push(serverName, args, env);
+        push(serverName, args, env, workspace);
       }
       continue;
     }
-    // 基础包：把委员目录、可写目录、工作区清单与 MCP 映射传过去，它据此拼提示词、管写权限。
-    if (spec.contextArg) {
-      const context = {
-        memberDir,
-        writeRoots: member.writeRoots ?? [member.writeRoot ?? member.workshop].filter(Boolean),
-        workspace: targets[0] ?? member.workshop ?? member.writeRoot ?? member.workspace ?? '',
-        workspaces: targets,
-        workshopServers: workshopMap,
-        cwd: member.cwd ?? process.cwd(),
-        mcp: mounted,
-        root: ROOT,
-      };
-      push(name, [...baseArgs, '--context', Buffer.from(JSON.stringify(context), 'utf8').toString('base64')], baseEnv);
-      continue;
-    }
+    // 旧 contextArg 基础包/人格服务已退役，不再生成上下文参数子进程。
     push(name, baseArgs, baseEnv);
   }
   return servers;
