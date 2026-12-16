@@ -20,6 +20,7 @@ import { refreshModelCapabilities } from './models-live.mjs';
 import { testMcp } from './mcp-test.mjs';
 import { setSessionExecutionContext, legacyWorkspaceFields, authorizedWorkspaces } from '../kernel/execution-context.mjs';
 import { listGoals, getGoal, createGoal, confirmGoal, selectStrategy, approvePlan, rejectPlan, recordCheckpoint, restoreGoalRevision, restorePlanRevision } from '../kernel/goals.mjs';
+import { redactExecutionContext, redactMemberExecutionContexts } from '../kernel/execution-context.mjs';
 
 const execFileP = promisify(execFile);
 
@@ -811,7 +812,11 @@ export async function handleApi(req, res, url) {
           }
           if (req.method === 'POST' && goalId && parts[5] === 'confirm' && parts.length === 6) {
             const body = await readBody(req);
-            sendJson(res, 200, { goal: confirmGoal({ memberDir: memberDir(member.id), goalId, by: 'user', note: body.note ?? '' }) });
+            const expectedRevision = body.expectedRevision ?? body.goalRevision ?? body.revision;
+            if (expectedRevision === undefined || expectedRevision === null || expectedRevision === '') {
+              throw new Error('GOAL_EXPECTED_REVISION_REQUIRED:确认 Goal 需要携带用户当时看到的 Goal Revision');
+            }
+            sendJson(res, 200, { goal: confirmGoal({ memberDir: memberDir(member.id), goalId, by: 'user', note: body.note ?? '', expectedRevision }) });
             return true;
           }
           if (req.method === 'POST' && goalId && parts[5] === 'restore' && parts.length === 6) {
@@ -820,7 +825,12 @@ export async function handleApi(req, res, url) {
             return true;
           }
           if (req.method === 'POST' && goalId && parts[5] === 'strategies' && parts[7] === 'select' && parts.length === 8) {
-            sendJson(res, 200, { goal: selectStrategy({ memberDir: memberDir(member.id), goalId, strategyId: parts[6], by: 'user' }) });
+            const body = await readBody(req);
+            const expectedRevision = body.expectedRevision ?? body.goalRevision ?? body.revision;
+            if (expectedRevision === undefined || expectedRevision === null || expectedRevision === '') {
+              throw new Error('GOAL_EXPECTED_REVISION_REQUIRED:选择 Strategy 需要携带用户当时看到的 Goal Revision');
+            }
+            sendJson(res, 200, { goal: selectStrategy({ memberDir: memberDir(member.id), goalId, strategyId: parts[6], by: 'user', expectedRevision }) });
             return true;
           }
           if (goalId && parts[5] === 'plans' && parts[6] && parts.length === 8 && req.method === 'POST') {
@@ -828,7 +838,18 @@ export async function handleApi(req, res, url) {
             const action = parts[7];
             const body = await readBody(req);
             if (action === 'approve') {
-              sendJson(res, 200, approvePlan({ memberDir: memberDir(member.id), goalId, planId, by: 'user', note: body.note ?? '' }));
+              const expectedRevision = body.expectedRevision ?? body.goalRevision ?? body.goalExpectedRevision;
+              const expectedPlanRevision = body.expectedPlanRevision ?? body.planRevision ?? body.planExpectedRevision;
+              if (expectedRevision === undefined || expectedRevision === null || expectedRevision === '') {
+                throw new Error('GOAL_EXPECTED_REVISION_REQUIRED:批准 Plan 需要携带用户当时看到的 Goal Revision');
+              }
+              if (expectedPlanRevision === undefined || expectedPlanRevision === null || expectedPlanRevision === '') {
+                throw new Error('PLAN_EXPECTED_REVISION_REQUIRED:批准 Plan 需要携带用户当时看到的 Plan Revision');
+              }
+              sendJson(res, 200, approvePlan({
+                memberDir: memberDir(member.id), goalId, planId, by: 'user', note: body.note ?? '',
+                expectedRevision, expectedPlanRevision,
+              }));
               return true;
             }
             if (action === 'reject') {
@@ -887,7 +908,7 @@ export async function handleApi(req, res, url) {
 
       if (req.method === 'GET' && parts[3] === 'export') {
         sendJson(res, 200, {
-          member,
+          member: redactMemberExecutionContexts(member),
           persona: readText(path.join(memberDir(member.id), 'persona.md')),
           core: readText(path.join(memberDir(member.id), 'memory/core.md')),
           inbox: readInbox(member.id, 1000),
@@ -900,7 +921,7 @@ export async function handleApi(req, res, url) {
         const body = await readBody(req);
         try {
           const session = createSession(member, body.title, body.executionContext ? { executionContext: body.executionContext, baseDir: member.cwd || process.cwd() } : {});
-          sendJson(res, 200, { session });
+          sendJson(res, 200, { session: session?.executionContext ? { ...session, executionContext: redactExecutionContext(session.executionContext) } : session });
         } catch (error) {
           sendJson(res, 400, { error: String(error?.message ?? error) });
         }
@@ -914,7 +935,7 @@ export async function handleApi(req, res, url) {
         if (req.method === 'GET') {
           sendJson(res, 200, {
             sessionId: session.id,
-            executionContext: session.executionContext ?? null,
+            executionContext: redactExecutionContext(session.executionContext),
             legacyWorkspaceFields: legacyWorkspaceFields(member),
             authorizedWorkspaces: authorizedWorkspaces(member),
             workspaceMode: member.workspaceMode ?? null,
@@ -926,7 +947,7 @@ export async function handleApi(req, res, url) {
           try {
             const executionContext = setSessionExecutionContext(member, session.id, body, { baseDir: member.cwd || process.cwd() });
             saveMember(member);
-            sendJson(res, 200, { sessionId: session.id, executionContext, legacyWorkspaceFields: legacyWorkspaceFields(member) });
+            sendJson(res, 200, { sessionId: session.id, executionContext: redactExecutionContext(executionContext), legacyWorkspaceFields: legacyWorkspaceFields(member) });
           } catch (error) {
             sendJson(res, 400, { error: String(error?.message ?? error) });
           }
@@ -939,7 +960,9 @@ export async function handleApi(req, res, url) {
       if (req.method === 'GET' && parts[3] === 'sessions' && parts[5] === 'export') {
         const format = url.searchParams.get('format') ?? 'md';
         if (format === 'json') {
-          const data = { session: member.sessions.find((item) => item.id === parts[4]) ?? null, transcript: readTranscript(member.id, parts[4], Number.MAX_SAFE_INTEGER) };
+          const session = member.sessions.find((item) => item.id === parts[4]) ?? null;
+          const safeSession = session?.executionContext ? { ...session, executionContext: redactExecutionContext(session.executionContext) } : session;
+          const data = { session: safeSession, transcript: readTranscript(member.id, parts[4], Number.MAX_SAFE_INTEGER) };
           sendJson(res, 200, data);
           return true;
         }
@@ -959,7 +982,7 @@ export async function handleApi(req, res, url) {
         if (session?.unread) { session.unread = false; saveMember(member); }
         sendJson(res, 200, {
           transcript: readTranscript(member.id, parts[4]),
-          session,
+          session: session?.executionContext ? { ...session, executionContext: redactExecutionContext(session.executionContext) } : session,
         });
         return true;
       }
@@ -1157,7 +1180,7 @@ export async function handleApi(req, res, url) {
       if (req.method === 'POST' && parts[3] === 'dispatch') {
         const body = await readBody(req);
         // 两种说法：workspace 单个（老接口） / workspaces 数组（多工作区）。
-        // 第一个是主车间（主 my-workshop 实例），其余各有一份；写根不因派遣改变。
+        // 第一个是主车间（主 my-workshop 实例），其余各有一份；特派委员无写根限制。
         const rawList = Array.isArray(body.workspaces) && body.workspaces.length > 0
           ? body.workspaces
           : (typeof body.workspace === 'string' ? [body.workspace] : []);

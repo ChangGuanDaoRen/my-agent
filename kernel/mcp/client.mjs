@@ -12,8 +12,16 @@ import fs from 'node:fs/promises';
 import pathMod from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { safeChildEnv } from '../child-env.mjs';
 
-const PROTOCOL = '2024-11-05';
+// 协议协商：先试 MCP 2026-07-28 无握手 server/discover；老服务不认这个方法时
+// 回退到旧版 initialize（支持 2025-11-25 及更早握手），不强制一端只支持一种。
+export const MODERN_PROTOCOL_VERSION = '2026-07-28';
+export const LEGACY_PROTOCOL_VERSION = '2025-11-25';
+const PROTOCOL = LEGACY_PROTOCOL_VERSION;
+const MODERN_META_PREFIX = 'io.modelcontextprotocol/';
+const DISCOVERY_TIMEOUT_MS = 750;
+const CLIENT_INFO = { name: 'my-agent', version: '0.2.0' };
 // 0 = 不设超时（2026-12-13 用户令「不要加限制」）。等一个慢服务器是正常的；
 // 真卡住了由人来停这一轮，不由定时器替人做决定。
 const DEFAULT_LIST_TIMEOUT = 0;
@@ -62,7 +70,23 @@ export function connect(spec, options = {}) {
   let serverInfo = null;
   let serverCapabilities = {};
   let negotiatedProtocol = '';
+  let protocolEra = 'legacy';
   let connecting = null;
+
+  function modernMeta() {
+    return {
+      'io.modelcontextprotocol/protocolVersion': MODERN_PROTOCOL_VERSION,
+      'io.modelcontextprotocol/clientCapabilities': {},
+      'io.modelcontextprotocol/clientInfo': CLIENT_INFO,
+    };
+  }
+
+  function withModernMeta(params, modern) {
+    if (!modern) return params ?? {};
+    const base = params && typeof params === 'object' && !Array.isArray(params) ? { ...params } : {};
+    base._meta = { ...(base._meta && typeof base._meta === 'object' ? base._meta : {}), ...modernMeta() };
+    return base;
+  }
 
   const failAll = (error) => {
     for (const [, waiter] of pending) {
@@ -75,7 +99,9 @@ export function connect(spec, options = {}) {
   function spawnChild() {
     child = spawn(spec.command, spec.args ?? [], {
       cwd: spec.cwd,
-      env: { ...process.env, ...(spec.env ?? {}) },
+      // 只给 MCP 子进程基础运行环境 + 该服务显式配置的 env / 任务 env，
+      // 不把 Host 进程里的模型 Key、token 等无关敏感环境变量整份继承下去。
+      env: safeChildEnv(spec.env ?? {}),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -157,15 +183,36 @@ export function connect(spec, options = {}) {
   }
 
   async function initialize() {
+    protocolEra = 'legacy';
+    // 1) 现代协议：无握手，server/discover 一次拿服务信息；给旧服务一个短超时，
+    //    它们不认这个 method 或永不回包时立刻转旧版 initialize。
+    try {
+      const discovered = await requestRaw('server/discover', withModernMeta({}, true), Math.min(DISCOVERY_TIMEOUT_MS, listTimeout > 0 ? listTimeout : DISCOVERY_TIMEOUT_MS));
+      const supported = Array.isArray(discovered?.supportedVersions) ? discovered.supportedVersions : [];
+      if (discovered && (supported.includes(MODERN_PROTOCOL_VERSION) || supported.length === 0)) {
+        protocolEra = 'modern';
+        serverInstructions = typeof discovered?.instructions === 'string' ? discovered.instructions.trim() : '';
+        serverInfo = discovered?.serverInfo && typeof discovered.serverInfo === 'object' ? { ...discovered.serverInfo } : null;
+        serverCapabilities = discovered?.capabilities && typeof discovered.capabilities === 'object' ? discovered.capabilities : {};
+        negotiatedProtocol = MODERN_PROTOCOL_VERSION;
+        return;
+      }
+    } catch (error) {
+      if (error?.code === 'MCP_CLOSED' || /MCP_SPAWN_FAILED/.test(String(error?.message ?? ''))) throw error;
+      // 旧版服务器：继续握手路径
+    }
+    // 2) 旧版握手（兼容 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05 服务）。
     const init = await requestRaw('initialize', {
       protocolVersion: PROTOCOL,
       capabilities: {},
-      clientInfo: { name: 'my-agent', version: '0.2.0' },
+      clientInfo: CLIENT_INFO,
     }, listTimeout);
     serverInstructions = typeof init?.instructions === 'string' ? init.instructions.trim() : '';
     serverInfo = init?.serverInfo && typeof init.serverInfo === 'object' ? { ...init.serverInfo } : null;
     serverCapabilities = init?.capabilities && typeof init.capabilities === 'object' ? init.capabilities : {};
     negotiatedProtocol = typeof init?.protocolVersion === 'string' ? init.protocolVersion : '';
+    // 服务端若在 initialize 中回现代版本，仍按现代协议发后续请求元数据。
+    if (negotiatedProtocol === MODERN_PROTOCOL_VERSION) protocolEra = 'modern';
     try {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}${String.fromCharCode(10)}`);
     } catch { /* 通知发不出去不影响后续请求 */ }
@@ -205,7 +252,7 @@ export function connect(spec, options = {}) {
   async function request(method, params, timeoutMs, signal) {
     if (signal?.aborted) throw Object.assign(new Error(`MCP_ABORTED:${spec.serverName}:${method}`), { name: 'AbortError' });
     await ensureOpen();
-    return requestRaw(method, params, timeoutMs, signal);
+    return requestRaw(method, withModernMeta(params, protocolEra === 'modern'), timeoutMs, signal);
   }
 
   const session = {
@@ -214,7 +261,7 @@ export function connect(spec, options = {}) {
       spawnChild();
       try {
         await initialize();
-        const list = await requestRaw('tools/list', {}, listTimeout);
+        const list = await requestRaw('tools/list', withModernMeta({}, protocolEra === 'modern'), listTimeout);
         return list.tools ?? [];
       } catch (error) {
         // initialize 超时/失败时子进程还活着；不关会留一个连不上的服务器进程。
@@ -237,6 +284,7 @@ export function connect(spec, options = {}) {
         version: serverInfo?.version ?? '',
         serverInfo: serverInfo ? { ...serverInfo } : null,
         protocolVersion: negotiatedProtocol,
+        protocolEra,
         capabilities: { ...serverCapabilities },
         instructions: serverInstructions,
         workspace: spec.workspace ?? null,

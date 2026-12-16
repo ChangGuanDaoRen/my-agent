@@ -20,6 +20,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
+      # Linux real-browser CDP tests need an explicit supported browser. Prefer Chrome/Chromium
+      # (Edge on ubuntu-latest does not reliably expose the CDP port in headless CI).
+      - name: Configure Linux browser for CDP tests
+        if: runner.os == 'Linux'
+        run: |
+          candidates=(/usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium /usr/bin/chromium-browser /snap/bin/chromium)
+          found=""
+          for b in "${candidates[@]}"; do
+            if [ -x "$b" ]; then found="$b"; break; fi
+          done
+          if [ -z "$found" ]; then
+            echo "No supported Chrome/Chromium found; installing google-chrome-stable"
+            sudo apt-get update
+            sudo apt-get install -y google-chrome-stable || {
+              echo "Failed to install a supported browser for CDP integration tests" >&2
+              exit 1
+            }
+            found=/usr/bin/google-chrome
+          fi
+          echo "MY_UI_EDGE=$found" >> "$GITHUB_ENV"
       - run: npm test
       - if: runner.os == 'Windows'
         run: npm run ui:check

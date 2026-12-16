@@ -11,18 +11,16 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-const CDP_CANDIDATES = process.platform === 'win32'
-  ? [
-      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-      'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-      'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    ]
-  : ['/usr/bin/microsoft-edge', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
-
 async function availableBrowser() {
-  for (const candidate of CDP_CANDIDATES) {
-    if (await fs.stat(candidate).then(() => true).catch(() => false)) return candidate;
-  }
+  const { resolveBrowser } = await import('../scripts/cdp.mjs');
+  return resolveBrowser().catch(() => null);
+}
+
+async function skipNoBrowser(t) {
+  const executable = await availableBrowser();
+  if (executable) return executable;
+  const { browserCandidates } = await import('../scripts/cdp.mjs');
+  t.skip(`真实浏览器集成测试：当前平台没有可用浏览器（已检查：${browserCandidates().join('、')}；可用 MY_UI_EDGE 指定）`);
   return null;
 }
 
@@ -60,7 +58,7 @@ test('MY_UI_EDGE 指向不存在的文件：直接报路径，不创建临时 pr
   const before = await profileDirs();
   process.env.MY_UI_EDGE = path.join(os.tmpdir(), 'definitely-not-a-browser-20261214.exe');
   try {
-    await assert.rejects(() => launchBrowser({ timeoutMs: 3000 }), /MY_UI_EDGE 指的文件不存在/);
+    await assert.rejects(() => launchBrowser({ timeoutMs: 3000 }), /MY_UI_EDGE 指的文件不存在或不可执行/);
   } finally {
     if (savedEdge === undefined) delete process.env.MY_UI_EDGE;
     else process.env.MY_UI_EDGE = savedEdge;
@@ -121,8 +119,8 @@ test('启动即退出：立刻失败并带退出码，不等满超时', async ()
 /* ---------------- 以下需要真浏览器 ---------------- */
 
 test('请求超时：报 CDP_TIMEOUT，pending 归零，页面还能继续用', async (t) => {
-  const executable = await availableBrowser();
-  if (!executable) { t.skip('这台机器没有可用浏览器'); return; }
+  const executable = await skipNoBrowser(t);
+  if (!executable) return;
   const { launchBrowser, openPage } = await import('../scripts/cdp.mjs');
   const browser = await launchBrowser({ timeoutMs: 20000 });
   try {
@@ -148,8 +146,8 @@ test('请求超时：报 CDP_TIMEOUT，pending 归零，页面还能继续用', 
 });
 
 test('页面被外部关闭：未完成的请求全部被拒绝，不会永远挂着', async (t) => {
-  const executable = await availableBrowser();
-  if (!executable) { t.skip('这台机器没有可用浏览器'); return; }
+  const executable = await skipNoBrowser(t);
+  if (!executable) return;
   const { launchBrowser, openPage } = await import('../scripts/cdp.mjs');
   const browser = await launchBrowser({ timeoutMs: 20000 });
   try {
@@ -169,8 +167,8 @@ test('页面被外部关闭：未完成的请求全部被拒绝，不会永远�
 });
 
 test('导航失败：报 CDP_NAV_FAILED 或超时，并清理这一页（浏览器仍可用）', async (t) => {
-  const executable = await availableBrowser();
-  if (!executable) { t.skip('这台机器没有可用浏览器'); return; }
+  const executable = await skipNoBrowser(t);
+  if (!executable) return;
   const { launchBrowser, openPage } = await import('../scripts/cdp.mjs');
   const browser = await launchBrowser({ timeoutMs: 20000 });
   try {
@@ -196,8 +194,8 @@ test('导航失败：报 CDP_NAV_FAILED 或超时，并清理这一页（浏览�
 });
 
 test('反复开关页 8 次：每次都成功，pending 始终 0，浏览器不退化', async (t) => {
-  const executable = await availableBrowser();
-  if (!executable) { t.skip('这台机器没有可用浏览器'); return; }
+  const executable = await skipNoBrowser(t);
+  if (!executable) return;
   const { launchBrowser, openPage } = await import('../scripts/cdp.mjs');
   const browser = await launchBrowser({ timeoutMs: 20000 });
   try {

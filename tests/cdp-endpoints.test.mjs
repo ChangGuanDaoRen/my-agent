@@ -18,19 +18,8 @@ async function scratch(prefix) {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
 
-const BROWSERS = process.platform === 'win32'
-  ? [
-      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-      'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-      'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    ]
-  : ['/usr/bin/microsoft-edge', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
-
 async function availableBrowser() {
-  for (const candidate of BROWSERS) {
-    if (await fs.stat(candidate).then(() => true).catch(() => false)) return candidate;
-  }
-  return null;
+  return cdp.resolveBrowser().catch(() => null);
 }
 
 /* ---------------- 假 CDP：HTTP + WebSocket ---------------- */
@@ -239,7 +228,7 @@ test('进程已退出但 profile 删不掉：closed 为真、诊断里带原因'
 
 test('重复 close：幂等，不重复清理、不抛错', async (t) => {
   const executable = await availableBrowser();
-  if (!executable) { t.skip('这台机器没有可用浏览器'); return; }
+  if (!executable) { t.skip(`当前平台没有可用浏览器（已检查：${cdp.browserCandidates().join('、')}）`); return; }
   const browser = await cdp.launchBrowser({ timeoutMs: 20000 });
   const first = await browser.close();
   const second = await browser.close();

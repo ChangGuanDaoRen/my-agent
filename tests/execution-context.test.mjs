@@ -58,7 +58,9 @@ test('Member 不再要求固定 Workspace：dispatched 无工作区也能创建�
   assert.deepEqual(member.workspaces, []);
   assert.deepEqual(member.authority?.workspaces ?? [], []);
   assert.deepEqual(legacyWorkspaceFields(member), []);
-  assert.equal(member.writeRoot, 'C:/central');
+  assert.equal(member.writeRoot, '');
+  assert.deepEqual(member.writeRoots, []);
+  assert.equal(member.kind, 'dispatched');
   const catalog = { 'agent-toolkit': { transport: 'stdio', command: 'node', args: ['mcp.mjs'], workspaceArg: true } };
   const servers = buildMcpServers({ member: { ...member, mcp: ['agent-toolkit'] }, memberDir: '', catalog, root: home });
   assert.equal(servers.length, 1);
@@ -77,13 +79,14 @@ test('旧 Member 字段保留兼容：旧记录 normalize 后仍可按旧工作�
   assert.deepEqual(legacy.workspaces, [alpha]);
   assert.equal(legacy.workshop, alpha);
   assert.deepEqual(legacy.workspace, alpha);
-  assert.deepEqual(legacy.writeRoots, ['C:/central'], '写根仍由 Host 收回固定值');
+  assert.deepEqual(legacy.writeRoots, [], '特派委员无写根限制');
+  assert.equal(legacy.writeRoot, '');
   assert.ok(legacyWorkspaceFields(legacy).includes('workshop'));
   assert.ok(authorizedWorkspaces(legacy).includes(alpha));
   assert.deepEqual(executionWorkspaces({ member: legacy }), [alpha]);
 });
 
-test('同一 Agent 的两个会话可映射到不同任务 Workspace，并携带 cwd/资源/env；写根不变', () => {
+test('同一 Agent 的两个会话可映射到不同任务 Workspace，并携带 cwd/资源/env；不改写委员字段', () => {
   const base = scratch('multi');
   const alpha = path.join(base, 'alpha');
   const beta = path.join(base, 'beta');
@@ -112,7 +115,7 @@ test('同一 Agent 的两个会话可映射到不同任务 Workspace，并携带
   assert.deepEqual(member.writeRoots, ['C:/central']);
 });
 
-test('Prompt Composer：任务执行上下文进提示词（不泄露 env 值），任务工作区项目规则被加载，写边界不变', async () => {
+test('Prompt Composer：任务执行上下文进提示词（不泄露 env 值），任务工作区项目规则被加载，写权限按委员类型提示', async () => {
   const root = scratch('prompt');
   const ws = path.join(root, 'project');
   fs.mkdirSync(ws, { recursive: true });
@@ -137,6 +140,7 @@ test('Prompt Composer：任务执行上下文进提示词（不泄露 env 值）
   assert.match(text, /任务环境变量名（不显示值）：TASK_SECRET/);
   assert.equal(text.includes('do-not-print-value'), false, '任务 env 值不能进提示词');
   assert.match(text, /不是 Agent 身份/);
+  assert.match(text, /特派委员无写根限制/);
   assert.ok(meta.executionContext.workspaces.includes(ws));
 });
 
@@ -164,4 +168,82 @@ test('迁移脚本：默认 dry-run 不改文件，--apply 备份后补 Authorit
   const loaded = normalizeMember(after);
   assert.equal(loaded.sessions.length, 0);
   assert.equal(loaded.workspaces[0], 'C:/work/a');
+});
+
+test('Execution Context 敏感环境变量：禁止明文存盘，引用在运行时解析，API/工具视图脱敏', async () => {
+  const root = scratch('secrets');
+  const ws = path.join(root, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+  const member = { id: 'm-sec', kind: 'central', sessions: [{ id: 's-1' }], writeRoots: [path.join(root, 'w')] };
+  assert.throws(
+    () => setSessionExecutionContext(member, 's-1', { workspaces: [ws], env: { OPENAI_API_KEY: 'sk-plain-secret-123456' } }, { baseDir: root }),
+    /TASK_ENV_SECRET_REF_REQUIRED/,
+  );
+  assert.throws(
+    () => setSessionExecutionContext(member, 's-1', { env: { GITHUB_TOKEN: 'ghp_plain' } }, { baseDir: root }),
+    /TASK_ENV_SECRET_REF_REQUIRED/,
+  );
+  // 引用形式允许保存；member 对象里不出现明文
+  setSessionExecutionContext(member, 's-1', {
+    workspaces: [ws], env: { TASK_TOKEN: 'env:MY_TEST_TASK_TOKEN', TASK_MODE: 'check' },
+  }, { baseDir: root });
+  const savedCtx = sessionExecutionContext(member, 's-1');
+  assert.equal(savedCtx.env.TASK_TOKEN, 'env:MY_TEST_TASK_TOKEN');
+  assert.equal(JSON.stringify(member).includes('super-secret-value'), false);
+
+  process.env.MY_TEST_TASK_TOKEN = 'super-secret-value';
+  try {
+    const { executionEnv, redactExecutionContext, redactSensitiveText } = await import('../kernel/execution-context.mjs');
+    assert.deepEqual(executionEnv(savedCtx), { TASK_TOKEN: 'super-secret-value', TASK_MODE: 'check' });
+    assert.equal(executionEnv(savedCtx, { resolve: false }).TASK_TOKEN, 'env:MY_TEST_TASK_TOKEN');
+
+    // 旧数据里的明文在 API/工具视图一律脱敏，但阅读时仍能兼容
+    const legacyCtx = { env: { OPENAI_API_KEY: 'sk-legacy-plain', TASK_MODE: 'check' } };
+    const redacted = redactExecutionContext(legacyCtx);
+    assert.equal(redacted.env.OPENAI_API_KEY, '[redacted]');
+    assert.equal(redacted.env.TASK_MODE, 'check');
+
+    const { createHostTools } = await import('../kernel/tools/index.mjs');
+    const memberWithLegacy = { ...member, sessions: [{ id: 's-2', executionContext: legacyCtx }] };
+    const tools = createHostTools({ member: memberWithLegacy, memberDir: path.join(root, 'member'), root, writeRoots: [], executionContext: legacyCtx });
+    const ecTool = tools.find((t) => t.name === 'execution_context_read');
+    const text = await ecTool.execute({});
+    assert.equal(text.includes('sk-legacy-plain'), false);
+    assert.match(text, /\[redacted\]/);
+
+    assert.equal(redactSensitiveText('call failed token=abc123 key sk-abcdef1234567890').includes('abcdef1234567890'), false);
+  } finally {
+    delete process.env.MY_TEST_TASK_TOKEN;
+  }
+});
+
+test('子进程环境白名单：Host 秘密不传给 MCP/Worker，显式 task env 才注入执行引擎', async () => {
+  const { safeChildEnv } = await import('../kernel/child-env.mjs');
+  const childEnv = safeChildEnv({ EXPLICIT: 'yes' }, { PATH: '/bin', OPENAI_API_KEY: 'sk-host-secret', GITHUB_MCP_TOKEN: 'ghp_host', CLOUDFLARE_API_TOKEN: 'cf-host', MY_AGENT_HOME: 'C:/home' });
+  assert.equal(childEnv.PATH, '/bin');
+  assert.equal(childEnv.EXPLICIT, 'yes');
+  assert.equal(childEnv.MY_AGENT_HOME, 'C:/home');
+  assert.equal(childEnv.OPENAI_API_KEY, undefined);
+  assert.equal(childEnv.GITHUB_MCP_TOKEN, undefined);
+  assert.equal(childEnv.CLOUDFLARE_API_TOKEN, undefined);
+
+  const root = scratch('childenv');
+  const ws = path.join(root, 'ws'); fs.mkdirSync(ws);
+  process.env.MY_TEST_CHILD_TOKEN = 'resolved-task-secret';
+  try {
+    const member = { id: 'm-1', kind: 'dispatched', mcp: ['agent-toolkit', 'memory'], sessions: [{ id: 's-1' }] };
+    setSessionExecutionContext(member, 's-1', { workspaces: [ws], env: { TASK_TOKEN: 'env:MY_TEST_CHILD_TOKEN', TASK_MODE: 'x' } }, { baseDir: root });
+    const catalog = {
+      'agent-toolkit': { transport: 'stdio', command: 'node', args: [], workspaceArg: true },
+      memory: { transport: 'stdio', command: 'node', args: [] },
+    };
+    const servers = buildMcpServers({ member, memberDir: path.join(root, 'm'), catalog, root, executionContext: sessionExecutionContext(member, 's-1') });
+    const toolkit = servers.find((s) => s.serverName === 'agent-toolkit');
+    const memory = servers.find((s) => s.serverName === 'memory');
+    assert.equal(toolkit.env.TASK_TOKEN, 'resolved-task-secret');
+    assert.equal(memory.env.TASK_TOKEN, undefined, '非执行引擎 MCP 不应拿到任务 env');
+    assert.equal(memory.env.TASK_MODE, undefined);
+  } finally {
+    delete process.env.MY_TEST_CHILD_TOKEN;
+  }
 });

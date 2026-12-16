@@ -10,6 +10,7 @@ import {
 import { running, children } from './runtime.mjs';
 import { poke } from './events.mjs';
 import { createNarrator, takeNarration } from './narrate.mjs';
+import { safeChildEnv } from '../kernel/child-env.mjs';
 
 const IDLE_MS = 30 * 60 * 1000; // 常驻进程空闲多久回收（不丢活：会话状态在盘上）
 // 单轮不再设时长上限（2026-12-13 用户令「不要加限制」）：原来 4 小时，跑久了会被硬砍。
@@ -19,11 +20,11 @@ const HOST_TIMEOUT_MS = 0;
 const hosts = new Map(); // memberId → host
 
 function memberEnv(member) {
-  return {
-    ...process.env,
+  return safeChildEnv({
     MY_AGENT_HOME: ROOT,
     MY_AGENT_MEMBER_DIR: memberDir(member.id),
-  };
+    ...(process.env.MY_KEY_DIR ? { MY_KEY_DIR: process.env.MY_KEY_DIR } : {}),
+  });
 }
 
 // 会话记录自己的进程目录；进程目录变了，历史消息仍保留（内核自己存消息）。

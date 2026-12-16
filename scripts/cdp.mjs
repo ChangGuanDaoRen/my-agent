@@ -17,7 +17,10 @@ import path from 'node:path';
 // 浏览器可执行文件：优先环境变量，其次按平台找常见安装位置，最后交给 PATH。
 // 为什么不再写死一条 Windows 路径：写死之后换台机器 / 换平台就只会报「无头浏览器没起来」，
 // 而真正原因是路径不对，不是浏览器坏了。
-const CANDIDATES = process.platform === 'win32'
+// 候选顺序：显式环境变量 > 平台常见位置。Linux 优先 Chrome/Chromium，Edge 放后面：
+// GitHub ubuntu-latest 上可能存在 /usr/bin/microsoft-edge 但受 runner 环境限制无法开放 CDP 端口，
+// 直接选它会把真浏览器集成测试拖成 20s 超时；明确有可用 Chrome 时先用它。
+export const CDP_CANDIDATES = process.platform === 'win32'
   ? [
       'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
       'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
@@ -26,16 +29,29 @@ const CANDIDATES = process.platform === 'win32'
     ]
   : [
       process.env.CHROME_PATH,
-      '/usr/bin/microsoft-edge',
-      '/usr/bin/microsoft-edge-stable',
       '/usr/bin/google-chrome',
       '/usr/bin/google-chrome-stable',
       '/usr/bin/chromium',
       '/usr/bin/chromium-browser',
       '/snap/bin/chromium',
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/microsoft-edge-stable',
     ].filter(Boolean);
 
+export const CANDIDATES = CDP_CANDIDATES;
 export const EDGE = process.env.MY_UI_EDGE ?? CANDIDATES[0];
+
+async function isExecutableFile(file) {
+  if (!file) return false;
+  try {
+    const stat = await fs.stat(file);
+    if (!stat.isFile()) return false;
+    await fs.access(file, process.platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function freePort() {
   return new Promise((resolve, reject) => {
@@ -76,17 +92,55 @@ async function fetchJsonBounded(url, options = {}) {
   return response.json();
 }
 
-/** 找出第一个真的能用的浏览器；一个都找不到就明确报路径，不假装是「端口没响应」。 */
-async function resolveBrowser() {
+/**
+ * 找出第一个真的能用的浏览器；找不到返回 null（由调用方明确报路径或跳过集成测试）。
+ * 显式 MY_UI_EDGE 指错文件时仍然抛错（用户配置错误，不该静默跳过）。
+ */
+export async function resolveBrowser() {
   const asked = process.env.MY_UI_EDGE;
   if (asked) {
-    if (await fs.stat(asked).then(() => true).catch(() => false)) return asked;
-    throw new Error(`MY_UI_EDGE 指的文件不存在：${asked}`);
+    if (await isExecutableFile(asked)) return asked;
+    throw new Error(`MY_UI_EDGE 指的文件不存在或不可执行：${asked}`);
   }
   for (const candidate of CANDIDATES) {
-    if (await fs.stat(candidate).then(() => true).catch(() => false)) return candidate;
+    if (await isExecutableFile(candidate)) return candidate;
   }
   return null;
+}
+
+/** 供测试/诊断：当前平台检查过的候选浏览器路径。 */
+export function browserCandidates() {
+  return [...CANDIDATES];
+}
+
+/** 通过 CDP Browser.close 优雅关闭浏览器（失败/超时只忽略，后面仍有进程 kill 兜底）。 */
+async function requestBrowserClose(port, timeoutMs = 1500) {
+  let ws = null;
+  let timer = null;
+  try {
+    const info = await fetchJsonBounded(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 1000 });
+    const wsUrl = info?.webSocketDebuggerUrl;
+    if (typeof wsUrl !== 'string' || wsUrl === '') return false;
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+      timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref?.();
+      ws = new WebSocket(wsUrl);
+      ws.onopen = () => {
+        try { ws.send(JSON.stringify({ id: 1, method: 'Browser.close' })); } catch { /* ignore */ }
+        setTimeout(() => finish(true), 150);
+      };
+      ws.onerror = () => finish(false);
+      ws.onclose = () => finish(true);
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+    try { ws?.close(); } catch { /* ignore */ }
+  }
 }
 
 /**
@@ -123,6 +177,18 @@ function hasExited(child, exitState) {
  * 返回 { exited, code, signal, forced, alreadyExited }：
  *   exited=false 表示「确认没退出」——调用方不能把它当成已结束。
  */
+function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  try { child.kill(); } catch { /* 可能刚好退出 */ }
+  if (process.platform !== 'win32') return;
+  // Windows 上只 kill 主进程可能留下子进程占着 profile 句柄；用系统命令按 pid 清整棵树。
+  try {
+    const r = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    r.on('error', () => {});
+    r.unref?.();
+  } catch { /* ignore */ }
+}
+
 async function stopChild(child, { exitTimeoutMs = 4000, killTimeoutMs = 2000, exit } = {}) {
   if (!child) return { exited: true, code: null, signal: null, forced: false, alreadyExited: true };
   const tracked = exit ?? trackExit(child);
@@ -135,13 +201,13 @@ async function stopChild(child, { exitTimeoutMs = 4000, killTimeoutMs = 2000, ex
       alreadyExited: true,
     };
   }
-  try { child.kill(); } catch { /* 可能刚好退出 */ }
+  killProcessTree(child);
   const first = await Promise.race([tracked.promise, sleep(exitTimeoutMs).then(() => null)]);
   if (first) return { exited: true, code: first.code, signal: first.signal, forced: false, alreadyExited: false };
   if (hasExited(child, tracked.state)) {
     return { exited: true, code: tracked.state.code ?? null, signal: tracked.state.signal ?? null, forced: false, alreadyExited: false };
   }
-  try { child.kill('SIGKILL'); } catch { /* 忽略 */ }
+  killProcessTree(child);
   const second = await Promise.race([tracked.promise, sleep(killTimeoutMs).then(() => null)]);
   if (second) return { exited: true, code: second.code, signal: second.signal, forced: true, alreadyExited: false };
   if (hasExited(child, tracked.state)) {
@@ -282,10 +348,14 @@ export async function launchBrowser({ timeoutMs = 20000 } = {}) {
       diagnostics: () => ({ executable, profile, pid: child.pid, notes: [...notes], exited: exit.state }),
       close: () => {
         if (closing) return closing; // 幂等：重复调用不重复清理
-        closing = finalizeClose({
-          child, exit, profile, notes,
-          describe: () => `浏览器进程 ${child.pid}`,
-        });
+        closing = (async () => {
+          // 先尝试标准 CDP 优雅退出，避免 Windows 上直接 TerminateProcess 留下未释放的句柄/子进程。
+          await requestBrowserClose(port).catch(() => {});
+          return finalizeClose({
+            child, exit, profile, notes,
+            describe: () => `浏览器进程 ${child.pid}`,
+          });
+        })();
         return closing;
       },
     };

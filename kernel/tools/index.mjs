@@ -8,7 +8,7 @@ import { searchSessions as searchSessionLogs } from '../session.mjs';
 import { createHandoffTools } from '../handoff-tools.mjs';
 import { createPlanTool } from '../plan.mjs';
 import { loadSkill, readSkillReference, resolveSkillsRoot } from '../prompt/skills.mjs';
-import { legacyWorkspaceFields } from '../execution-context.mjs';
+import { legacyWorkspaceFields, redactExecutionContext } from '../execution-context.mjs';
 import { createGoalTools } from '../goal-tools.mjs';
 
 export function createHostTools({
@@ -24,9 +24,11 @@ export function createHostTools({
   const tools = [];
 
   // 文件工具（read / write / edit / ls / grep / glob）：复用 agent-base 的成熟实现。
+  // 中央委员按 writeRoots 限制；特派委员无写根限制（可写任意路径）。
   const resolvedRoots = (Array.isArray(writeRoots) ? writeRoots : []).filter(Boolean);
   if (resolvedRoots.length === 0 && writeRoot) resolvedRoots.push(writeRoot);
-  const files = createFileTools({ writeRoot, writeRoots: resolvedRoots, memberDir, getSessionId });
+  const allowAnyWrite = member?.kind === 'dispatched';
+  const files = createFileTools({ writeRoot, writeRoots: resolvedRoots, memberDir, getSessionId, allowAnyWrite });
   tools.push(...files);
 
   // 与 glob 同义的 find 别名：有些模型习惯叫 find，保留同一个实现，避免两套遍历逻辑漂移。
@@ -114,11 +116,14 @@ export function createHostTools({
     execute: async () => {
       const ctx = executionContext ?? member.executionContext ?? null;
       return JSON.stringify({
-        executionContext: ctx,
+        executionContext: redactExecutionContext(ctx),
         legacyWorkspaceFields: legacyWorkspaceFields(member),
         authorityWorkspaces: Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : [],
         writableRoots: Array.isArray(member.writeRoots) ? member.writeRoots : (member.writeRoot ? [member.writeRoot] : []),
-        note: 'Workspace 是任务/执行资源，不是 Agent 身份；写入权限仍由 Host 文件工具与执行引擎策略强制。',
+        writeUnrestricted: member.kind === 'dispatched',
+        note: member.kind === 'dispatched'
+          ? 'Workspace 是任务/执行资源，不是 Agent 身份；特派委员无写根限制（内置 write/edit 可写任意路径），执行引擎策略仍生效。'
+          : 'Workspace 是任务/执行资源，不是 Agent 身份；中央委员写入仍受 writeRoots 限制，写入权限由 Host 文件工具与执行引擎策略强制。',
       }, null, 2);
     },
   });

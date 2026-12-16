@@ -10,6 +10,7 @@ import {
   approvePlan, rejectPlan, recordCheckpoint, isPlanApproved,
   restoreGoalRevision, restorePlanRevision, listGoals, openQuestion,
 } from '../kernel/goals.mjs';
+import { __test } from '../kernel/goals.mjs';
 import { createGoalTools } from '../kernel/goal-tools.mjs';
 import { createHostTools } from '../kernel/tools/index.mjs';
 import { composeSystemPrompt } from '../kernel/prompt/composer.mjs';
@@ -201,4 +202,153 @@ test('Prompt Composer：注入 Goal/Strategy/Plan 摘要与规划模式流程，
   assert.match(text, /模型不能自己确认\/选策略\/批准/);
   assert.match(text, /Plan 不等于 Workflow/);
   assert.ok(meta.goals.some((g) => g.id === goal.id));
+});
+
+test('Goal Revision：保存完整澄清问答并可恢复，恢复旧版本不丢问题与回答', () => {
+  const base = scratch();
+  const memberDir = path.join(base, 'member');
+  let goal = createGoal({ memberDir, sessionId: 's-1', input: { title: '澄清历史', unknowns: ['受众'] } });
+  const asked = askGoalQuestion({ memberDir, goalId: goal.id, question: '给谁看？', why: '决定详略' });
+  const qid = asked.question.id;
+  const answered = answerGoalQuestion({ memberDir, goalId: goal.id, questionId: qid, answer: '给导师看' });
+  goal = answerGoalQuestion ? answered.goal : answered;
+  const beforeQuestionRev = asked.goal.revision;
+  const answeredRev = answered.goal.revision;
+  goal = updateGoal({ memberDir, goalId: goal.id, patch: { unknowns: [], title: '最终标题' }, reason: '澄清完成' });
+  const finalRev = goal.revision;
+  // 每个 Revision 快照都保存了当时的澄清状态
+  const revQuestion = goal.revisions.find((r) => r.revision === beforeQuestionRev);
+  assert.equal(revQuestion.snapshot.clarification.questions.length, 1);
+  assert.equal(revQuestion.snapshot.clarification.questions[0].answer, '');
+  const revAnswered = goal.revisions.find((r) => r.revision === answeredRev);
+  assert.equal(revAnswered.snapshot.clarification.questions[0].answer, '给导师看');
+  assert.equal(finalRev, answeredRev + 1);
+
+  // 恢复到提问时的版本：问题还在、答案为空、历史 Revision 不被覆盖
+  const restored = restoreGoalRevision({ memberDir, goalId: goal.id, revision: beforeQuestionRev });
+  assert.equal(restored.clarification.questions.length, 1);
+  assert.equal(restored.clarification.questions[0].id, qid);
+  assert.equal(restored.clarification.questions[0].answer, '');
+  assert.equal(restored.revision, finalRev + 1);
+  assert.ok(restored.revisions.some((r) => r.revision === answeredRev && r.snapshot.clarification.questions[0].answer === '给导师看'), '旧 Revision 快照不能被覆盖');
+
+  // 再恢复到已回答版本：回答恢复
+  const restored2 = restoreGoalRevision({ memberDir, goalId: goal.id, revision: answeredRev });
+  assert.equal(restored2.clarification.questions[0].answer, '给导师看');
+  assert.equal(restored2.clarification.questions[0].id, qid);
+});
+
+test('Goal Revision：旧数据快照没有 clarification 时恢复不丢当前澄清记录', () => {
+  const base = scratch();
+  const memberDir = path.join(base, 'member');
+  let goal = createGoal({ memberDir, input: { title: '旧数据兼容' } });
+  // 模拟旧版本快照：去掉 clarification 字段
+  const file = path.join(memberDir, 'goals', `${goal.id}.json`);
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete raw.revisions[0].snapshot.clarification;
+  fs.writeFileSync(file, JSON.stringify(raw, null, 2));
+  const asked = askGoalQuestion({ memberDir, goalId: goal.id, question: '旧数据问题？' });
+  goal = answerGoalQuestion({ memberDir, goalId: goal.id, answer: '旧答案' }).goal;
+  const restored = restoreGoalRevision({ memberDir, goalId: goal.id, revision: 1 });
+  assert.equal(restored.clarification.questions.length, 1);
+  assert.equal(restored.clarification.questions[0].answer, '旧答案');
+});
+
+test('Goal Revision：expectedRevision 拒绝过期确认/选策略/批准，Plan Revision 也要匹配', () => {
+  const base = scratch();
+  const memberDir = path.join(base, 'member');
+  let goal = createGoal({ memberDir, input: { title: '并发确认' } });
+  const s1 = proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: 'A', summary: 'a' } }).strategy;
+  proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: 'B', summary: 'b' } });
+  const seenRevision = goal.revision;
+  goal = updateGoal({ memberDir, goalId: goal.id, patch: { desiredOutcome: '新版目标' } });
+  assert.throws(() => confirmGoal({ memberDir, goalId: goal.id, expectedRevision: seenRevision }), /GOAL_REVISION_CONFLICT/);
+  goal = confirmGoal({ memberDir, goalId: goal.id, expectedRevision: goal.revision });
+  const seenGoalRev = goal.revision;
+  assert.throws(() => selectStrategy({ memberDir, goalId: goal.id, strategyId: s1.id, expectedRevision: seenGoalRev - 1 }), /GOAL_REVISION_CONFLICT/);
+  goal = selectStrategy({ memberDir, goalId: goal.id, strategyId: s1.id, expectedRevision: seenGoalRev });
+  const created = createPlan({ memberDir, goalId: goal.id, plan: { title: '计划', steps: ['一'] } });
+  goal = created.goal;
+  let plan = created.plan;
+  const revised = revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { steps: ['一', '二'] }, reason: '改计划' });
+  goal = revised.goal; plan = revised.plan;
+  assert.throws(
+    () => approvePlan({ memberDir, goalId: goal.id, planId: plan.id, expectedRevision: goal.revision, expectedPlanRevision: 1 }),
+    /PLAN_REVISION_CONFLICT/,
+  );
+  assert.throws(
+    () => approvePlan({ memberDir, goalId: goal.id, planId: plan.id, expectedRevision: goal.revision - 1, expectedPlanRevision: plan.revision }),
+    /GOAL_REVISION_CONFLICT/,
+  );
+  assert.equal(approvePlan({ memberDir, goalId: goal.id, planId: plan.id, expectedRevision: goal.revision, expectedPlanRevision: plan.revision }).plan.approved, true);
+});
+
+test('Goal 文件原子写：rename 失败保留备份并安全替换；恢复失败不静默覆盖', () => {
+  const base = scratch();
+  const memberDir = path.join(base, 'member');
+  const goal = createGoal({ memberDir, input: { title: '原子写' } });
+  const file = path.join(memberDir, 'goals', `${goal.id}.json`);
+  const firstContent = fs.readFileSync(file, 'utf8');
+  let calls = 0;
+  // 第一次 rename（tmp->file）失败；第二次（file->old）与第三次（tmp->file）成功
+  const ops = {
+    renameSync(from, to) {
+      calls += 1;
+      if (calls === 1) { const e = new Error('simulated lock'); e.code = 'EBUSY'; throw e; }
+      return fs.renameSync(from, to);
+    },
+  };
+  const updated = { ...goal, title: '原子写-更新' };
+  const result = __test.atomicReplaceGoalText(file, JSON.stringify(updated, null, 2) + '\n', ops);
+  assert.equal(result.atomic, true);
+  assert.equal(result.fallback, true);
+  assert.ok(result.backup && fs.existsSync(result.backup), '失败回退后应保留旧版本备份');
+  assert.equal(fs.readFileSync(result.backup, 'utf8'), firstContent);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).title, '原子写-更新');
+
+  // rename 第一次失败、恢复阶段也失败 → 明确报 GOAL_RECOVERY_FAILED 并保留备份，目标文件保持旧内容
+  let n = 0;
+  const badOps = {
+    renameSync(from, to) {
+      n += 1;
+      // 1: tmp->file 失败；2: file->old 成功；3: tmp->file 失败；4: old->file 失败
+      if (n === 1 || n === 3 || n === 4) { const e = new Error('simulated locked'); e.code = 'EBUSY'; throw e; }
+      return fs.renameSync(from, to);
+    },
+    copyFileSync(from, to) {
+      if (String(to).startsWith(file) && String(from) === file) {
+        // 第一次备份允许，恢复时 copy 失败
+        if (fs.existsSync(to)) { const e = new Error('simulated restore fail'); e.code = 'EACCES'; throw e; }
+      }
+      return fs.copyFileSync(from, to);
+    },
+  };
+  const before = fs.readFileSync(file, 'utf8');
+  try {
+    __test.atomicReplaceGoalText(file, JSON.stringify({ ...goal, title: '不应写入' }, null, 2) + '\n', badOps);
+    assert.fail('应当抛错');
+  } catch (error) {
+    assert.match(error.message, /GOAL_RECOVERY_FAILED|GOAL_WRITE_FAILED/);
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), before, '恢复失败也不能把目标改成半截/新内容');
+  assert.ok(fs.existsSync(`${file}.bak`), '备份文件要保留供人工恢复');
+});
+
+test('Goal 锁：活跃锁超时拒绝，遗留死锁能回收；损坏目标文件不静默覆盖', () => {
+  const base = scratch();
+  const memberDir = path.join(base, 'member');
+  let goal = createGoal({ memberDir, input: { title: '锁测试' } });
+  const lock = path.join(memberDir, 'goals', `${goal.id}.json.lock`);
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+  assert.throws(() => updateGoal({ memberDir, goalId: goal.id, patch: { title: '锁住' } }), /GOAL_LOCK_TIMEOUT/);
+  // 死进程 pid 的锁可回收
+  fs.writeFileSync(lock, JSON.stringify({ pid: 999999, at: new Date().toISOString() }));
+  goal = updateGoal({ memberDir, goalId: goal.id, patch: { title: '回收后更新' } });
+  assert.equal(goal.title, '回收后更新');
+  // 损坏的 JSON 拒绝读取/覆盖
+  const file = path.join(memberDir, 'goals', `${goal.id}.json`);
+  fs.writeFileSync(file, '{ broken');
+  assert.throws(() => getGoal(memberDir, goal.id), /GOAL_INVALID/);
+  assert.throws(() => updateGoal({ memberDir, goalId: goal.id, patch: { title: '覆盖坏文件' } }), /GOAL_INVALID/);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{ broken');
 });

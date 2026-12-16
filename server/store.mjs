@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { running } from './runtime.mjs';
 import { catalogSkills, saveSkillCatalog, availableSkills } from '../kernel/prompt/skills.mjs';
 import { RETIRED_MCP_NAMES } from '../kernel/mcp/policy.mjs';
-import { legacyWorkspaceFields, setSessionExecutionContext } from '../kernel/execution-context.mjs';
+import { legacyWorkspaceFields, setSessionExecutionContext, redactMemberExecutionContexts } from '../kernel/execution-context.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // 2026-12-16：ROOT 尊重 MY_AGENT_HOME（与 kernel/model.mjs 一致）。
@@ -16,8 +16,10 @@ export const ROOT = process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGEN
 export const DATA = path.join(ROOT, 'data');
 export const MEMBERS = path.join(DATA, 'members');
 export const MCP_FILE = path.join(DATA, 'mcp.json');
-// 所有委员的写根只有一个（2026-12-13 用户令）：写文件只认这里，工作区里的成品由
-// my-workshop 的 promote-file 交付，不靠文件工具直写。改这条要同时改 README 与提示词。
+// 写根策略（2026-12-16 用户令，取消特派委员写权限制）：
+//   · 中央委员：写根固定 C:/central，文件工具只认这里；
+//   · 特派委员：不再设写根限制，内置 write/edit 可写任意路径；工作流引擎的交付能力仍正常可用。
+// 改这条要同时改 README、提示词与测试。
 export const WRITE_ROOT = 'C:/central';
 // models.json 在 .gitignore 里：刚克隆下来、或还没配模型时没有这个文件。
 // 以前这里直接 JSON.parse(readFileSync)，缺文件会让面板连启动都启不成；改成空目录 + 默认模型。
@@ -144,8 +146,8 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
     workspace: requested[0] ?? '',
     workspaces: requested,
     authority: { workspaces: requested },
-    writeRoot: WRITE_ROOT,
-    writeRoots: [WRITE_ROOT],
+    writeRoot: central ? WRITE_ROOT : '',
+    writeRoots: central ? [WRITE_ROOT] : [],
     model: normalizeModel(model) ?? defaultModel(),
     // 只默认挂目录里真实存在的 Domain MCP；内置工具、人格、规则、Skill 不再依赖外部 MCP。
     // 中央：记忆 + 搜索 + 机器事实（如有浏览器服务也默认接上）；特派再加执行引擎 agent-toolkit（旧键 my-workshop 兼容）。
@@ -238,10 +240,15 @@ export function normalizeMember(member) {
   authority.workspaces = [...new Set((Array.isArray(authority.workspaces) ? authority.workspaces : [])
     .map((item) => String(item ?? '').trim()).filter(Boolean).map((item) => path.resolve(item)))];
   member.authority = authority;
-  // 写根固定：不管中央还是特派，文件工具只能写 C:/central。老的 member.json 里
-  // 特派可能还记着「写根=工作区」，读的时候一并收回，不靠盘上的旧值。
-  member.writeRoot = WRITE_ROOT;
-  member.writeRoots = [WRITE_ROOT];
+  // 写根策略：中央委员固定 C:/central；特派委员没有写根限制（writeRoots 为空表示不限制）。
+  // 老的 member.json 里特派的旧写根值不再强制收回，运行时也不使用它们做限制。
+  if (member.kind === 'dispatched') {
+    member.writeRoot = '';
+    member.writeRoots = [];
+  } else {
+    member.writeRoot = WRITE_ROOT;
+    member.writeRoots = [WRITE_ROOT];
+  }
   if (!Array.isArray(member.mcp)) member.mcp = [];
   // 旧成员记录里的 persona / my-agent-base 等已退役 MCP 读时忽略，不删盘上旧文件。
   member.mcp = member.mcp.map(String).filter((name) => !RETIRED_MCP_NAMES.has(name));
@@ -254,7 +261,7 @@ export function normalizeMember(member) {
 }
 /**
  * 派遣：把委员挂到一组工作区上（第一个是主车间）。
- * 只改「管哪些工作区」与类型；写根永远是 WRITE_ROOT，不给工作区开写口子。
+ * 只改「管哪些工作区」与类型；特派委员无写根限制（writeRoots 置空）。
  * 这里就地改对象、返回它，存盘由调用方 saveMember 负责。
  */
 export function dispatchMember(member, roots, catalog = mcpCatalog()) {
@@ -273,8 +280,8 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
     ...(member.authority && typeof member.authority === 'object' ? member.authority : {}),
     workspaces: [...new Set([...(Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : []), ...list])],
   };
-  member.writeRoot = WRITE_ROOT;
-  member.writeRoots = [WRITE_ROOT];
+  member.writeRoot = '';
+  member.writeRoots = [];
   // 派出去就是要管工作区：没挂执行引擎的顺手挂上（优先 agent-toolkit，旧键 my-workshop 兼容）。
   // catalog 可传进来：目录里没有 data/mcp.json 时（例如刚克隆）测试也能覆盖这条规则。
   if (!Array.isArray(member.mcp)) member.mcp = [];
@@ -285,7 +292,7 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
   return member;
 }
 
-/** 收回派遣：回到中央委员，工作区清空，写根仍是 WRITE_ROOT。 */
+/** 收回派遣：回到中央委员，工作区清空，写根恢复为固定 WRITE_ROOT。 */
 export function revertMember(member) {
   member.kind = 'central';
   member.workspaceMode = 'unbound';
@@ -401,10 +408,12 @@ export function memberSummary(member) {
     workspaceMode: member.workspaceMode ?? (legacyWorkspaceFields(member).length ? 'legacy-workspaces' : 'unbound'),
     legacyWorkspaceFields: legacyWorkspaceFields(member),
     authority: member.authority && typeof member.authority === 'object' ? member.authority : { workspaces: [] },
-    writeRoot: member.writeRoot,
-    writeRoots: (member.writeRoots ?? [member.writeRoot]).filter(Boolean),
+    writeRoot: member.kind === 'dispatched' ? '' : member.writeRoot,
+    writeRoots: member.kind === 'dispatched' ? [] : (member.writeRoots ?? [member.writeRoot]).filter(Boolean),
+    writeUnrestricted: member.kind === 'dispatched',
     // 写根不在了（被删/被移走）要让人一眼看到：否则第一次发消息只会得到一句 ENOENT。
-    writeRootExists: (() => {
+    // 特派委员没有写根限制，不存在这个问题。
+    writeRootExists: member.kind === 'dispatched' ? true : (() => {
       try { return fs.existsSync(member.writeRoot); } catch { return false; }
     })(),
     model: member.model,
@@ -523,10 +532,11 @@ export function memberStatus(member) {
 
 /** 聊天页只需要身份、模型与会话清单；不要每轮都把 persona、skills 全文、收件箱一起拉过去。 */
 export function memberShell(member) {
+  const safeMember = redactMemberExecutionContexts(member);
   return {
     ...memberSummary(member),
     status: memberStatus(member),
-    sessions: member.sessions.map((session) => ({
+    sessions: safeMember.sessions.map((session) => ({
       ...session,
       messageCount: countTranscript(member.id, session.id),
       running: running.has(`${member.id}/${session.id}`),
@@ -563,7 +573,7 @@ export function allSessions() {
     if (!entry.isDirectory()) continue;
     const member = readJson(path.join(MEMBERS, entry.name, 'member.json'), null);
     if (!member) continue;
-    for (const session of member.sessions ?? []) {
+    for (const session of redactMemberExecutionContexts(member).sessions ?? []) {
       out.push({
         ...session,
         memberId: member.id,

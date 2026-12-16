@@ -28,6 +28,30 @@ function newId(prefix) {
 function nowIso() { return new Date().toISOString(); }
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
 
+const GOAL_LOCK_STALE_MS = 30_000;
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM：进程存在但没权限发信号，仍算活着
+    return error?.code === 'EPERM';
+  }
+}
+
+function lockIsStale(lock, nowMs = Date.now()) {
+  let info = null;
+  try {
+    info = JSON.parse(fs.readFileSync(lock, 'utf8'));
+  } catch { /* 可能是半写的锁文件 */ }
+  let mtimeMs = 0;
+  try { mtimeMs = fs.statSync(lock).mtimeMs; } catch { return false; }
+  if (info && typeof info === 'object' && Number.isInteger(info.pid) && info.pid !== process.pid && !pidAlive(info.pid)) return true;
+  return nowMs - mtimeMs > GOAL_LOCK_STALE_MS;
+}
+
 function withGoalLock(memberDir, goalId, fn, { timeoutMs = 3000 } = {}) {
   const dir = goalsDir(memberDir);
   fs.mkdirSync(dir, { recursive: true });
@@ -41,6 +65,10 @@ function withGoalLock(memberDir, goalId, fn, { timeoutMs = 3000 } = {}) {
       break;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
+      if (lockIsStale(lock)) {
+        try { fs.rmSync(lock, { force: true }); } catch { /* 别人先回收了 */ }
+        continue;
+      }
       if (Date.now() - started > timeoutMs) {
         throw new Error(`GOAL_LOCK_TIMEOUT:${goalId}（如确认无进程在写，可人工检查并删除 ${lock}）`);
       }
@@ -55,17 +83,91 @@ function withGoalLock(memberDir, goalId, fn, { timeoutMs = 3000 } = {}) {
   }
 }
 
-function writeGoalFile(memberDir, goal) {
-  const file = goalFile(memberDir, goal.id);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(goal, null, 2)}\n`, 'utf8');
+/**
+ * 原子替换目标文件：同目录临时文件 + fsync + rename；rename 失败时先备份旧文件再重试，
+ * 绝不直接覆盖旧文件。恢复失败时抛 GOAL_RECOVERY_FAILED 并保留备份路径，不静默损坏目标。
+ * @param {string} file 目标绝对路径
+ * @param {string} text 完整新内容
+ * @param {object} [ops] 测试注入（fs 方法子集）
+ */
+function atomicReplaceGoalText(file, text, ops = {}) {
+  const fsx = { ...fs, ...ops };
+  const dir = path.dirname(file);
+  fsx.mkdirSync(dir, { recursive: true });
+  const nonce = `${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+  const tmp = path.join(dir, `.${path.basename(file)}.${nonce}.tmp`);
+  const backup = `${file}.bak`;
+  const fd = fsx.openSync(tmp, 'wx');
   try {
-    fs.renameSync(tmp, file);
-  } catch {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    fs.writeFileSync(file, `${JSON.stringify(goal, null, 2)}\n`, 'utf8');
+    fsx.writeFileSync(fd, text, 'utf8');
+    try { fsx.fsyncSync(fd); } catch { /* 某些文件系统不支持 fsync 目录/句柄 */ }
+  } finally {
+    try { fsx.closeSync(fd); } catch { /* ignore */ }
   }
+  let movedOldToBackup = false;
+  try {
+    fsx.renameSync(tmp, file);
+    return { atomic: true, path: file };
+  } catch (renameError) {
+    if (renameError?.code === 'ENOENT') {
+      try { fsx.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      throw renameError;
+    }
+    // Windows 上目标被占用/杀毒软件持有句柄时 rename 可能失败：先保留旧版本备份，
+    // 再用 rename 替换；任何一步失败都恢复旧文件或把备份路径告诉调用方。
+    const hadOld = fsx.existsSync(file);
+    let backupReady = false;
+    if (hadOld) {
+      try {
+        fsx.copyFileSync(file, backup);
+        backupReady = true;
+      } catch (backupError) {
+        try { fsx.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+        throw new Error(`GOAL_WRITE_FAILED:无法备份旧文件，拒绝覆盖（${backupError?.code ?? ''} ${backupError?.message ?? backupError}）`);
+      }
+      try {
+        fsx.renameSync(file, `${file}.old-${nonce}`);
+        movedOldToBackup = true;
+      } catch (moveError) {
+        try { fsx.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+        throw new Error(`GOAL_WRITE_FAILED:旧文件被占用，无法安全替换（${moveError?.code ?? ''} ${moveError?.message ?? moveError}）`);
+      }
+    }
+    try {
+      fsx.renameSync(tmp, file);
+      // 旧文件已经安全落到备份里；删除临时移走的旧副本（备份仍保留）
+      if (movedOldToBackup) {
+        try { fsx.rmSync(`${file}.old-${nonce}`, { force: true }); } catch { /* ignore */ }
+      }
+      return { atomic: true, path: file, backup: hadOld && backupReady ? backup : null, fallback: true };
+    } catch (secondError) {
+      // 恢复旧文件：优先用刚移走的副本，其次用备份
+      let restored = false;
+      if (movedOldToBackup) {
+        try {
+          fsx.renameSync(`${file}.old-${nonce}`, file);
+          restored = true;
+        } catch { /* 再试备份 */ }
+      }
+      if (!restored && hadOld && backupReady) {
+        try {
+          fsx.copyFileSync(backup, file);
+          restored = true;
+        } catch { /* 恢复失败，明确报错 */ }
+      }
+      try { fsx.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      if (!restored && hadOld) {
+        throw new Error(`GOAL_RECOVERY_FAILED:写入失败且旧文件未能恢复；备份在 ${backup}（${secondError?.message ?? secondError}）`);
+      }
+      throw new Error(`GOAL_WRITE_FAILED:替换失败${restored ? '，已恢复旧文件' : ''}（${secondError?.message ?? secondError}）`);
+    }
+  }
+}
+
+function writeGoalFile(memberDir, goal, ops = undefined) {
+  const file = goalFile(memberDir, goal.id);
+  const text = `${JSON.stringify(goal, null, 2)}\n`;
+  return atomicReplaceGoalText(file, text, ops);
 }
 
 function readGoalRaw(memberDir, goalId) {
@@ -134,7 +236,10 @@ function sanitizePatch(input = {}) {
 
 function coreSnapshot(goal) {
   const snapshot = {};
-  for (const key of [...FIELD_STRING, ...FIELD_ARRAY, 'priority', 'strategies', 'selectedStrategyId', 'status']) snapshot[key] = clone(goal[key]);
+  for (const key of [
+    ...FIELD_STRING, ...FIELD_ARRAY, 'priority', 'strategies', 'selectedStrategyId', 'status',
+    'goalConfirmed', 'confirmedAt', 'confirmedBy', 'clarification',
+  ]) snapshot[key] = clone(goal[key]);
   return snapshot;
 }
 
@@ -156,6 +261,15 @@ function pushRevision(goal, reason, at) {
   goal.revision += 1;
   goal.updatedAt = at;
   goal.revisions.push({ revision: goal.revision, at, reason: String(reason ?? '').slice(0, 300), snapshot: coreSnapshot(goal) });
+}
+
+function assertExpectedRevision(goal, expectedRevision, label = 'GOAL') {
+  if (expectedRevision === undefined || expectedRevision === null || expectedRevision === '') return;
+  const expected = Number(expectedRevision);
+  if (!Number.isFinite(expected) || Math.trunc(expected) !== expected) throw new Error(`${label}_EXPECTED_REVISION_INVALID:${expectedRevision}`);
+  if (goal.revision !== expected) {
+    throw new Error(`${label}_REVISION_CONFLICT:期望 r${expected}，当前 r${goal.revision}；目标已被更新，请重新查看后再确认`);
+  }
 }
 
 export function createGoal({ memberDir, sessionId = '', input = {} } = {}) {
@@ -293,8 +407,9 @@ export function answerGoalQuestion({ memberDir, goalId, questionId = '', answer 
 }
 
 /** 可信用户入口：确认目标（不等于选策略，也不等于批准执行）。 */
-export function confirmGoal({ memberDir, goalId, by = 'user', note = '' } = {}) {
+export function confirmGoal({ memberDir, goalId, by = 'user', note = '', expectedRevision } = {}) {
   return mutateGoal(memberDir, goalId, (goal) => {
+    assertExpectedRevision(goal, expectedRevision, 'GOAL');
     if (openQuestionOf(goal)) throw new Error('GOAL_HAS_OPEN_QUESTION:还有未回答的澄清问题，不能确认目标');
     if (goal.goalConfirmed) return goal;
     const now = nowIso();
@@ -304,7 +419,7 @@ export function confirmGoal({ memberDir, goalId, by = 'user', note = '' } = {}) 
     goal.confirmations.push({ kind: 'goal', at: now, by: goal.confirmedBy, revision: goal.revision, note: String(note ?? '').slice(0, 500) || undefined });
     goal.selectedStrategyId = null;
     goal.status = 'goal_confirmed';
-    goal.updatedAt = now;
+    pushRevision(goal, `confirm_goal:${goal.confirmedBy}`, now);
     return goal;
   });
 }
@@ -330,17 +445,17 @@ export function proposeStrategy({ memberDir, goalId, strategy = {} } = {}) {
       createdAt: now,
     };
     goal.strategies.push(item);
-    goal.updatedAt = now;
-    goal.revisions.push({ revision: goal.revision, at: now, reason: `strategy:${item.id}`, note: 'strategies changed without goal content revision' });
+    pushRevision(goal, `strategy:${item.id}`, now);
     return { goal, strategy: item };
   });
 }
 
 /** 可信用户入口：选定实现路径。 */
-export function selectStrategy({ memberDir, goalId, strategyId, by = 'user' } = {}) {
+export function selectStrategy({ memberDir, goalId, strategyId, by = 'user', expectedRevision } = {}) {
   const id = String(strategyId ?? '').trim();
   if (!id) throw new Error('STRATEGY_ID_REQUIRED');
   return mutateGoal(memberDir, goalId, (goal) => {
+    assertExpectedRevision(goal, expectedRevision, 'GOAL');
     if (!goal.goalConfirmed) throw new Error('GOAL_NOT_CONFIRMED:先确认目标，再选择策略');
     if (openQuestionOf(goal)) throw new Error('GOAL_HAS_OPEN_QUESTION:还有未回答的澄清问题');
     const chosen = goal.strategies.find((item) => item.id === id);
@@ -357,7 +472,7 @@ export function selectStrategy({ memberDir, goalId, strategyId, by = 'user' } = 
     goal.selectedStrategyId = id;
     goal.status = 'strategy_selected';
     goal.confirmations.push({ kind: 'strategy', at: now, by: String(by || 'user'), goalRevision: goal.revision, strategyId: id });
-    goal.updatedAt = now;
+    pushRevision(goal, `select_strategy:${id}`, now);
     return goal;
   });
 }
@@ -478,12 +593,21 @@ export function revisePlan({ memberDir, goalId, planId, patch = {}, reason = '' 
 }
 
 /** 可信用户入口：批准具体计划执行（绑定 goalRevision + strategyId + planRevision，不授予工具/资源权限）。 */
-export function approvePlan({ memberDir, goalId, planId, by = 'user', note = '' } = {}) {
+export function approvePlan({ memberDir, goalId, planId, by = 'user', note = '', expectedRevision, expectedGoalRevision, expectedPlanRevision } = {}) {
   return mutateGoal(memberDir, goalId, (goal) => {
+    const wantGoalRevision = expectedGoalRevision ?? expectedRevision;
+    assertExpectedRevision(goal, wantGoalRevision, 'GOAL');
     if (!goal.goalConfirmed) throw new Error('GOAL_NOT_CONFIRMED');
     if (openQuestionOf(goal)) throw new Error('GOAL_HAS_OPEN_QUESTION');
     const plan = goal.plans.find((item) => item.id === planId);
     if (!plan) throw new Error(`PLAN_NOT_FOUND:${planId}`);
+    if (expectedPlanRevision !== undefined && expectedPlanRevision !== null && expectedPlanRevision !== '') {
+      const expectedPlan = Number(expectedPlanRevision);
+      if (!Number.isFinite(expectedPlan) || Math.trunc(expectedPlan) !== expectedPlan) throw new Error(`PLAN_EXPECTED_REVISION_INVALID:${expectedPlanRevision}`);
+      if (plan.revision !== expectedPlan) {
+        throw new Error(`PLAN_REVISION_CONFLICT:期望 r${expectedPlan}，当前 r${plan.revision}；计划已被修订，请重新查看后再批准`);
+      }
+    }
     if (plan.stale) throw new Error('PLAN_STALE:目标/策略已变更，计划需要修订后重新批准');
     if (plan.goalRevision !== goal.revision) throw new Error('PLAN_STALE:计划关联的 Goal Revision 不是当前版本');
     if (!goal.selectedStrategyId || plan.strategyId !== goal.selectedStrategyId) throw new Error('PLAN_STRATEGY_MISMATCH');
@@ -578,6 +702,11 @@ export function restoreGoalRevision({ memberDir, goalId, revision, reason = '' }
     for (const key of FIELD_ARRAY) if (Array.isArray(snap[key])) goal[key] = snap[key];
     if (PRIORITIES.has(snap.priority)) goal.priority = snap.priority;
     if (Array.isArray(snap.strategies)) goal.strategies = snap.strategies;
+    // 澄清记录属于该 Revision 的内容：快照里有就完整恢复；旧数据快照没有 clarification 时
+    // 保留当前澄清记录，绝不因为恢复旧内容而丢掉已问过的问题与回答。
+    if (snap.clarification && typeof snap.clarification === 'object' && Array.isArray(snap.clarification.questions)) {
+      goal.clarification = clone(snap.clarification);
+    }
     goal.goalConfirmed = false;
     goal.confirmedAt = null;
     goal.confirmedBy = null;
@@ -641,3 +770,5 @@ export function renderGoalContext(goals, { sessionId = '' } = {}) {
 }
 
 export function openQuestion(goal) { return openQuestionOf(goal); }
+
+export const __test = { atomicReplaceGoalText, coreSnapshot, lockIsStale };

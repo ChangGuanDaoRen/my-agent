@@ -7,6 +7,61 @@ import { workshopTargets } from './workshops.mjs';
 
 export const LEGACY_WORKSPACE_FIELDS = ['workspace', 'workshop', 'workspaces'];
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// 敏感环境变量名：值不写进 member.json / API 返回 / 日志，只允许引用（env:NAME、${NAME}、vault:KEY）。
+const SECRET_ENV_KEY_RE = /(^|_)(API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|COOKIE|CREDENTIALS?|AUTH|PRIVATE_?KEY|KEY)(_|$)/i;
+const ENV_REF_RE = /^(?:env|vault):([A-Za-z_][A-Za-z0-9_.-]*)$/;
+const DOLLAR_REF_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+const REDACTED = '[redacted]';
+
+export function isSensitiveEnvKey(key) {
+  return SECRET_ENV_KEY_RE.test(String(key ?? ''));
+}
+
+export function isEnvReference(value) {
+  const text = String(value ?? '');
+  return ENV_REF_RE.test(text) || DOLLAR_REF_RE.test(text);
+}
+
+/** 常见凭据形态的文本脱敏：用于日志/错误信息，不改变正常文本。 */
+export function redactSensitiveText(text) {
+  let out = String(text ?? '');
+  out = out.replace(/(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,})/g, '[redacted]');
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*/gi, '$1[redacted]');
+  out = out.replace(/((?:api[_-]?key|token|password|passwd|secret|cookie)\s*[=:]\s*)[^\s"',;]+/gi, '$1[redacted]');
+  return out;
+}
+
+function readVaultEnv() {
+  try {
+    const fsMod = fs;
+    const keyDir = process.env.MY_KEY_DIR ?? 'C:/my/key';
+    const parsed = JSON.parse(fsMod.readFileSync(path.join(keyDir, 'vault.json'), 'utf8'));
+    return parsed?.env && typeof parsed.env === 'object' ? parsed.env : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 运行时解析任务环境变量引用；引用不存在时明确报错，不静默当空串。 */
+export function resolveEnvReference(key, value, { env = process.env, vault = null } = {}) {
+  const text = String(value ?? '');
+  const dollar = DOLLAR_REF_RE.exec(text);
+  if (dollar) {
+    const name = dollar[1];
+    if (typeof env[name] !== 'string') throw new Error(`TASK_ENV_REF_UNRESOLVED:${key}->${name}`);
+    return env[name];
+  }
+  const ref = ENV_REF_RE.exec(text);
+  if (!ref) return text;
+  const kind = text.startsWith('vault:') ? 'vault' : 'env';
+  if (kind === 'env') {
+    if (typeof env[ref[1]] !== 'string') throw new Error(`TASK_ENV_REF_UNRESOLVED:${key}->${ref[1]}`);
+    return env[ref[1]];
+  }
+  const vaultEnv = vault ?? readVaultEnv();
+  if (typeof vaultEnv[ref[1]] !== 'string') throw new Error(`TASK_VAULT_REF_UNRESOLVED:${key}->${ref[1]}`);
+  return vaultEnv[ref[1]];
+}
 
 function uniqueStrings(list) {
   return [...new Set((Array.isArray(list) ? list : []).map((item) => String(item ?? '').trim()).filter(Boolean))];
@@ -17,7 +72,7 @@ function resolveOnePath(value, baseDir) {
   return path.resolve(baseDir || process.cwd(), value.trim());
 }
 
-function normalizeEnv(raw) {
+function normalizeEnv(raw, { enforceSecretRefs = false } = {}) {
   const env = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return env;
   for (const [key, value] of Object.entries(raw)) {
@@ -25,6 +80,9 @@ function normalizeEnv(raw) {
     if (value === undefined || value === null) continue;
     const text = String(value);
     if (text.includes('\0') || text.length > 4096) throw new Error(`TASK_ENV_BAD_VALUE:${key}`);
+    if (isSensitiveEnvKey(key) && !isEnvReference(text) && enforceSecretRefs) {
+      throw new Error(`TASK_ENV_SECRET_REF_REQUIRED:${key}（敏感环境变量请用 env:VAR / \${VAR} / vault:KEY 引用，不要把明文写进 member.json）`);
+    }
     env[key] = text;
   }
   return env;
@@ -61,7 +119,7 @@ export function normalizeExecutionContext(raw, { baseDir = process.cwd(), checkP
     if (checkPaths) requirePath(target, 'RESOURCE');
     return target;
   });
-  const env = normalizeEnv(raw.env);
+  const env = normalizeEnv(raw.env, { enforceSecretRefs: checkPaths });
   const task = typeof raw.task === 'string' ? raw.task.trim().slice(0, 500) : '';
   const context = {
     ...(task ? { task } : {}),
@@ -114,7 +172,7 @@ export function isLegacyWorkspaceBinding(member = {}) {
   return legacyWorkspaceFields(member).length > 0;
 }
 
-/** 该 Agent 的授权工作区池（Authority.workspaces + 兼容旧字段）；Agent 不能靠这个自动获得写权限。 */
+/** 该 Agent 的授权工作区池（Authority.workspaces + 兼容旧字段）；发现资源不等于自动获得工具/外部服务权限。 */
 export function authorizedWorkspaces(member = {}) {
   const authority = Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : [];
   const legacy = [];
@@ -144,8 +202,43 @@ export function executionCwd({ member = {}, executionContext = null } = {}) {
   return member.cwd ?? process.cwd();
 }
 
-export function executionEnv(executionContext = null) {
-  return executionContext && typeof executionContext === 'object' ? normalizeEnv(executionContext.env) : {};
+/** 运行时任务环境（解析 env:/${}/vault: 引用）；只传给需要它的执行引擎子进程。 */
+export function executionEnv(executionContext = null, { resolve = true, env = process.env, vault = null } = {}) {
+  const raw = executionContext && typeof executionContext === 'object' ? normalizeEnv(executionContext.env) : {};
+  if (!resolve) return raw;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    out[key] = resolveEnvReference(key, value, { env, vault });
+  }
+  return out;
+}
+
+/** 给 API / 工具 / 导出用的脱敏视图：敏感值一律不返回，引用保留为引用。 */
+export function redactExecutionContext(executionContext) {
+  if (!executionContext || typeof executionContext !== 'object') return executionContext ?? null;
+  const ctx = { ...executionContext };
+  if (ctx.env && typeof ctx.env === 'object') {
+    const env = {};
+    for (const [key, value] of Object.entries(ctx.env)) {
+      env[key] = isSensitiveEnvKey(key) && !isEnvReference(value) ? REDACTED : value;
+    }
+    ctx.env = env;
+  }
+  return ctx;
+}
+
+export function redactMemberExecutionContexts(member) {
+  if (!member || typeof member !== 'object') return member;
+  const out = { ...member };
+  if (Array.isArray(out.sessions)) {
+    out.sessions = out.sessions.map((session) => (
+      session && session.executionContext
+        ? { ...session, executionContext: redactExecutionContext(session.executionContext) }
+        : session
+    ));
+  }
+  if (out.executionContext) out.executionContext = redactExecutionContext(out.executionContext);
+  return out;
 }
 
 export function executionResources(executionContext = null) {
