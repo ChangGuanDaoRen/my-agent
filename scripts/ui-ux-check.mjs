@@ -129,7 +129,7 @@ const otherSession = store.createSession(member, '另一个会话');
 /* ---------------- 面板 + 前置代理（模拟断网/断流） ---------------- */
 const panelPort = await freePort();
 const panel = spawn(process.execPath, [path.join(REPO, 'server.mjs')], {
-  env: { ...process.env, MY_AGENT_PANEL_PORT: String(panelPort), MY_AGENT_NO_SIDECARS: '1', MY_AGENT_NO_BROWSER: '1' },
+  env: { ...process.env, MY_AGENT_PANEL_PORT: String(panelPort), MY_AGENT_NO_REMOTE: '1', MY_AGENT_NO_BROWSER: '1' },
   stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
 });
 let panelErr = '';

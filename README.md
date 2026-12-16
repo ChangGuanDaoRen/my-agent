@@ -15,6 +15,8 @@ npm run ui:check          # Windows 本机面板冒烟（需要 Edge）
 
 `MY_AGENT_HOME` 可指定独立运行根目录（测试与多实例用）；`MY_KEY_DIR` 指向 vault 目录（默认 `C:/my/key`）。
 
+内置远程入口随面板一起启动（默认 `127.0.0.1:8789`，登录后反向代理到面板 8790），不需要单独的远程入口项目；`MY_AGENT_NO_REMOTE=1` 可关闭它（临时面板/测试用），`MY_AGENT_REMOTE_PORT` 可改端口。公网隧道由独立项目 `../cloudflared` 管理，不随 my-agent 启动或关闭。
+
 ## 六类资产的边界
 
 | 资产 | 归属 | 说明 |
@@ -132,8 +134,8 @@ kernel/
   handoff.mjs + handoff-tools.mjs
   plan.mjs                  规划模式
   mcp-servers.mjs / workshops.mjs
-server/                     HTTP 入口、API、runner、store、旁白、统计
-public/                     面板静态资源
+server/                     HTTP 入口、API、runner、store、内置远程入口、旁白、统计
+public/                     面板静态资源（含 remote-login.html）
 data/                       本地数据（members / uploads / mcp.json / preferences / skills 配置；被 gitignore）
 tests/                      node:test 回归（Host 工具、Prompt/规则/技能、MCP Manager、会话、面板等）
 ```
@@ -145,7 +147,7 @@ npm test            # node --test，全量离线回归
 npm run ui:check    # 本机 Edge 面板冒烟（Windows）
 ```
 
-当前覆盖：内置文件工具与 junction 边界、Skill 发现/加载/references/禁用/旧格式回退、Rules 分层与动态加载、Prompt Composer 顺序与 MCP 自述、MCP Manager 元数据与注册冲突、本地规划/并行策略、交接、会话压缩、附件、模型协议、面板 API 与访问控制、工作区命名兼容。测试不触真实凭据/真实邮箱/真实模型。
+当前覆盖：内置文件工具与 junction 边界、Skill 发现/加载/references/禁用/旧格式回退、Rules 分层与动态加载、Prompt Composer 顺序与 MCP 自述、MCP Manager 元数据与注册冲突、本地规划/并行策略、交接、会话压缩、附件、模型协议、面板 API 与访问控制、内置远程入口（登录/TOTP/cookie/反代/SSE/gzip/启停）、工作区命名兼容。测试不触真实凭据/真实邮箱/真实模型。
 
 ## 已知边界
 
@@ -153,3 +155,4 @@ npm run ui:check    # 本机 Edge 面板冒烟（Windows）
 - MCP 服务自述只是服务自述，Host 不根据它自动授权；未知工具默认按潜在外部写处理。
 - `agent-rules` 与 `agent-skills` 目前是本地项目（未创建远程仓库、未声明许可证）；部署到其他机器时通过 `MY_AGENT_RULES_DIR` / `MY_AGENT_SKILLS_DIR` 指定路径。
 - UI 冒烟依赖本机 Edge；未运行 UI 检查时不能宣称界面已验证。
+- 公网入口由独立项目 `../cloudflared` 负责；它不随 my-agent 启停，也不在 my-agent 仓库内。内置远程入口只监听回环地址，凭据从 `MY_KEY_DIR/vault.json` 的 `my-remote` 区读取。

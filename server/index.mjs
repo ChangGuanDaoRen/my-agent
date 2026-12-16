@@ -10,6 +10,7 @@ import { attachEvents, poke } from './events.mjs';
 import { MEMBERS, MCP_FILE, ensureDir, writeJson, createMember } from './store.mjs';
 import { refreshModelCapabilities } from './models-live.mjs';
 import { remoteIsLoopback, tokenFrom, tokenMatches, sameOrigin } from './auth.mjs';
+import { createRemoteGate } from './remote.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -231,87 +232,50 @@ if (fs.readdirSync(MEMBERS).length === 0) {
   createMember({ name: '委员B', kind: 'central', persona: '用户是委员长。你是中央委员 B，在 C:\\central\\committee 工作，可以读所有文件，只能写 C:\\central。只做被要求的事。' });
 }
 
-// 可选侧车：远程入口与隧道都由环境变量指路，没配就不启动；
-// 起不来（端口被占、凭据缺失）只记一行日志，不影响本地面板。
-const REMOTE_HOME = 'C:/tools/my-remote';
-const CLOUDFLARED = 'C:/tools/cloudflared/cloudflared.exe';
-const TUNNEL_NAME = 'pi';
-let remoteChild = null;
-let tunnelChild = null;
-// 面板自己不用这两个进程也能跑：拿别的端口起一个实例做验证，或用 127.0.0.1 单机跑时，
-// 不希望它去抢 8789、也不希望它把隧道拉起来。设 MY_AGENT_NO_SIDECARS=1 就只起面板本身。
-const NO_SIDECARS = process.env.MY_AGENT_NO_SIDECARS === '1';
+// 内置远程入口：与面板同进程，随面板启动/关闭；默认监听 127.0.0.1:8789。
+// 测试或多实例可用 MY_AGENT_NO_REMOTE=1 关闭；端口可用 MY_AGENT_REMOTE_PORT 覆盖。
+const REMOTE_PORT = Number(process.env.MY_AGENT_REMOTE_PORT ?? 8789);
+const NO_REMOTE = process.env.MY_AGENT_NO_REMOTE === '1';
+let remoteGate = null;
 
 function startRemote() {
-  if (NO_SIDECARS) {
-    console.log('[remote] MY_AGENT_NO_SIDECARS=1，不随面板启动');
-    return;
-  }
-  if (REMOTE_HOME === '' || !fs.existsSync(path.join(REMOTE_HOME, 'server.mjs'))) {
-    console.log('[remote] 未配置远程入口，跳过');
+  if (NO_REMOTE) {
+    console.log('[remote] MY_AGENT_NO_REMOTE=1，不随面板启动');
     return;
   }
   try {
-    remoteChild = spawn(process.execPath, [path.join(REMOTE_HOME, 'server.mjs')], {
-      cwd: REMOTE_HOME,
-      env: { ...process.env, MY_AGENT_HOME: ROOT },
-      stdio: 'ignore',
-      windowsHide: true,
+    remoteGate = createRemoteGate({
+      targetHost: HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST,
+      targetPort: PORT,
+      port: REMOTE_PORT,
+      root: ROOT,
     });
-    remoteChild.on('error', (error) => {
-      console.error(`[remote] 启动失败：${error.message}`);
-      remoteChild = null;
+    remoteGate.server.on('error', (error) => {
+      console.error(`[remote] 监听失败：${error.message}`);
+      remoteGate = null;
     });
-    remoteChild.on('exit', (code) => {
-      console.log(`[remote] 退出 code=${code}`);
-      remoteChild = null;
+    remoteGate.server.listen(REMOTE_PORT, '127.0.0.1', () => {
+      console.log(`[remote] 已随面板启动：http://127.0.0.1:${REMOTE_PORT} → ${HOST}:${PORT}`);
     });
-    console.log('[remote] 已随面板启动：http://127.0.0.1:8789');
   } catch (error) {
     console.error(`[remote] 启动失败：${error.message}`);
-  }
-}
-
-// 隧道也随面板走：否则面板起来了，手机上还是打不开。
-function startTunnel() {
-  if (NO_SIDECARS) {
-    console.log('[tunnel] MY_AGENT_NO_SIDECARS=1，不随面板启动');
-    return;
-  }
-  if (CLOUDFLARED === '' || TUNNEL_NAME === '' || !fs.existsSync(CLOUDFLARED)) {
-    console.log('[tunnel] 未配置隧道，跳过');
-    return;
-  }
-  try {
-    tunnelChild = spawn(CLOUDFLARED, ['tunnel', 'run', TUNNEL_NAME], {
-      cwd: path.dirname(CLOUDFLARED),
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    // spawn 找不到文件时不会 throw，而是异步 emit('error')；不接住会把整个面板拖崩。
-    tunnelChild.on('error', (error) => {
-      console.error(`[tunnel] 启动失败：${error.message}`);
-      tunnelChild = null;
-    });
-    tunnelChild.on('exit', (code) => {
-      console.log(`[tunnel] 退出 code=${code}`);
-      tunnelChild = null;
-    });
-    console.log('[tunnel] 已随面板启动：my.luwangqinchuan.cn → 8789');
-  } catch (error) {
-    console.error(`[tunnel] 启动失败：${error.message}`);
+    remoteGate = null;
   }
 }
 
 function stopRemote() {
-  for (const child of [remoteChild, tunnelChild]) {
-    if (child && child.exitCode === null) {
-      try { child.kill(); } catch { /* ignore */ }
-    }
+  if (!remoteGate) return;
+  const gate = remoteGate;
+  remoteGate = null;
+  try {
+    gate.server.close();
+    gate.server.closeAllConnections?.();
+  } catch {
+    /* ignore */
   }
 }
 // 关掉控制台窗口时 Windows 发的是 SIGHUP（2026-12-13 实测：node 收到 handler 并执行），
-// 于是三种结束方式——Ctrl+C、结束任务、点 × 关窗——走同一条清理路径，不会留下孤立隧道。
+// 于是三种结束方式——Ctrl+C、结束任务、点 × 关窗——走同一条清理路径，不会留下远程入口。
 process.on('exit', stopRemote);
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(signal, () => { stopRemote(); process.exit(0); });
@@ -359,5 +323,4 @@ server.listen(PORT, HOST, () => {
   const timer = setInterval(() => refreshModelCapabilities().catch(() => {}), 10 * 60 * 1000);
   timer.unref?.();
   startRemote();
-  startTunnel();
 });

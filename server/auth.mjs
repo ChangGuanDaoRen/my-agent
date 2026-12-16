@@ -2,7 +2,7 @@
 // 抽成模块是为了能单测（index.mjs 一加载就 listen，测试里不能 import 它）。
 import crypto from 'node:crypto';
 
-/** 本机来源不需要令牌：远程入口侧车也是从 127.0.0.1 连进来的，保持一键启动不变。 */
+/** 本机来源不需要令牌：内置远程入口也是从 127.0.0.1 连进来的，保持一键启动不变。 */
 export function remoteIsLoopback(address) {
   const value = String(address ?? '');
   return value === '127.0.0.1' || value === '::1' || value === '::ffff:127.0.0.1';

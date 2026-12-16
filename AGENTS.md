@@ -25,7 +25,8 @@
 | `kernel/session.mjs`、`queue.mjs` | 会话历史/事件、运行中队列 |
 | `kernel/workshops.mjs` | 多工作区到 MCP 服务名的稳定映射 |
 | `server/index.mjs`、`api.mjs`、`runner.mjs`、`store.mjs` | HTTP 面板、路由、内核进程转发、委员/会话/Skill 持久化 |
-| `public/` | 面板（原生 JS，无构建步骤） |
+| `server/remote.mjs`、`remote-auth.mjs` | 内置远程入口：登录门（TOTP + 签名 cookie + 失败锁定）与反向代理，随面板同进程启停 |
+| `public/` | 面板（原生 JS，无构建步骤）与远程登录页 |
 
 ## 架构边界
 
@@ -42,6 +43,7 @@
 - 不修改用户已有 `data/`、`models.json`、`vault.json` 或密钥；测试一律用临时目录（`MY_AGENT_HOME` / `MY_KEY_DIR`）。
 - 真实 API Key 不进源码、日志、测试、提交。看到明文 key 先停下报告。
 - 面板默认只监听 `127.0.0.1`；`MY_AGENT_HOST` 开局域网必须同时设 `MY_AGENT_TOKEN`。
+- 内置远程入口与面板同进程，默认监听 `127.0.0.1:8789` 并反代到面板；凭据只读 `MY_KEY_DIR/vault.json` 的 `my-remote` 区。公网隧道是独立项目 `../cloudflared`，不随 my-agent 启停，也不要在本仓库里重新加回 cloudflared 启动逻辑。
 - 对外抓取（外部 `search` MCP）与模型端点不能成为访问本机或内网的通道。
 
 ## 测试
@@ -49,7 +51,7 @@
 - `npm test`（= `node --test`）必须全绿；失败如实报告，不许写「应该通过」。
 - 新增行为配回归测试，优先临时目录/本地假服务器/假 MCP，不打真实 API、不依赖在线 MCP。
 - 改动涉及用户界面时跑 `npm run ui:check`（需要本机 Edge）；没跑要写「界面未验证」，不许拿单测替代。
-- 任何起临时面板的脚本必须设 `MY_AGENT_NO_BROWSER=1` 与 `MY_AGENT_NO_SIDECARS=1`，用随机空闲端口与系统临时目录；禁止在真实 `data/` 里建测试委员。
+- 任何起临时面板的脚本必须设 `MY_AGENT_NO_BROWSER=1` 与 `MY_AGENT_NO_REMOTE=1`，用随机空闲端口与系统临时目录；禁止在真实 `data/` 里建测试委员。
 
 ## 改法
 

@@ -42,7 +42,7 @@ const longSession = store.createSession(member, '滚动冒烟');
 
 const port = await freePort();
 const server = spawn(process.execPath, [path.join(REPO, 'server.mjs')], {
-  env: { ...process.env, MY_AGENT_HOME: home, MY_AGENT_PANEL_PORT: String(port), MY_AGENT_NO_SIDECARS: '1', MY_AGENT_NO_BROWSER: '1' },
+  env: { ...process.env, MY_AGENT_HOME: home, MY_AGENT_PANEL_PORT: String(port), MY_AGENT_NO_REMOTE: '1', MY_AGENT_NO_BROWSER: '1' },
   stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
 });
 let serverErr = '';

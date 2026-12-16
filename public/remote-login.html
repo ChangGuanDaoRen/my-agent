@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>my-agent 远程 · 登录</title>
+<style>
+  :root { --line: #d4d4d4; --ink: #111; --dim: #666; --bad: #b91c1c; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: #fff; color: var(--ink);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
+  }
+  form { width: 100%; max-width: 380px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 20px; }
+  label { display: block; font-size: 13px; color: var(--dim); margin: 0 0 6px; }
+  input {
+    width: 100%; padding: 12px; margin: 0 0 18px;
+    font: inherit; color: var(--ink); background: #fff;
+    border: 1px solid var(--line); border-radius: 0;
+    -webkit-appearance: none; appearance: none;
+  }
+  input:focus { outline: 2px solid #111; outline-offset: -1px; }
+  #code { letter-spacing: .35em; font-variant-numeric: tabular-nums; }
+  button {
+    width: 100%; padding: 14px; font: inherit; font-weight: 600;
+    color: #fff; background: #111; border: 1px solid #111; border-radius: 0;
+    -webkit-appearance: none; appearance: none;
+  }
+  button:disabled { color: #999; background: #f2f2f2; border-color: var(--line); }
+  #err { min-height: 1.5em; margin: 0 0 10px; font-size: 14px; color: var(--bad); }
+  #err:empty { display: none; }
+  p.hint { margin: 14px 0 0; font-size: 12px; color: var(--dim); }
+</style>
+</head>
+<body>
+<form id="f" autocomplete="on" novalidate>
+  <h1>my-agent 远程</h1>
+  <label for="secret">密钥</label>
+  <input id="secret" name="secret" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
+  <label for="code">6 位验证码</label>
+  <input id="code" name="code" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code" placeholder="000000" required>
+  <p id="err" role="alert" aria-live="polite"></p>
+  <button id="submit" type="submit">登录</button>
+  <p class="hint">密钥保存在本机浏览器里，验证码每 30 秒变一次。</p>
+</form>
+<script>
+(function () {
+  var SK = "my_agent_remote_secret";
+  var form = document.getElementById("f");
+  var secretEl = document.getElementById("secret");
+  var codeEl = document.getElementById("code");
+  var errEl = document.getElementById("err");
+  var btn = document.getElementById("submit");
+  var timer = null;
+
+  try { secretEl.value = localStorage.getItem(SK) || ""; } catch (e) {}
+  if (secretEl.value) codeEl.focus(); else secretEl.focus();
+
+  codeEl.addEventListener("input", function () {
+    var digits = codeEl.value.replace(/\D/g, "").slice(0, 6);
+    if (digits !== codeEl.value) codeEl.value = digits;
+  });
+
+  function lockFor(seconds, text) {
+    var left = seconds;
+    btn.disabled = true;
+    errEl.textContent = text + "（" + left + " 秒）";
+    clearInterval(timer);
+    timer = setInterval(function () {
+      left -= 1;
+      if (left <= 0) {
+        clearInterval(timer);
+        btn.disabled = false;
+        errEl.textContent = "";
+        return;
+      }
+      errEl.textContent = text + "（" + left + " 秒）";
+    }, 1000);
+  }
+
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    if (btn.disabled) return;
+    var secret = secretEl.value.trim();
+    var code = codeEl.value.replace(/\D/g, "");
+    if (!secret || code.length !== 6) {
+      errEl.textContent = "密钥和 6 位验证码都要填";
+      return;
+    }
+    errEl.textContent = "";
+    btn.disabled = true;
+    fetch("/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ secret: secret, code: code })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        return { status: r.status, body: body };
+      });
+    }).then(function (res) {
+      if (res.status === 200 && res.body && res.body.ok) {
+        try { localStorage.setItem(SK, secret); } catch (e) {}
+        location.href = "/";
+        return;
+      }
+      if (res.status === 429) {
+        var wait = Math.ceil((res.body && res.body.retryAfterMs ? res.body.retryAfterMs : 60000) / 1000);
+        lockFor(Math.max(1, wait), "错太多次，稍后再试");
+        return;
+      }
+      btn.disabled = false;
+      codeEl.value = "";
+      errEl.textContent = (res.body && res.body.error) || "登录失败";
+      codeEl.focus();
+    }).catch(function () {
+      btn.disabled = false;
+      errEl.textContent = "连不上服务，检查网络";
+    });
+  });
+})();
+</script>
+</body>
+</html>
