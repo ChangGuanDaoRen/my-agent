@@ -50,11 +50,27 @@ function titleOf(file, text) {
  * 读取全部适用规则。文件缺失不崩，返回 errors 供调用方如实记录警告；不把路径拼进错误。
  * @returns {{files: Array<{scope:string,file:string,title:string,text:string}>, errors: Array<{scope:string,file:string,code:string}>, root:string}}
  */
+function readDisabledRules({ root } = {}) {
+  const base = root ? path.resolve(root) : CODE_ROOT;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(base, 'data', 'rules.json'), 'utf8'));
+    return new Set(Array.isArray(parsed.disabled) ? parsed.disabled.map((item) => String(item).replace(/\\/g, '/')) : []);
+  } catch {
+    return new Set();
+  }
+}
+
 export function loadRules({ root, host = 'my-agent', projectRules = [] } = {}) {
   const rulesRoot = resolveRulesRoot({ root });
+  const disabled = readDisabledRules({ root });
   const files = [];
   const errors = [];
-  const load = (file, scope, boundary) => {
+  const skipped = [];
+  const load = (file, scope, boundary, relKey = '') => {
+    if (relKey && disabled.has(relKey)) {
+      skipped.push({ scope, file: path.basename(file), rel: relKey });
+      return;
+    }
     const read = readRuleFile(file, boundary);
     if (!read.ok) {
       errors.push({ scope, file: path.basename(file), code: read.code });
@@ -70,9 +86,24 @@ export function loadRules({ root, host = 'my-agent', projectRules = [] } = {}) {
   } catch (error) {
     errors.push({ scope: 'global', file: 'global', code: error?.code ?? 'unreadable' });
   }
-  for (const name of globalEntries) load(path.join(globalDir, name), 'global', rulesRoot);
+  for (const name of globalEntries) load(path.join(globalDir, name), 'global', rulesRoot, `global/${name}`);
 
-  load(path.join(rulesRoot, 'hosts', `${host}.md`), 'host', rulesRoot);
+  // Host 规则：优先目录化 hosts/<host>/*.md（按文件名排序、跳过 README），兼容旧的 hosts/<host>.md。
+  const hostDir = path.join(rulesRoot, 'hosts', host);
+  let hostFiles = [];
+  let hostIsDir = false;
+  try {
+    if (fs.statSync(hostDir).isDirectory()) {
+      hostIsDir = true;
+      hostFiles = fs.readdirSync(hostDir).filter((name) => /\.md$/i.test(name) && !/^readme\.md$/i.test(name)).sort();
+    }
+  } catch { /* 没有目录就回退扁平文件 */ }
+  if (hostIsDir) {
+    if (hostFiles.length === 0) errors.push({ scope: 'host', file: host, code: 'empty' });
+    for (const name of hostFiles) load(path.join(hostDir, name), 'host', rulesRoot, `hosts/${host}/${name}`);
+  } else {
+    load(path.join(rulesRoot, 'hosts', `${host}.md`), 'host', rulesRoot, `hosts/${host}.md`);
+  }
 
   const projectList = Array.isArray(projectRules) ? projectRules : [];
   const seen = new Set();
@@ -83,7 +114,7 @@ export function loadRules({ root, host = 'my-agent', projectRules = [] } = {}) {
     seen.add(file);
     load(file, 'project', '');
   }
-  return { files, errors, root: rulesRoot };
+  return { files, errors, skipped, root: rulesRoot };
 }
 
 export function renderRules(loaded) {

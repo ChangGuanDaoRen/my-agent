@@ -16,14 +16,27 @@ export class SkillError extends Error {
   }
 }
 
+/**
+ * 解析容器目录：兼容标准仓库的 `<root>/skills/<name>/SKILL.md` 布局与直接的
+ * `<root>/<name>/SKILL.md` 布局（旧数据目录、单独传入的 skills 目录）。
+ */
+export function skillsContainer(dir) {
+  const base = path.resolve(dir);
+  try {
+    const nested = path.join(base, 'skills');
+    if (fs.statSync(nested).isDirectory()) return nested;
+  } catch { /* 没有嵌套 skills/ 就按当前目录 */ }
+  return base;
+}
+
 export function resolveSkillsRoot({ root } = {}) {
-  if (process.env.MY_AGENT_SKILLS_DIR) return path.resolve(process.env.MY_AGENT_SKILLS_DIR);
-  if (process.env.MY_AGENT_HOME && !root) return path.join(path.resolve(process.env.MY_AGENT_HOME), 'data', 'skills');
+  if (process.env.MY_AGENT_SKILLS_DIR) return skillsContainer(process.env.MY_AGENT_SKILLS_DIR);
+  if (process.env.MY_AGENT_HOME && !root) return skillsContainer(path.join(path.resolve(process.env.MY_AGENT_HOME), 'data', 'skills'));
   const base = root ? path.resolve(root) : CODE_ROOT;
   const home = process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGENT_HOME) : '';
-  if (home && base === home) return path.join(base, 'data', 'skills');
-  if (base === CODE_ROOT) return path.resolve(CODE_ROOT, '..', 'agent-skills');
-  return path.join(base, 'data', 'skills');
+  if (home && base === home) return skillsContainer(path.join(base, 'data', 'skills'));
+  if (base === CODE_ROOT) return skillsContainer(path.resolve(CODE_ROOT, '..', 'agent-skills'));
+  return skillsContainer(path.join(base, 'data', 'skills'));
 }
 
 function unquote(value) {
@@ -110,7 +123,7 @@ export function parseSkillMarkdown(raw, { dirName = '' } = {}) {
 
 /** 发现 Skills 根目录下的标准 <name>/SKILL.md。只读 frontmatter，不把全文塞进提示词。 */
 export function discoverSkills({ root, skillsRoot } = {}) {
-  const dir = skillsRoot ? path.resolve(skillsRoot) : resolveSkillsRoot({ root });
+  const dir = skillsRoot ? skillsContainer(skillsRoot) : resolveSkillsRoot({ root });
   const skills = [];
   const errors = [];
   let entries = [];
@@ -286,7 +299,7 @@ export function catalogSkills({ root, skillsRoot } = {}) {
 
 /** 面板保存 Skill 目录：写标准目录（新增/更新）；被移除的目录移入 .archive 而不是物理删除。 */
 export function saveSkillCatalog({ root, skillsRoot, skills = [] } = {}) {
-  const dir = skillsRoot ? path.resolve(skillsRoot) : resolveSkillsRoot({ root });
+  const dir = skillsRoot ? skillsContainer(skillsRoot) : resolveSkillsRoot({ root });
   fs.mkdirSync(dir, { recursive: true });
   const keep = new Set();
   for (const item of Array.isArray(skills) ? skills : []) {

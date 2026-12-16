@@ -142,3 +142,23 @@ test('saveSkillCatalog：标准格式新增/更新，移除的 Skill 归档到 .
   const archived = fs.readdirSync(archiveDir)[0];
   assert.equal(fs.existsSync(path.join(archiveDir, archived, 'demo-one', 'SKILL.md')), true);
 });
+
+test('标准仓库布局：<root>/skills/<name>/SKILL.md 通过 MY_AGENT_SKILLS_DIR / 根目录自动识别', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'myagent-skills-repo-'));
+  roots.push(repo);
+  fs.mkdirSync(path.join(repo, 'skills', 'nested-one', 'references'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'skills', 'nested-one', 'SKILL.md'), '---\nname: nested-one\ndescription: 嵌套布局\n---\n\n正文', 'utf8');
+  fs.writeFileSync(path.join(repo, 'skills', 'nested-one', 'references', 'a.md'), '参考', 'utf8');
+  const found = discoverSkills({ skillsRoot: repo });
+  assert.deepEqual(found.skills.map((item) => item.name), ['nested-one']);
+  assert.equal(loadSkill({ name: 'nested-one', skillsRoot: repo }).body, '正文');
+  assert.equal(readSkillReference({ name: 'nested-one', path: 'references/a.md', skillsRoot: repo }), '参考');
+  const old = process.env.MY_AGENT_SKILLS_DIR;
+  try {
+    process.env.MY_AGENT_SKILLS_DIR = repo;
+    assert.deepEqual(availableSkills({}).map((item) => item.name), ['nested-one']);
+    assert.equal(loadSkill({ name: 'nested-one' }).description, '嵌套布局');
+  } finally {
+    if (old === undefined) delete process.env.MY_AGENT_SKILLS_DIR; else process.env.MY_AGENT_SKILLS_DIR = old;
+  }
+});

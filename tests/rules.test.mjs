@@ -93,3 +93,20 @@ test('规则内容变化再次 load 即生效（无缓存）', () => {
   assert.match(renderRules(loadRules({ root })), /内容 A 更新/);
   assert.equal(renderRules(loadRules({ root })).includes('内容 A\n'), false);
 });
+
+test('目录化 hosts/<host>/*.md 按文件名加载；data/rules.json 可禁用指定规则文件', () => {
+  const root = makeRules('dirhost');
+  fs.rmSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent.md'));
+  fs.mkdirSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent', '00-host.md'), '# Host 0\n- host 0', 'utf8');
+  fs.writeFileSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent', '10-extra.md'), '# Host 10\n- host 10', 'utf8');
+  fs.writeFileSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent', 'README.md'), '说明不加载', 'utf8');
+  const loaded = loadRules({ root });
+  assert.deepEqual(loaded.files.filter((f) => f.scope === 'host').map((f) => f.file), ['00-host.md', '10-extra.md']);
+  assert.equal(loaded.files.some((f) => f.file === 'README.md'), false);
+  fs.writeFileSync(path.join(root, 'data', 'rules.json'), JSON.stringify({ disabled: ['hosts/my-agent/10-extra.md', 'global/10-b.md'] }), 'utf8');
+  const filtered = loadRules({ root });
+  assert.deepEqual(filtered.files.filter((f) => f.scope === 'global').map((f) => f.file), ['00-a.md']);
+  assert.deepEqual(filtered.files.filter((f) => f.scope === 'host').map((f) => f.file), ['00-host.md']);
+  assert.equal(filtered.skipped.length, 2);
+});
