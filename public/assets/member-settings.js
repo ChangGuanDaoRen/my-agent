@@ -315,7 +315,7 @@ function viewDispatch(box) {
   workspace.style.cssText = 'width:100%;margin-top:12px;padding:8px 12px;border:0.5px solid var(--hair-3);border-radius:var(--r-md);font-size:14px;line-height:22px;resize:vertical';
   const rootsNow = (member.writeRoots ?? [member.writeRoot]).join('、');
   const workspacesNow = (member.workspaces ?? []).join('、') || '（未派）';
-  box.append(workspace, el('div', 'note', `现在：${central ? '中央委员' : '特派委员'}。工作区：${workspacesNow}。写根固定 ${rootsNow}（文件工具强制，派到工作区也不放开写）。第一行是主车间，其余每个工作区各有一份 my-workshop 工具，按目录名区分；每行一个绝对路径。人格、记忆、技能、MCP、会话都保留。`));
+  box.append(workspace, el('div', 'note', `现在：${central ? '中央委员' : '特派委员'}。工作区（旧版兼容管理范围）：${workspacesNow}。写根固定 ${rootsNow}（文件工具强制；任务工作区不放宽）。这里填的工作区只作为旧版兼容；新任务可以在会话执行上下文里按任务指定工作区，Agent 身份不依赖固定目录。每行一个绝对路径。人格、记忆、技能、MCP、会话都保留。`));
 
   centralBtn.onclick = () => { centralBtn.classList.add('on'); dispatchedBtn.classList.remove('on'); workspace.disabled = true; };
   dispatchedBtn.onclick = () => { dispatchedBtn.classList.add('on'); centralBtn.classList.remove('on'); workspace.disabled = false; workspace.focus(); };

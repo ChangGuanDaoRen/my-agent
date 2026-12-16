@@ -28,7 +28,8 @@ function memberEnv(member) {
 
 // 会话记录自己的进程目录；进程目录变了，历史消息仍保留（内核自己存消息）。
 function prepareSession(member, session) {
-  const cwd = member.cwd ?? member.workspace;
+  // 任务执行上下文的 cwd 只影响本次会话的进程基准，不修改委员身份与写根。
+  const cwd = session?.executionContext?.cwd || member.cwd || member.workspace || process.cwd();
   session.cwd = cwd;
   return cwd;
 }

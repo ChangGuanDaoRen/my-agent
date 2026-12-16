@@ -7,19 +7,21 @@
 - Windows 为主，Node 26，纯 JavaScript ES Modules（`.mjs`）。
 - **零第三方依赖**：运行时只用 Node 内置模块（`node_modules/` 是历史遗留，别照着 import）。
 - 不引入 Python 项目、数据库、向量库、外部记忆服务；持久化只用本地 JSON / JSONL。
-- 外部资产：Rules 在 `../agent-rules`（默认，可用 `MY_AGENT_RULES_DIR` 覆盖）；Skills 在 `../agent-skills`（默认，可用 `MY_AGENT_SKILLS_DIR` 覆盖）；Domain MCP 是独立仓库（cloudflare-mcp / github-mcp / agent-search / agent-browser / email-mcp / machine-facts-mcp / agent-toolkit）。
+- 外部资产：Rules 在 `../agent-rules`（默认，可用 `MY_AGENT_RULES_DIR` 覆盖）；Skills 在 `../agent-skills`（标准子目录 `skills/`，可用 `MY_AGENT_SKILLS_DIR` 覆盖）；资产清单/Profile/锁定与同步在本地项目 `../agent-config`；Domain MCP 是独立仓库（cloudflare-mcp / github-mcp / agent-search / agent-browser / email-mcp / machine-facts-mcp / agent-toolkit）。
 
 ## 模块职责
 
 | 路径 | 管什么 |
 |---|---|
 | `kernel/agent.mjs` | 一轮循环：历史、压缩、工具执行、取消、用量；调用 Prompt Composer |
-| `kernel/tools/` | Host 内置工具：文件（read/write/edit/ls/grep/glob/find）、会话检索、remember、交接、write_plan、Skill 加载 |
+| `kernel/tools/` | Host 内置工具：文件（read/write/edit/ls/grep/glob/find）、会话检索、remember、交接、write_plan、Skill 加载、execution_context_read、goal_*/plan_* |
 | `kernel/prompt/` | Prompt Composer：persona、Rules、Skills、上下文/偏好、MCP 服务自述、memory、handoff、plan mode |
 | `kernel/mcp/` | 自建 MCP Client、Manager、工具注册表与本地信任策略（不信任远程 annotations） |
 | `kernel/memory/` | 每轮长期记忆预取（只调用已连接的 memory MCP） |
 | `kernel/handoff.mjs`、`handoff-tools.mjs` | 长任务交接存储与工具 |
-| `kernel/plan.mjs` | 规划模式提示词与唯一写工具 write_plan |
+| `kernel/plan.mjs` | 规划模式提示词与兼容写工具 write_plan |
+| `kernel/goals.mjs`、`goal-tools.mjs` | Goal/Strategy/Plan 数据结构、revision/恢复、用户确认/选策略/批准边界与模型工具 |
+| `kernel/execution-context.mjs` | 任务级执行上下文（workspace/cwd/resources/env）与旧 member 工作区字段兼容/迁移 |
 | `kernel/mcp-servers.mjs` | 把 `data/mcp.json` 与委员配置变成需启动的外部 MCP 进程（工作区型服务按工作区复制） |
 | `kernel/model.mjs`、`llm.mjs` | 模型配置解析与 OpenAI 兼容流式客户端 |
 | `kernel/session.mjs`、`queue.mjs` | 会话历史/事件、运行中队列 |
@@ -33,8 +35,10 @@
 
 - my-agent 不依赖 agent-base / agent-persona MCP；人格、核心记忆、基础文件工具、规划、交接、Skill/Rules 加载都由 Host 自己完成。旧 `persona` / `my-agent-base` / `agent-base` 配置在运行时被忽略（只做旧配置读取兼容）。
 - 内置文件工具写边界按真实路径展开后判断（junction/符号链接越界拒绝），`write`/`edit` 只允许写 `member.writeRoots`；这是路径校验，不是操作系统沙箱，别把它说成沙箱。
-- Rules 由 `kernel/prompt/rules.mjs` 每轮现场读取（global → hosts/my-agent → 项目 AGENTS.md），修改下一轮生效，不交给模型决定是否加载；Rules 是提示词约束，不是技术权限。
-- Skills 采用标准目录 `<name>/SKILL.md`：提示词只给 `name + description` 索引，模型用 `skill_load` 按需读全文、`skill_read_reference` 读 `references/`；Skill 不依赖 MCP 源码或运行时。
+- Rules 由 `kernel/prompt/rules.mjs` 每轮现场读取（`global/` → `hosts/my-agent/` 或旧扁平文件 → 项目 AGENTS.md），支持 `data/rules.json` 禁用；修改下一轮生效，不交给模型决定是否加载；Rules 是提示词约束，不是技术权限。
+- Skills 采用标准目录 `skills/<name>/SKILL.md`（兼容直接 `<name>/SKILL.md`）：提示词只给 `name + description` 索引，模型用 `skill_load` 按需读全文、`skill_read_reference` 读 `references/`；Skill 不依赖 MCP 源码或运行时。
+- Workspace 是任务/执行资源，不是 Agent 身份：旧 workspace/workshop/workspaces 只读兼容；任务工作区由会话 `executionContext` 提供，写入仍只走固定 `writeRoots`。
+- 模型工具不能确认 Goal、选 Strategy 或批准 Plan（只有用户 API 的 trusted 函数能做）；目标确认 ≠ 选策略 ≠ 批准执行，批准不授予工具或目录权限。
 - MCP 服务自述（initialize instructions）由 Manager 记录进元数据，由 Prompt Composer 作为服务说明消费；不标成全局规则、不自行授权。并行只读、规划模式白名单与审批只看 Host 本地策略（`kernel/mcp/policy.mjs`），不看外部 `readOnlyHint`。
 - machine-facts 只提供机器事实，不再提供 RULES 或 `machine_rules`；任务相关时按需查询，不每轮全量注入。
 - agent-toolkit（旧称 my-workshop）是独立执行引擎：Workflow、能力合同、审批、Detached Worker 不搬进 Host；Host 只做高层任务组织，工作区型服务按工作区复制进程。

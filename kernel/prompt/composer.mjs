@@ -13,6 +13,8 @@ import { prefetchMemory } from '../memory/prefetch.mjs';
 import { readHandoff, renderHandoff } from '../handoff.mjs';
 import { PLAN_SECTION } from '../plan.mjs';
 import { RETIRED_MCP_NAMES } from '../mcp/policy.mjs';
+import { sessionExecutionContext } from '../execution-context.mjs';
+import { listGoals, renderGoalContext } from '../goals.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(HERE, '..', '..');
@@ -24,12 +26,16 @@ export function resolveAgentRoot(root) {
 }
 
 /** 收集当前 Agent 适用的项目规则：显式 member.projectRules + cwd 与工作区的 AGENTS.md（存在才加载）。 */
-export function collectProjectRules({ member = {}, memberDir = '', root = '' } = {}) {
+export function collectProjectRules({ member = {}, memberDir = '', root = '', executionContext = null } = {}) {
   const out = [];
+  const ctx = executionContext ?? member.executionContext ?? null;
   const addIfFile = (file) => {
     try {
       if (fs.statSync(file).isFile()) out.push(path.resolve(file));
     } catch { /* 没有就跳过 */ }
+  };
+  const addDir = (dir) => {
+    if (typeof dir === 'string' && dir.trim() !== '') addIfFile(path.join(dir, 'AGENTS.md'));
   };
   for (const item of Array.isArray(member.projectRules) ? member.projectRules : []) {
     if (typeof item === 'string' && item.trim() !== '') {
@@ -37,11 +43,11 @@ export function collectProjectRules({ member = {}, memberDir = '', root = '' } =
       addIfFile(resolved);
     }
   }
-  if (typeof member.cwd === 'string' && member.cwd.trim() !== '') addIfFile(path.join(member.cwd, 'AGENTS.md'));
-  for (const dir of Array.isArray(member.workspaces) ? member.workspaces : []) {
-    if (typeof dir === 'string' && dir.trim() !== '') addIfFile(path.join(dir, 'AGENTS.md'));
-  }
-  if (typeof member.workshop === 'string' && member.workshop.trim() !== '') addIfFile(path.join(member.workshop, 'AGENTS.md'));
+  // 任务上下文的 cwd/工作区优先于旧版身份字段；资源目录若直接含 AGENTS.md 也作为项目规则。
+  const taskDirs = ctx
+    ? [ctx.cwd, ...(Array.isArray(ctx.workspaces) ? ctx.workspaces : []), ...(Array.isArray(ctx.resources) ? ctx.resources : [])]
+    : [member.cwd, ...(Array.isArray(member.workspaces) ? member.workspaces : []), member.workshop];
+  for (const dir of taskDirs) addDir(dir);
   return [...new Set(out)];
 }
 
@@ -117,6 +123,7 @@ export async function composeSystemPrompt({
 } = {}) {
   const agentRoot = resolveAgentRoot(root);
   const parts = [];
+  const executionContext = member.executionContext ?? sessionExecutionContext(member, sessionId);
 
   const identity = buildIdentity({ memberDir });
   if (identity) {
@@ -124,7 +131,7 @@ export async function composeSystemPrompt({
     emit({ type: 'status', phase: 'identity', chars: identity.length });
   }
 
-  const projectRules = collectProjectRules({ member, memberDir, root: agentRoot });
+  const projectRules = collectProjectRules({ member, memberDir, root: agentRoot, executionContext });
   const rules = loadRules({ root: agentRoot, host: 'my-agent', projectRules });
   const rulesText = renderRules(rules);
   if (rulesText) {
@@ -141,13 +148,19 @@ export async function composeSystemPrompt({
 
   const writeRoots = (Array.isArray(member.writeRoots) ? member.writeRoots : []).filter(Boolean);
   if (writeRoots.length === 0 && member.writeRoot) writeRoots.push(member.writeRoot);
-  const workspaces = Array.isArray(member.workspaces) ? member.workspaces : [];
-  const workspace = member.workspace ?? member.workshop ?? writesFirst(workspaces) ?? '';
-  const cwd = member.cwd ?? process.cwd();
+  const workspaces = executionContext
+    ? (Array.isArray(executionContext.workspaces) ? executionContext.workspaces : [])
+    : (Array.isArray(member.workspaces) ? member.workspaces : []);
+  const workspace = executionContext
+    ? (workspaces[0] ?? '')
+    : (member.workspace ?? member.workshop ?? writesFirst(workspaces) ?? '');
+  const cwd = executionContext?.cwd || member.cwd || process.cwd();
   const contextParts = buildContextSections({
     member, memberDir, root: agentRoot, runtime,
     workspace, workspaces, workshopServers: workshopServersOf(runtime, member),
-    writeRoots, cwd, mounted,
+    writeRoots, cwd, mounted, executionContext,
+    resources: executionContext?.resources ?? [],
+    envKeys: Object.keys(executionContext?.env ?? {}),
   });
   for (const section of contextParts) parts.push(section);
 
@@ -177,6 +190,16 @@ export async function composeSystemPrompt({
     }
   }
 
+  let goals = [];
+  if (memberDir) {
+    try { goals = listGoals(memberDir, { sessionId, includeAllSessions: false }); } catch { goals = []; }
+    const goalText = renderGoalContext(goals, { sessionId });
+    if (goalText) {
+      parts.push(goalText);
+      emit({ type: 'status', phase: 'goals_loaded', count: goals.length });
+    }
+  }
+
   if (planMode) {
     parts.push(PLAN_SECTION);
   }
@@ -191,6 +214,8 @@ export async function composeSystemPrompt({
       mcpServices: normalizeMcpServices(mcpServices).map((item) => item.server),
       memoryPrefetched: memory !== null && memory !== undefined && String(memory).trim() !== '',
       handoffLoaded: Boolean(handoff),
+      executionContext: executionContext ? { workspaces, cwd, resources: executionContext.resources ?? [], envKeys: Object.keys(executionContext.env ?? {}) } : null,
+      goals: goals.map((goal) => ({ id: goal.id, revision: goal.revision, status: goal.status })),
     },
   };
 }

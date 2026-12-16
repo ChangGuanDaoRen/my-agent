@@ -6,6 +6,7 @@ import { createToolRegistry } from './registry.mjs';
 import { RETIRED_MCP_NAMES } from './policy.mjs';
 import { createHostTools } from '../tools/index.mjs';
 import { resolveSkillsRoot } from '../prompt/skills.mjs';
+import { sessionExecutionContext } from '../execution-context.mjs';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -28,6 +29,8 @@ export async function createRuntime({ member = {}, memberDir = '', emit, getSess
   const writeRoots = (Array.isArray(member.writeRoots) ? member.writeRoots : []).filter(Boolean);
   if (writeRoots.length === 0 && member.writeRoot) writeRoots.push(member.writeRoot);
 
+  const runtimeSessionId = typeof getSessionId === 'function' ? getSessionId() : '';
+  const executionContext = member.executionContext ?? sessionExecutionContext(member, runtimeSessionId);
   const hostTools = createHostTools({
     member,
     memberDir,
@@ -36,6 +39,7 @@ export async function createRuntime({ member = {}, memberDir = '', emit, getSess
     writeRoot: member.writeRoot,
     writeRoots,
     getSessionId,
+    executionContext,
   });
 
   const registry = createToolRegistry();

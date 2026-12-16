@@ -11,35 +11,55 @@ function readText(file) {
   }
 }
 
-function envSection({ workspaces = [], workspace = '', writeRoots = [], cwd = '', mounted = [] }) {
+function envSection({ workspaces = [], workspace = '', writeRoots = [], cwd = '', mounted = [], executionContext = null, resources = [], envKeys = [] }) {
   const now = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short',
   }).format(new Date());
   const targets = workspaces.length ? workspaces : (workspace ? [workspace] : []);
-  return [
+  const lines = [
     '## 运行环境（每轮现场生成，变了以这里为准）',
     `- 现在：${now}（北京时间）`,
     `- 系统：${os.type()} ${os.release()}（${process.platform}、${os.arch()}）`,
-    `- 进程目录（相对路径的基准）：${cwd || '（未配置）'}`,
-    `- 工作区：${targets.join('、') || '（未配置）'}`,
-    `- 可写目录（内置 write/edit 强制边界）：${writeRoots.length ? writeRoots.join('、') : '（未配置，写操作会被拒）'}`,
+    `- 进程目录（Host 进程 cwd）：${cwd || '（未配置）'}`,
+  ];
+  if (executionContext) {
+    lines.push(
+      '- 任务执行上下文（临时，仅本次会话；不是 Agent 身份）：',
+      `  - 任务目标：${executionContext.task || '（未写，以本轮用户消息为准）'}`,
+      `  - 任务工作区（执行资源）：${targets.join('、') || '（未绑定；需要工具时由任务指定）'}`,
+      `  - 任务 cwd：${executionContext.cwd || '（未单独指定）'}`,
+      `  - 资源路径（只作为上下文引用，不自动授予权限）：${resources.length ? resources.join('、') : '（无）'}`,
+      `  - 任务环境变量名（不显示值）：${envKeys.length ? envKeys.join('、') : '（无）'}`,
+      '  - Workspace 由当前任务的执行上下文决定，不是 Agent 身份属性；写权限边界仍按下方可写目录强制。',
+    );
+  } else {
+    lines.push(
+      `- 工作区：${targets.join('、') || '（未绑定固定工作区；需要执行引擎时由任务上下文指定）'}`,
+      '- 旧版委员配置中的 workspace/workshop/workspaces 仅兼容读取；Agent 身份不依赖固定 Workspace。',
+    );
+  }
+  lines.push(
+    `- 可写目录（内置 write/edit 强制边界，任务工作区不放宽它）：${writeRoots.length ? writeRoots.join('、') : '（未配置，写操作会被拒）'}`,
     `- 已接的 MCP：${mounted.length ? mounted.join('、') : '（无）'}`,
     '- 基础文件工具 read/write/edit/ls/grep/glob/find 与会话、记忆草稿、交接、规划、Skill 工具由 Host 直接提供，不依赖 MCP。',
     '- 机器事实（路径、端口、版本、进程）按任务需要查 machine 服务，不要猜；未查到时说不确定，不要把整份机器事实库塞进上下文。',
-  ].join(String.fromCharCode(10));
+  );
+  return lines.join(String.fromCharCode(10));
 }
 
-function workshopSection({ member = {}, workspace = '', workspaces = [], workshopServers = [], writeRoots = [], mounted = [] }) {
+function workshopSection({ member = {}, workspace = '', workspaces = [], workshopServers = [], writeRoots = [], mounted = [], hasExecutionContext = false }) {
   const kind = member.kind === 'dispatched' ? '特派委员' : '中央委员';
-  const targets = (Array.isArray(workspaces) && workspaces.length > 0)
-    ? workspaces
-    : [member.workshop ?? member.workspace ?? workspace].filter(Boolean);
+  const targets = hasExecutionContext
+    ? (Array.isArray(workspaces) ? workspaces : [])
+    : ((Array.isArray(workspaces) && workspaces.length > 0)
+      ? workspaces
+      : [workspace || member.workshop || member.workspace].filter(Boolean));
   const roots = (Array.isArray(writeRoots) && writeRoots.length > 0)
     ? writeRoots
     : (Array.isArray(member.writeRoots) && member.writeRoots.length > 0 ? member.writeRoots : []);
   const writable = roots.length ? roots.join('、') : '（未配置，写操作会被拒）';
   const writeRule = `内置 write/edit 只允许写 ${writable}（由 Host 文件工具按真实路径强制，不靠自觉）；工作区里的成品交给工作流引擎的交付能力（例如 agent-toolkit 的 promote_file / commit）交付，不要用内置 write/edit 直接往工作区写。`;
-  if (targets.length === 0) return `## 角色与工作区\n${kind}。你还没有被派到工作区；${writeRule}`;
+  if (targets.length === 0) return `## 角色与工作区\n${kind}。Agent 身份不绑定固定工作区；当前任务未指定执行工作区（任务级 Workspace 由宿主在会话执行上下文中配置）。${writeRule}`;
 
   const toolkitServers = (Array.isArray(workshopServers) ? workshopServers : [])
     .filter((item) => item && item.serverName && item.workspace);
@@ -102,10 +122,10 @@ function preferencesSection({ root = '' }) {
   return text ? `## 用户偏好（所有委员都要遵守）${String.fromCharCode(10)}${text}` : '';
 }
 
-export function buildContextSections({ member = {}, memberDir = '', root = '', runtime = {}, workspace = '', workspaces = [], workshopServers = [], writeRoots = [], cwd = '', mounted = [] } = {}) {
+export function buildContextSections({ member = {}, memberDir = '', root = '', runtime = {}, workspace = '', workspaces = [], workshopServers = [], writeRoots = [], cwd = '', mounted = [], executionContext = null, resources = [], envKeys = [] } = {}) {
   const sections = [];
-  sections.push(envSection({ workspaces, workspace, writeRoots, cwd, mounted }));
-  const shop = workshopSection({ member, workspace, workspaces, workshopServers, writeRoots, mounted });
+  sections.push(envSection({ workspaces, workspace, writeRoots, cwd, mounted, executionContext, resources, envKeys }));
+  const shop = workshopSection({ member, workspace, workspaces, workshopServers, writeRoots, mounted, hasExecutionContext: Boolean(executionContext) });
   if (shop) sections.push(shop);
   const brief = briefSection({ memberDir });
   if (brief) sections.push(brief);

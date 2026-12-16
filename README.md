@@ -21,10 +21,11 @@ npm run ui:check          # Windows 本机面板冒烟（需要 Edge）
 
 | 资产 | 归属 | 说明 |
 |---|---|---|
-| Agent Host | 本仓库 `my-agent` | 会话、模型路由、主循环、委员生命周期、工具执行、MCP Client/Manager、Prompt Composer、Memory/Handoff、Skill/Rules 加载、计划模式、面板 |
+| Agent Host | 本仓库 `my-agent` | 会话、模型路由、主循环、委员身份、工具执行、MCP Client/Manager、Prompt Composer、Memory/Handoff、Skill/Rules 加载、Goal/Strategy/Plan、面板 |
 | Domain MCP | 独立仓库（cloudflare-mcp / github-mcp / agent-search / agent-browser / email-mcp / machine-facts-mcp） | 独立运行/测试/版本/维护；不依赖 my-agent 内部模块，不读会话数据，不捆绑 Skill 或全局 Rules |
-| Agent Skills | `../agent-skills`（标准目录 `<name>/SKILL.md`） | 任务知识与操作方法；按需发现、激活、加载 references；不包含 MCP 代码 |
-| Agent Rules | `../agent-rules`（global / hosts / migration） | 行为约束；由 Host 按优先级强制加载，不属于模型可选工具，也不等于技术权限 |
+| Agent Skills | `../agent-skills`（标准目录 `skills/<name>/SKILL.md`，兼容直接 `<name>/SKILL.md`） | 任务知识与操作方法；按需发现、激活、加载 references；不包含 MCP 代码；Pi 通过 `agent-config` 复用同一资产 |
+| Agent Rules | `../agent-rules`（global / hosts/<host>/ / schemas / migration） | 行为约束；由 Host 按优先级强制加载，不属于模型可选工具，也不等于技术权限；Pi 共享 global + hosts/pi |
+| Config Manager | `../agent-config`（本地项目） | MCP/Skills/Rules/Agent Manifest、Host Profile 启用关系、Lockfile 版本锁定与 my-agent/Pi 同步；不管理运行时连接/Worker |
 | Machine Facts | `../machine-facts-mcp`（本地 `C:/tools/machine-facts`） | 只负责机器事实查询/追加与体检；不再管理 RULES.md 或 `machine_rules` |
 | Execution Engine | `../agent-toolkit`（旧称 my-workshop） | 统一能力合同、Provider、Approval、Workflow、Detached Worker、执行记录与交付；可脱离 Host 独立运行 |
 
@@ -33,21 +34,23 @@ npm run ui:check          # Windows 本机面板冒烟（需要 Edge）
 ## 一次消息发生了什么
 
 1. `server/runner.mjs` 启动或复用委员的常驻内核进程，把用户消息、附件与会话 id 发过去。
-2. `kernel/agent.mjs` 调 `createRuntime`：注册 Host 内置工具（文件、会话检索、remember、handoff、write_plan、skill_*），并行连接委员已挂的外部 Domain MCP，记录每个服务的身份/版本/instructions/capabilities/工具摘要/连接状态。
+2. `kernel/agent.mjs` 调 `createRuntime`：注册 Host 内置工具（文件、会话检索、remember、handoff、write_plan、goal_* / strategy_propose / plan_*、execution_context_read、skill_*），按会话执行上下文映射工作区并并行连接外部 Domain MCP，记录服务元数据与连接状态。
 3. `kernel/prompt/composer.mjs` 每轮现场组装系统提示词：
    - 人格与核心记忆（`data/members/<id>/persona.md` + `memory/core.md`，Host 内部读取，不再起 persona MCP）；
-   - 规则（`agent-rules/global/*.md` → `hosts/my-agent.md` → 当前项目 `AGENTS.md`，每轮现读）；
-   - 上下文（时间/系统/工作区/写根/已接 MCP、工作流引擎使用说明、brief.md、remember 与 memory 说明、`data/preferences.md`）；
+   - 规则（`agent-rules/global/*.md` → `hosts/my-agent/*.md` 或旧 `hosts/my-agent.md` → 当前项目 `AGENTS.md`，可按 `data/rules.json` 禁用，每轮现读）；
+   - 上下文（时间/系统、任务级执行上下文: 工作区/cwd/资源/环境变量名、写根/已接 MCP、工作流引擎使用说明、brief.md、remember 与 memory 说明、`data/preferences.md`）；
    - Skill 索引（只给 name + description；全文由模型用 `skill_load` 按需读取，附加资料用 `skill_read_reference`）；
    - MCP 服务自述（仅能力说明；去重合并；失败或已禁用服务不注入；不当作规则或授权）；
-   - 每轮记忆背景（仅当连接了 memory MCP）、长任务交接、规划模式提示。
+   - 每轮记忆背景（仅当连接了 memory MCP）、长任务交接、Goal/Strategy/Plan 摘要、规划模式（Goal Discovery）提示。
 4. 模型流式输出 → 工具调用按本地策略并行或串行 → 结果回填 → 直到交回正文；历史与事件写 JSONL，会话压缩前备份原文。
 5. 面板通过 SSE 接收 NDJSON 事件（`session / status / thinking / text / tool_call / tool_result / final`）。
 
 ## Prompt Composer 与 Rules
 
 - Rules 加载器：`kernel/prompt/rules.mjs`；默认读 `../agent-rules`，可用 `MY_AGENT_RULES_DIR` 覆盖；`MY_AGENT_HOME` 模式下读 `<home>/data/rules`。
-- 加载顺序固定：`global/*.md`（文件名排序，跳 README）→ `hosts/my-agent.md` → 项目规则（`member.projectRules`、`member.cwd/AGENTS.md`、各工作区 `AGENTS.md`，存在才读并去重）。
+- 加载顺序固定：`global/*.md`（文件名排序，跳 README）→ `hosts/my-agent/*.md`（目录化，按文件名排序；不存在则兼容旧 `hosts/my-agent.md`）→ 项目规则（`member.projectRules`、任务 cwd/工作区/资源目录与旧字段目录下的 `AGENTS.md`，存在才读并去重）。
+- `data/rules.json` 的 `disabled` 可按相对路径禁用规则文件（如 `global/10-x.md`、`hosts/my-agent/00-host.md`）；由 `agent-config` 按 Profile 维护。
+- 规则资产仓库带模板/校验：`agent-rules/scripts/validate.mjs`；`agent-skills/scripts/validate.mjs` 校验 Skill 目录与 frontmatter。
 - 每次组装都现场读取，不缓存，改完下一轮生效，不需要重启面板。规则文件符号链接/越界拒绝；缺失/空文件记录在 `meta.rulesErrors` 与 `rules_warning` 状态事件里，不假装已加载。
 - 规则是提示词行为约束；文件写入边界、真实路径校验、MCP 只读开关/审批/幂等/OUTCOME_UNKNOWN 由代码强制执行。
 - 用户偏好留在 `data/preferences.md`；人格在委员 `persona.md`；核心记忆在 `memory/core.md`；项目约束在各项目 `AGENTS.md`，都不混入全局 Rules。
@@ -55,7 +58,7 @@ npm run ui:check          # Windows 本机面板冒烟（需要 Edge）
 ## Skills
 
 - 标准格式：`<skillsRoot>/<name>/SKILL.md`，YAML frontmatter 至少含 `name`（小写字母/数字/连接符，与目录一致）与 `description`；正文是任务知识，长资料放 `references/`，可选 `scripts/`、`assets/`。
-- 默认根目录 `../agent-skills`，可用 `MY_AGENT_SKILLS_DIR` 覆盖；`MY_AGENT_HOME` 模式为 `<home>/data/skills`。
+- 默认根目录 `../agent-skills`（自动识别其 `skills/` 子目录；也兼容直接 `<name>/SKILL.md` 布局），可用 `MY_AGENT_SKILLS_DIR` 覆盖；`MY_AGENT_HOME` 模式为 `<home>/data/skills`。
 - `availableSkills`：默认提供全部发现且未被禁用的 Skill；`member.skills` 非空时作为显式选择清单；`member.disabledSkills` 与 `data/skills.json` 的 `disabled` 可禁用；旧 ID（`sk-my-workshop`、`my-workshop`）按 `aliases` 映射到 `agent-toolkit`。旧 `data/skills.json` 的 `skills` 记录与 `data/skills/<id>.md` 仅在没有标准目录时作为只读兼容回退。
 - 模型侧工具：`skill_load {name}` 读 SKILL.md 全文；`skill_read_reference {name,path}` 仅允许该技能目录内 `references/` 下的普通文件（拒绝 `..`、绝对路径、符号链接与真实路径越界）。
 - 面板 `/api/skills` 读写标准 SKILL.md；删除时移动到 Skills 根目录的 `.archive/<时间戳>/`，不静默物理删除。
@@ -70,7 +73,9 @@ Host 直接执行，不经过 MCP 子进程：
 | `search_sessions` | 在委员 `kernel/*.jsonl` 历史中按关键词搜消息 |
 | `remember` | 追加到委员 `memory/inbox.jsonl` 待确认记忆箱（去重、带 sessionId） |
 | `handoff_update` / `handoff_read` | 长任务交接 JSON（追加去重，`replace:true` 整段替换；兼容旧格式） |
-| `write_plan` | 规划模式唯一写工具，写到 `<memberDir>/plans/<时间>-<标题>.md` |
+| `write_plan` | 旧版规划 Markdown 草稿写入 `<memberDir>/plans/<时间>-<标题>.md`（兼容；新流程用 Goal/Plan） |
+| `goal_*` / `strategy_propose` / `plan_*` | Goal Discovery：创建/修订 Goal（带 Revision）、一次一个澄清问题、记录回答、提出 Strategy、创建/修订 Plan、记录 checkpoint、历史与恢复；确认/选策略/批准不暴露给模型 |
+| `execution_context_read` | 读取当前会话的任务执行上下文、旧版工作区字段与固定写根（只读，不授权） |
 | `skill_load` / `skill_read_reference` | 标准 Skill 按需加载与 references 读取 |
 
 Host 不默认提供通用 Shell；文件工具是路径校验不是操作系统沙箱，检查与写入间仍有 TOCTOU 窗口。
@@ -96,9 +101,30 @@ Host 不默认提供通用 Shell；文件工具是路径校验不是操作系统
 }
 ```
 
-## 规划模式
+## 规划模式与 Goal Discovery
 
-`mode='plan'` 时 Prompt Composer 追加规划提示，工具过滤器只放行本地只读内置工具、明确列出的只读 MCP 工具与 `write_plan`；`write`/`edit`/`remember`/`memory_add`/`memory_supersede`/`machine_append` 以及未知或未登记 MCP 工具一律被过滤（白名单，不是黑名单）。
+`mode='plan'` 时 Prompt Composer 追加 Goal Discovery 流程，工具过滤器只放行本地只读内置工具、明确列出的只读 MCP 工具、结构化 Goal/Strategy/Plan 工具与兼容 `write_plan`；`write`/`edit`/`remember`/`memory_add`/`memory_supersede`/`machine_append` 以及未知或未登记 MCP 工具一律被过滤（白名单，不是黑名单）。
+
+Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
+
+- **Goal** 是一等对象（`<memberDir>/goals/<id>.json`）：标题、问题、预期结果、范围、约束、验收标准、未知项、风险、优先级、状态、revision、历史快照；
+- **Strategy** 是 Goal 下的候选路径（摘要/优点/缺点/依赖/风险/recommended），由模型提出、用户选定；
+- **Plan** 关联 `goalRevision + strategyId`，有独立 revision 与步骤/风险；**Workflow** 是 agent-toolkit 的可执行步骤，Plan 不必转 Workflow；
+- 模型工具只能创建/修订 Goal、一次问一个澄清问题、记录回答、提出 Strategy、创建/修订 Plan、记录 checkpoint；`confirmGoal`、`selectStrategy`、`approvePlan`、`rejectPlan` 只由 Host 用户 API 调用（`/api/members/:id/goals/...`）；目标确认 ≠ 选策略 ≠ 批准执行，批准只绑定 `goalExecution scope=plan_execution`，不授予工具/目录权限；
+- 目标改动会清空确认/策略选择、把旧 Plan 标 `stale`（不删除），需要重新确认/选策略/修订/批准；执行 checkpoint 需要有效批准，并可关联 agent-toolkit 的 workspace/runId；支持 Goal/Plan Revision 恢复（产生新 Revision，保留历史）。
+
+## 任务级执行上下文（Agent 身份 ↔ Workspace 解耦）
+
+- Agent 身份（Persona/Memory/Sessions/配置/Authority）不绑定固定 Workspace；Workspace 是由任务执行上下文提供的执行资源，由 agent-toolkit 的 Staging/Output/Delivery 体系管理。
+- 旧 `member.json` 的 `workspace` / `workshop` / `workspaces` 字段继续读取兼容，归一化时标 `workspaceMode: 'legacy-workspaces'`；新委员不指定工作区时为 `workspaceMode: 'unbound'`；`authority.workspaces` 记录允许池，`memberSummary` 返回 `legacyWorkspaceFields` 便于诊断。
+- 执行上下文按会话保存：`session.executionContext = { task, workspaces, cwd, resources, env }`；设置时校验路径存在，env 键值限长且不在提示词中显示值；写根仍固定 `writeRoots`，任务工作区不放宽内置文件工具写边界。
+- API：
+  - `GET /api/members/:id/sessions/:sid/execution-context`
+  - `POST /api/members/:id/sessions/:sid/execution-context` `{ task?, workspace? | workspaces?, cwd?, resources?, env?, clear? }`
+  - 创建会话时可带 `executionContext`；`PATCH` 同 POST。
+- 同一委员不同会话可映射不同工作区；执行引擎按当前会话任务工作区复制 `agent-toolkit` 进程（`--workspace`），运行时不会回退到旧固定工作区；没有任务上下文的 unbound 委员不把默认目录冒充为工作区。
+- 旧配置迁移脚本：`node scripts/migrate-workspace-context.mjs --json`（默认 dry-run）；`--apply` 先备份每个 `member.json` 到 `data/workspace-migration-backups/` 再补 `authority.workspaces` / `workspaceMode` / `migration` 标记，保留旧字段，可回滚。
+- 详见 `docs/WORKSPACE-CONTEXT.md`。
 
 ## Memory 与 Handoff
 
@@ -109,7 +135,7 @@ Host 不默认提供通用 Shell；文件工具是路径校验不是操作系统
 ## 委员、会话与面板
 
 - 委员目录 `data/members/<id>/` 保存 `member.json`、`persona.md`、`brief.md`、`memory/`、`kernel/`、`handoff/`、`plans/`、`sessions/`。
-- 委员类型：中央与特派；写根统一由 Host 写根策略约束；工作区列表 `workspaces` 支持多个，每个工作区一套执行引擎服务名（`workspace` 稳定由目录名决定）。
+- 委员类型：中央与特派（特派默认挂执行引擎能力，但不再要求创建时必须固定工作区）；写根统一由 Host 写根策略约束；旧 `workspaces` 仍兼容，多工作区任务由会话执行上下文给出，每个工作区一套执行引擎服务名（稳定由目录名决定）。
 - 面板路由：概览 `/`、委员页 `/member/<id>`、全局设置 `/settings`、统计 `/stats`；主要 API 覆盖委员/会话/模型/MCP/技能/记忆/上传；默认只监听 `127.0.0.1`，对外暴露需 `MY_AGENT_TOKEN`。
 - 模型配置在 `models.json`（用户文件，不进仓库），密钥从 vault 读取（`keyEnv`）；支持模型角色与思考档位映射；API Key 不进日志与响应。
 
@@ -117,6 +143,7 @@ Host 不默认提供通用 Shell；文件工具是路径校验不是操作系统
 
 - 2026-12-16：删除对 `agent-base` / `agent-persona` MCP 的运行依赖；文件工具、人格、规划、交接、Skill/Rules 加载迁回 Host。
 - machine-facts v2.0.0 剥离 `RULES.md`、`machine_rules` 与规则注入；规则迁到独立 `agent-rules`，Skill 迁到独立 `agent-skills`，Browser Skill 已从 agent-browser 仓库移出。
+- 2026-12-16 P1：新增 `agent-config` 管理 MCP/Skills/Rules Manifest、Profile、Lockfile 与 Host 同步；`my-agent` 支持 `data/rules.json` 禁用配置、会话级执行上下文与 Goal Discovery；旧工作区字段只兼容读取，未迁移不改盘。
 - 旧数据兼容：`data/mcp.json` 若仍含旧键会在运行时被忽略（建议删掉）；旧 `member.json` 的退休 MCP 键读取时过滤；旧 `data/skills.json` 与 `data/skills/<id>.md` 保留只读回退，旧 ID 经别名映射到标准 Skill；人格、核心记忆、交接、会话 JSONL、Workflow 历史格式不变。
 - 迁移前备份在 `C:/central/temp/arch-refactor-20261216/backups/`；`agent-base` 与 `agent-persona` 仓库标记为弃用并保留历史代码，不再被 my-agent 依赖。
 
@@ -129,10 +156,12 @@ kernel/
   session.mjs / queue.mjs   会话历史/事件与运行中队列
   tools/                    内置工具（filesystem / 其他在 index）
   prompt/                   composer / rules / persona / skills / context
+  execution-context.mjs     任务级执行上下文与旧工作区字段兼容
+  goals.mjs / goal-tools.mjs Goal/Strategy/Plan 数据模型、审批边界、版本与模型工具
   mcp/                      client / manager / registry / policy
   memory/                   长期记忆预取
   handoff.mjs + handoff-tools.mjs
-  plan.mjs                  规划模式
+  plan.mjs                  规划模式提示与兼容 write_plan
   mcp-servers.mjs / workshops.mjs
 server/                     HTTP 入口、API、runner、store、内置远程入口、cloudflared 租约客户端、旁白、统计
 public/                     面板静态资源（含 remote-login.html）
@@ -147,12 +176,13 @@ npm test            # node --test，全量离线回归
 npm run ui:check    # 本机 Edge 面板冒烟（Windows）
 ```
 
-当前覆盖：内置文件工具与 junction 边界、Skill 发现/加载/references/禁用/旧格式回退、Rules 分层与动态加载、Prompt Composer 顺序与 MCP 自述、MCP Manager 元数据与注册冲突、本地规划/并行策略、交接、会话压缩、附件、模型协议、面板 API 与访问控制、内置远程入口（登录/TOTP/cookie/反代/SSE/gzip/启停）、cloudflared 租约客户端（连接/重连/释放）、工作区命名兼容。测试不触真实凭据/真实邮箱/真实模型。
+当前覆盖：内置文件工具与 junction 边界、Skill 发现/加载/references/禁用/旧格式回退与标准 `skills/` 布局、Rules 分层/目录化 hosts/rules.json 禁用与动态加载、Prompt Composer 顺序与 MCP 自述、MCP Manager 元数据与注册冲突、任务级执行上下文/多工作区映射/迁移脚本、Goal Discovery/Strategy/Plan/审批边界/版本恢复、本地规划/并行策略、交接、会话压缩、附件、模型协议、面板 API 与访问控制、内置远程入口与 cloudflared 租约客户端。测试不触真实凭据/真实邮箱/真实模型。
 
 ## 已知边界
 
 - 文件工具边界是路径校验（真实路径解析 + 写根检查），不是操作系统沙箱；TOCTOU 窗口仍在。
 - MCP 服务自述只是服务自述，Host 不根据它自动授权；未知工具默认按潜在外部写处理。
-- `agent-rules` 与 `agent-skills` 目前是本地项目（未创建远程仓库、未声明许可证）；部署到其他机器时通过 `MY_AGENT_RULES_DIR` / `MY_AGENT_SKILLS_DIR` 指定路径。
+- `agent-rules`、`agent-skills`、`agent-config` 目前是本地项目（未创建远程仓库、未声明许可证）；部署到其他机器时通过 `MY_AGENT_RULES_DIR` / `MY_AGENT_SKILLS_DIR` 与 `agent-config` Profile 指定路径。
+- Goal/Plan 的确认/批准目前通过 Host API 提供，面板 UI 尚未新增专门按钮；模型工具不能自确认或自批准。
 - UI 冒烟依赖本机 Edge；未运行 UI 检查时不能宣称界面已验证。
 - 公网入口由独立项目 `../cloudflared` 负责；my-agent 不内嵌也不直接 spawn cloudflared，只在远程入口监听成功时申请命名管道租约（`MY_AGENT_NO_CLOUDFLARED=1` 可关闭），由 supervisor 按租约自动启停。内置远程入口只监听回环地址，凭据从 `MY_KEY_DIR/vault.json` 的 `my-remote` 区读取。

@@ -6,6 +6,7 @@ import { streamChat } from './llm.mjs';
 import { createRuntime } from './mcp/manager.mjs';
 import { isParallelReadOnly, isPlanAllowed } from './mcp/policy.mjs';
 import { composeSystemPrompt } from './prompt/composer.mjs';
+import { sessionExecutionContext } from './execution-context.mjs';
 import { loadHistory, appendHistory, rewriteHistory, sessionFile, appendEvent } from './session.mjs';
 import { queueFileOf, takeQueue, appendQueueMany } from './queue.mjs';
 import fs from 'node:fs';
@@ -458,14 +459,16 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   appendEvent(memberDir, sessionId, { type: 'turn/start', turn: 1, mode: planMode ? 'plan' : 'normal' });
 
   const ownRuntime = runtime === undefined;
-  const active = runtime ?? await createRuntime({ member, memberDir, emit, getSessionId: () => sessionId });
+  const executionContext = member.executionContext ?? sessionExecutionContext(member, sessionId);
+  const turnMember = executionContext ? { ...member, executionContext } : member;
+  const active = runtime ?? await createRuntime({ member: turnMember, memberDir, emit, getSessionId: () => sessionId });
   const tools = active.tools;
   const availableTools = planMode ? tools.filter(isPlanAllowed) : tools;
 
   const historyTask = compactHistory({ memberDir, sessionId, history: loadHistory(memberDir, sessionId), llm, emit, signal, onUsage: (usage) => addUsage(turnUsage, usage) });
   const [history, composed] = await Promise.all([
     historyTask,
-    composeSystemPrompt({ member, memberDir, sessionId, runtime: active, text, emit, planMode }),
+    composeSystemPrompt({ member: turnMember, memberDir, sessionId, runtime: active, text, emit, planMode }),
   ]);
   let system = composed.text;
   if (planMode) emit({ type: 'status', phase: 'plan_mode', blockedTools: tools.length - availableTools.length });

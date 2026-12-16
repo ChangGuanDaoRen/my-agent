@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runTurn, createRuntime } from './agent.mjs';
 import { buildMcpServers } from './mcp-servers.mjs';
+import { sessionExecutionContext, executionCwd } from './execution-context.mjs';
 // 模型配置解析搬到 model.mjs（2026-12-13）：服务端旁白也要同一套，留两份会漂。
 import { loadModel } from './model.mjs';
 
@@ -78,6 +79,7 @@ async function serve(memberDir) {
       writeRoots: member.writeRoots,
       workspace: member.workspace,
       cwd: member.cwd,
+      executionContext: member.executionContext ?? null,
     });
     if (runtime && runtime.key === key) return runtime.value;
     if (runtime) runtime.value.close();
@@ -116,9 +118,11 @@ async function serve(memberDir) {
     const emitTurn = (event) => emit({ id, ...event });
     try {
       const model = await ensureModel(member, emitTurn);
-      member.mcpServers = buildMcpServers({ member, memberDir, catalog: readJson(path.join(ROOT, 'data', 'mcp.json'), {}), root: ROOT });
+      const executionContext = sessionExecutionContext(member, sessionId);
+      member.executionContext = executionContext;
+      member.mcpServers = buildMcpServers({ member, memberDir, catalog: readJson(path.join(ROOT, 'data', 'mcp.json'), {}), root: ROOT, executionContext });
       const active = await runtimeFor(member, emitTurn);
-      emit({ id, type: 'session', sessionId, cwd: member.cwd ?? process.cwd() });
+      emit({ id, type: 'session', sessionId, cwd: executionCwd({ member, executionContext }) });
       if (text.trim() === '' && attachments.length === 0) throw new Error('EMPTY_PROMPT');
       await runTurn({
         member,
@@ -257,9 +261,11 @@ async function main() {
   const sessionId = args.sessionId || `s-${Date.now().toString(36)}`;
   if (!SESSION_ID.test(sessionId)) throw new Error(`BAD_SESSION_ID:${sessionId}`);
   const model = await ensureModel(member, emit);
-  member.mcpServers = buildMcpServers({ member, memberDir, catalog: readJson(path.join(ROOT, 'data', 'mcp.json'), {}), root: ROOT });
+  const executionContext = sessionExecutionContext(member, sessionId);
+  member.executionContext = executionContext;
+  member.mcpServers = buildMcpServers({ member, memberDir, catalog: readJson(path.join(ROOT, 'data', 'mcp.json'), {}), root: ROOT, executionContext });
 
-  emit({ type: 'session', sessionId, cwd: member.cwd ?? process.cwd() });
+  emit({ type: 'session', sessionId, cwd: executionCwd({ member, executionContext }) });
 
   const controller = new AbortController();
   const stop = () => controller.abort();

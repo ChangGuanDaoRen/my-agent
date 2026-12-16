@@ -62,16 +62,16 @@ test('超时是「多久没数据」而不是「整轮到多久」：持续出�
     req.resume();
     req.on('end', () => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      // 每 40ms 一帧，共 5 帧（160ms），超时给 100ms：整轮早过超时，但没有一刻是空转。
+      // 每 150ms 一帧，共 5 帧（750ms），超时给 400ms：整轮早过超时，但单帧间隔远小于超时（留机器负载抖动余量）。
       let index = 0;
       const tick = setInterval(() => {
         index += 1;
         res.write(`data: {"choices":[{"delta":{"content":"字${index}"}}]}\n\n`);
         if (index === 5) { clearInterval(tick); res.end('data: [DONE]\n\n'); }
-      }, 40);
+      }, 150);
     });
   }, async (baseUrl) => {
-    const events = await collect({ baseUrl, model: 'x', messages: [{ role: 'user', content: 'hi' }], timeoutMs: 100 });
+    const events = await collect({ baseUrl, model: 'x', messages: [{ role: 'user', content: 'hi' }], timeoutMs: 400 });
     assert.equal(events.filter((event) => event.type === 'text').length, 5);
   });
 });

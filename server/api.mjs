@@ -18,6 +18,8 @@ import { serverInfo, latestLog } from './info.mjs';
 import { mcpCosts } from './mcp-cost.mjs';
 import { refreshModelCapabilities } from './models-live.mjs';
 import { testMcp } from './mcp-test.mjs';
+import { setSessionExecutionContext, legacyWorkspaceFields, authorizedWorkspaces } from '../kernel/execution-context.mjs';
+import { listGoals, getGoal, createGoal, confirmGoal, selectStrategy, approvePlan, rejectPlan, recordCheckpoint, restoreGoalRevision, restorePlanRevision } from '../kernel/goals.mjs';
 
 const execFileP = promisify(execFile);
 
@@ -788,6 +790,66 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
+      // Goal Discovery / Strategy / Plan：模型工具只能创建/修订/提问/提出/记录；确认、选策略、批准只走这里的用户入口。
+      if (parts[3] === 'goals') {
+        const goalId = parts[4] ?? '';
+        try {
+          if (req.method === 'GET' && !goalId) {
+            const sessionId = url.searchParams.get('sessionId') ?? '';
+            sendJson(res, 200, { goals: listGoals(memberDir(member.id), { sessionId, includeAllSessions: url.searchParams.get('all') === '1' }) });
+            return true;
+          }
+          if (req.method === 'POST' && !goalId) {
+            const body = await readBody(req);
+            const { sessionId, ...input } = body;
+            sendJson(res, 200, { goal: createGoal({ memberDir: memberDir(member.id), sessionId: String(sessionId ?? ''), input }) });
+            return true;
+          }
+          if (req.method === 'GET' && goalId && parts.length === 5) {
+            sendJson(res, 200, { goal: getGoal(memberDir(member.id), goalId) });
+            return true;
+          }
+          if (req.method === 'POST' && goalId && parts[5] === 'confirm' && parts.length === 6) {
+            const body = await readBody(req);
+            sendJson(res, 200, { goal: confirmGoal({ memberDir: memberDir(member.id), goalId, by: 'user', note: body.note ?? '' }) });
+            return true;
+          }
+          if (req.method === 'POST' && goalId && parts[5] === 'restore' && parts.length === 6) {
+            const body = await readBody(req);
+            sendJson(res, 200, { goal: restoreGoalRevision({ memberDir: memberDir(member.id), goalId, revision: body.revision, reason: body.reason ?? '' }) });
+            return true;
+          }
+          if (req.method === 'POST' && goalId && parts[5] === 'strategies' && parts[7] === 'select' && parts.length === 8) {
+            sendJson(res, 200, { goal: selectStrategy({ memberDir: memberDir(member.id), goalId, strategyId: parts[6], by: 'user' }) });
+            return true;
+          }
+          if (goalId && parts[5] === 'plans' && parts[6] && parts.length === 8 && req.method === 'POST') {
+            const planId = parts[6];
+            const action = parts[7];
+            const body = await readBody(req);
+            if (action === 'approve') {
+              sendJson(res, 200, approvePlan({ memberDir: memberDir(member.id), goalId, planId, by: 'user', note: body.note ?? '' }));
+              return true;
+            }
+            if (action === 'reject') {
+              sendJson(res, 200, rejectPlan({ memberDir: memberDir(member.id), goalId, planId, by: 'user', reason: body.reason ?? '' }));
+              return true;
+            }
+            if (action === 'checkpoint') {
+              sendJson(res, 200, recordCheckpoint({ memberDir: memberDir(member.id), goalId, planId, note: body.note ?? '', status: body.status ?? '', resultSummary: body.resultSummary ?? '', execution: body.execution ?? null }));
+              return true;
+            }
+            if (action === 'restore') {
+              sendJson(res, 200, restorePlanRevision({ memberDir: memberDir(member.id), goalId, planId, revision: body.revision, reason: body.reason ?? '' }));
+              return true;
+            }
+          }
+        } catch (error) {
+          sendJson(res, 400, { error: String(error?.message ?? error), code: error?.code ?? undefined });
+          return true;
+        }
+      }
+
       if (req.method === 'GET' && parts.length === 3) {
         // 聊天页用 ?shell=1：只拿身份、模型与会话，不读 persona/skills/inbox 全文。
         sendJson(res, 200, url.searchParams.get('shell') === '1' ? memberShell(member) : memberDetail(member));
@@ -836,7 +898,41 @@ export async function handleApi(req, res, url) {
 
       if (req.method === 'POST' && parts[3] === 'sessions' && parts.length === 4) {
         const body = await readBody(req);
-        sendJson(res, 200, { session: createSession(member, body.title) });
+        try {
+          const session = createSession(member, body.title, body.executionContext ? { executionContext: body.executionContext, baseDir: member.cwd || process.cwd() } : {});
+          sendJson(res, 200, { session });
+        } catch (error) {
+          sendJson(res, 400, { error: String(error?.message ?? error) });
+        }
+        return true;
+      }
+
+      // 任务级执行上下文：用户显式把本次会话映射到工作区/cwd/资源/环境变量；不修改委员身份或写根。
+      if (parts[3] === 'sessions' && parts[4] && parts[5] === 'execution-context' && parts.length === 6) {
+        const session = member.sessions.find((item) => item.id === parts[4]);
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        if (req.method === 'GET') {
+          sendJson(res, 200, {
+            sessionId: session.id,
+            executionContext: session.executionContext ?? null,
+            legacyWorkspaceFields: legacyWorkspaceFields(member),
+            authorizedWorkspaces: authorizedWorkspaces(member),
+            workspaceMode: member.workspaceMode ?? null,
+          });
+          return true;
+        }
+        if (req.method === 'POST' || req.method === 'PUT') {
+          const body = await readBody(req);
+          try {
+            const executionContext = setSessionExecutionContext(member, session.id, body, { baseDir: member.cwd || process.cwd() });
+            saveMember(member);
+            sendJson(res, 200, { sessionId: session.id, executionContext, legacyWorkspaceFields: legacyWorkspaceFields(member) });
+          } catch (error) {
+            sendJson(res, 400, { error: String(error?.message ?? error) });
+          }
+          return true;
+        }
+        sendJson(res, 405, { error: '不支持这个请求方式' });
         return true;
       }
 

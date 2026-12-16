@@ -8,6 +8,8 @@ import { searchSessions as searchSessionLogs } from '../session.mjs';
 import { createHandoffTools } from '../handoff-tools.mjs';
 import { createPlanTool } from '../plan.mjs';
 import { loadSkill, readSkillReference, resolveSkillsRoot } from '../prompt/skills.mjs';
+import { legacyWorkspaceFields } from '../execution-context.mjs';
+import { createGoalTools } from '../goal-tools.mjs';
 
 export function createHostTools({
   member = {},
@@ -17,6 +19,7 @@ export function createHostTools({
   writeRoot = '',
   writeRoots = [],
   getSessionId = () => '',
+  executionContext = null,
 } = {}) {
   const tools = [];
 
@@ -102,6 +105,23 @@ export function createHostTools({
 
   tools.push(...createHandoffTools(memberDir));
   tools.push(createPlanTool(memberDir));
+  tools.push(...createGoalTools({ memberDir, getSessionId }));
+
+  tools.push({
+    name: 'execution_context_read',
+    description: '读取当前会话的任务执行上下文（任务目标、任务工作区、cwd、资源路径与环境变量名）。何时用：需要确认这次任务被映射到哪些工作区/资源时；它不改变权限，也不能写入新工作区（工作区由 Host 用户设置）。',
+    parameters: { type: 'object', properties: {} },
+    execute: async () => {
+      const ctx = executionContext ?? member.executionContext ?? null;
+      return JSON.stringify({
+        executionContext: ctx,
+        legacyWorkspaceFields: legacyWorkspaceFields(member),
+        authorityWorkspaces: Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : [],
+        writableRoots: Array.isArray(member.writeRoots) ? member.writeRoots : (member.writeRoot ? [member.writeRoot] : []),
+        note: 'Workspace 是任务/执行资源，不是 Agent 身份；写入权限仍由 Host 文件工具与执行引擎策略强制。',
+      }, null, 2);
+    },
+  });
 
   const resolvedSkillsRoot = skillsRoot || resolveSkillsRoot({ root });
   tools.push({

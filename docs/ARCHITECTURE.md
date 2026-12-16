@@ -122,3 +122,30 @@ my-agent（Agent Host）
 - `cloudflare-mcp` 75 pass / 1 skipped；`github-mcp` 47 pass；`agent-search` 70 pass；`email-mcp` 71 pass；`agent-base` 38 pass（弃用但历史测试保留）；`agent-persona` 2 pass（弃用）。
 - `agent-browser`：`python -m py_compile mcp_server.py` 通过；完整 `smoke.py` 未在本轮运行（避免触碰用户正在使用的浏览器实例）。
 - 各独立仓库改动均已按逻辑提交并推送到各自 GitHub main（agent-skills / agent-rules 为本地仓库，未创建远程）。
+
+---
+
+# P0 / P1 架构增补（2026-12-16 当轮）
+
+## 新增资产与配置管理
+
+- `agent-skills` 采用 `skills/<name>/SKILL.md` 标准目录（`templates/SKILL.md`、`CONTRIBUTING.md`、`scripts/validate.mjs` 校验、`tests/`）。`my-agent` 自动识别 `<root>/skills/` 并保留直接 `<name>/SKILL.md` 兼容；Pi 通过 `agent-config sync --host pi` 复制启用技能到 `~/.pi/agent/skills`（不覆盖未受管理同名目录，禁用归档到 `.agent-config-archive/`）。
+- `agent-rules` 拆为 `global/`（全局基线）、`hosts/my-agent/`、`hosts/pi/`、`hosts/toolkit/`、`projects/`、`templates/`、`schemas/rule-frontmatter.schema.json`、`scripts/validate.mjs`；旧扁平 `hosts/<host>.md` 仍兼容。`my-agent` 加载 `global/*.md` → `hosts/my-agent/*.md`（兼容扁平）→ 项目 `AGENTS.md`；`data/rules.json` 的 `disabled` 由 `agent-config` Profile 维护。Pi 的 `rules.js` 扩展改为按同样层级读取（`PI_RULES_DIR` → `<PI_AGENT_DIR>/rules` → `C:/tools/agent-rules`），兼容旧 `PI_RULES_FILE`。
+- `agent-config` 是独立本地项目：`manifest/{mcps,skills,rules,agents}.json` 描述资产来源与元数据（不含凭据）；`profiles/{my-agent,pi,toolkit}.json` 描述各 Host 启用关系与配置目标；`agent-lock.json` 锁定 commit + SHA-256 内容哈希 + 安装路径；`src/installers` 支持本地引用与 Git 克隆（旧版本备份到 `state/backups/`）；`src/adapters` 按真实格式读写 my-agent `data/mcp.json` / `data/skills.json` / `data/rules.json` 与 Pi `mcp.json` / `skills/` / `rules/`，保留非受管条目并备份；`doctor` 只读体检；CLI 提供 `list/status/doctor/sync/install/update/uninstall/enable/disable`。
+- Toolkit Profile 明确为空：agent-toolkit 不使用 Skills/Rules 资产 Profile，外部 MCP 的信任/审批/幂等/暴露策略必须在工作区 `mcp-servers.json` 本地显式配置，`agent-config` 不自动生成或放宽策略。
+
+## Agent 身份 ↔ Workspace 解耦
+
+- 委员身份（`persona.md`、`memory/`、`sessions/`、模型/MCP 配置、`authority`）不依赖固定 Workspace；`workspace`/`workshop`/`workspaces` 仅兼容读取，归一化时 `workspaceMode` 区分 `legacy-workspaces` 与 `unbound`；`memberSummary` 返回 `legacyWorkspaceFields`。
+- 会话级 `session.executionContext` 保存任务目标、任务工作区（0/1/多个）、任务 cwd、资源路径、任务 env（键名进入提示词，值不进提示词）；API `GET/POST /api/members/:id/sessions/:sid/execution-context`；创建会话可携带上下文。
+- my-agent 按当前会话任务工作区复制 `agent-toolkit` 进程（`--workspace`），无上下文的 unbound 委员不会拿默认目录冒充工作区；任务 env 仅传给对应工作区服务进程；Host 内置文件工具写边界仍固定 `writeRoots`。
+- 迁移脚本 `scripts/migrate-workspace-context.mjs`（`npm run migrate:workspaces`）默认 dry-run，`--apply` 先备份到 `data/workspace-migration-backups/` 再补 `authority.workspaces` / `workspaceMode` / `migration` 标记，旧字段不改不删。
+- agent-toolkit 工作区、Staging、Staging promotion/Delivery、路径真实边界沿用既有实现；README 明确工作区是任务/执行资源，不是 Agent 身份。
+
+## Goal Discovery 与协作规划
+
+- `kernel/goals.mjs`：Goal（独立对象、状态/revision/历史快照、Goal 确认记录）、Strategy（候选路径/优缺点/依赖/风险）、Plan（关联 `goalRevision + strategyId`，独立 revision、批准记录、checkpoint、执行状态）。文件 `<memberDir>/goals/<id>.json`，原子写 + 每 Goal 跨进程锁。
+- `kernel/goal-tools.mjs` 暴露模型工具：`goal_list/get/create/update/ask/answer/history/restore`、`strategy_propose`、`plan_create/revise/restore`、`goal_checkpoint`；**不暴露**确认 Goal、选策略、批准/否决 Plan。
+- Host 用户 API（`/api/members/:id/goals/...`）调用 trusted 函数完成 `confirmGoal`、`selectStrategy`、`approvePlan`、`rejectPlan`、`recordCheckpoint` 与恢复。批准绑定 `goalRevision + strategyId + planRevision` 且 `scope=plan_execution`，不授予工具/目录权限；目标改动使旧确认/策略失效并把旧 Plan 标 `stale`（保留不删）。
+- Prompt Composer 注入当前会话 Goal/Strategy/Plan 摘要；规划模式提示词升级为 Goal Discovery 流程（一次只问一个最重要问题、信息足够即停、策略与计划分离、用户确认/批准边界、Plan 不等于 Workflow、执行后 checkpoint/replanning）。
+- 记录：`docs/GOALS.md` 与 `docs/WORKSPACE-CONTEXT.md`。

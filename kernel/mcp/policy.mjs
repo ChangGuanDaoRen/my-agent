@@ -5,7 +5,8 @@ export const RETIRED_MCP_NAMES = new Set(['persona', 'agent-base', 'my-agent-bas
 
 // 可并行/规划只读的 Host 内置工具（白名单）。
 export const BUILTIN_READONLY = new Set([
-  'read', 'ls', 'grep', 'glob', 'find', 'search_sessions', 'skill_load', 'skill_read_reference', 'handoff_read',
+  'read', 'ls', 'grep', 'glob', 'find', 'search_sessions', 'skill_load', 'skill_read_reference', 'handoff_read', 'execution_context_read',
+  'goal_list', 'goal_get', 'goal_history',
   'memory_context', 'memory_search', 'memory_get', 'memory_recall',
 ]);
 
@@ -23,7 +24,9 @@ export function isParallelReadOnly(name) {
 // 规划模式只放行明确列出的只读/查询工具与 write_plan；未知工具、未登记工具一律拒绝。
 export const PLAN_ALLOWED_BUILTIN = new Set([
   'read', 'ls', 'glob', 'find', 'grep', 'search_sessions', 'handoff_read',
-  'skill_load', 'skill_read_reference',
+  'skill_load', 'skill_read_reference', 'execution_context_read',
+  'goal_list', 'goal_get', 'goal_create', 'goal_update', 'goal_ask', 'goal_answer', 'strategy_propose',
+  'plan_create', 'plan_revise', 'goal_checkpoint', 'goal_history', 'goal_restore', 'plan_restore',
   'memory_context', 'memory_search', 'memory_get', 'memory_recall',
   'write_plan',
 ]);

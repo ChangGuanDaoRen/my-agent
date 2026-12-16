@@ -2,10 +2,11 @@
 // 单独成文件是为了能测：一个委员管多个工作区时，要起多份 my-workshop，
 // 服务名与目录的映射一旦错位，工序就会跑到别的工作区里。
 import { workshopTargets, workshopServers } from './workshops.mjs';
+import { executionWorkspaces, executionEnv } from './execution-context.mjs';
 import { loadModel } from './model.mjs';
 import { RETIRED_MCP_NAMES } from './mcp/policy.mjs';
 
-export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, root = '' } = {}) {
+export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, root = '', executionContext = null } = {}) {
   const ROOT = root;
   // 已退役的 persona / agent-base / my-agent-base 不再启动；旧成员记录里的键被忽略。
   // 旧服务键 my-workshop 与新键 agent-toolkit 按目录里真实存在的配置互相兼容。
@@ -16,9 +17,11 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
       if (name === 'agent-toolkit' && !catalog['agent-toolkit'] && catalog['my-workshop']) return 'my-workshop';
       return name;
     }))];
-  // 工作区列表与「哪个工作区用哪个服务名」先算好：车间型服务按它逐个起进程，
-  // 基础包也拿同一份映射写进提示词，两边才对得上。
-  const targets = workshopTargets(member);
+  // 当前任务的执行工作区来自会话执行上下文（若设置）或旧版 member 工作区兼容回退；
+  // Agent 身份不固定绑定 Workspace，同一委员的不同会话可以映射到不同工作区。
+  const taskContext = executionContext ?? member.executionContext ?? null;
+  const targets = executionWorkspaces({ member, executionContext: taskContext });
+  const taskEnv = executionEnv(taskContext);
   // 车间型服务会被身体复制成多份，所以「已占用名」里要排除它自己，
   // 只算别的服务（memory / browser 那些）——否则单工作区也会被迫改名成 my-workshop-<目录>。
   // 工作区型服务（spec.workshopArg / spec.workspaceArg）按目录复制成多份；名字由配置里的服务键决定，
@@ -81,11 +84,11 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
     // 车间型服务：一个工作区一个进程，把该工作区目录传下去。
     if (isWorkspaceService(name)) {
       const mapping = workshopMap.length > 0 ? workshopMap : workshopServers(name, targets, takenNames);
-      if (mapping.length === 0) { push(name, baseArgs, baseEnv, ''); continue; }
+      if (mapping.length === 0) { push(name, baseArgs, { ...baseEnv, ...taskEnv }, ''); continue; }
       for (const { serverName, workspace } of mapping) {
         const useNewWorkspaceFlag = spec.workspaceArg === true && name === 'agent-toolkit';
         const args = [...baseArgs, useNewWorkspaceFlag ? '--workspace' : '--workshop', workspace];
-        const env = { ...baseEnv, ...workshopLlmEnv };
+        const env = { ...baseEnv, ...taskEnv, ...workshopLlmEnv };
         delete env.MY_WORKSHOP_DATA_DIR;
         delete env.AGENT_TOOLKIT_DATA_DIR;
         push(serverName, args, env, workspace);

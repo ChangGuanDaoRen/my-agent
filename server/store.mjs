@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { running } from './runtime.mjs';
 import { catalogSkills, saveSkillCatalog, availableSkills } from '../kernel/prompt/skills.mjs';
 import { RETIRED_MCP_NAMES } from '../kernel/mcp/policy.mjs';
+import { legacyWorkspaceFields, setSessionExecutionContext } from '../kernel/execution-context.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // 2026-12-16：ROOT 尊重 MY_AGENT_HOME（与 kernel/model.mjs 一致）。
@@ -119,7 +120,8 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
     .map((item) => String(item ?? '').trim())
     .filter(Boolean)
     .map((item) => path.resolve(item));
-  if (!central && requested.length === 0) throw new Error('特派委员必须指定至少一个工作区');
+  // Agent 身份不再要求绑定固定工作区：新委员可以不指定工作区，任务执行时通过会话执行上下文指定。
+  // 传入 workspace/workspaces 时仍校验目录存在，并记为旧版兼容管理范围 + Authority.workspaces。
   for (const dir of requested) {
     if (!fs.existsSync(dir)) throw new Error(`工作区不存在: ${dir}`);
     if (!fs.statSync(dir).isDirectory()) throw new Error(`工作区不是目录: ${dir}`);
@@ -136,10 +138,12 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
     tagline: String(tagline ?? ''),
     kind: central ? 'central' : 'dispatched',
     cwd,
-    // 第一个工作区是主车间（my-workshop 主实例），其余各有一份自己的 my-workshop 工具。
-    workshop: requested[0] ?? WRITE_ROOT,
-    workspace: requested[0] ?? 'C:/central/committee',
+    // 旧版工作区字段保留读取兼容；新身份用 workspaceMode + Authority 表达，任务级 Workspace 在会话执行上下文里。
+    workspaceMode: requested.length > 0 ? 'legacy-workspaces' : 'unbound',
+    workshop: requested[0] ?? '',
+    workspace: requested[0] ?? '',
     workspaces: requested,
+    authority: { workspaces: requested },
     writeRoot: WRITE_ROOT,
     writeRoots: [WRITE_ROOT],
     model: normalizeModel(model) ?? defaultModel(),
@@ -181,7 +185,7 @@ function normalizeModel(model) {
 /** 默认人格模板：给新委员一个能用的底子，委员长在面板里改。
  *  好的人格文件四件事：角色与关系、说话方式、能力边界、禁区。 */
 function defaultPersona(member) {
-  const where = member.kind === 'central' ? 'C:/agent/workspace' : member.workshop;
+  const where = member.workspaces?.[0] ?? member.workshop ?? (member.kind === 'central' ? member.cwd ?? 'C:/central/committee' : '（未绑定固定工作区：任务时由执行上下文指定）');
   return [
     `# ${member.name}`,
     '',
@@ -213,14 +217,27 @@ export function loadMember(memberId) {
 // 老记录没有 cwd / workshop：就地补默认值，不改盘上的文件
 export function normalizeMember(member) {
   if (!member.cwd) member.cwd = 'C:/central/committee';
-  // 工作区（管理范围，可以多个）：老记录只有单个 workshop，就地补成一条。
+  const legacy = legacyWorkspaceFields(member);
+  if (!member.workspaceMode) {
+    member.workspaceMode = legacy.length > 0 ? 'legacy-workspaces' : 'unbound';
+  }
+  // 工作区（旧版管理范围，可以多个）：老记录只有单个 workshop，就地补成一条；unbound 新身份保持为空。
   if (!Array.isArray(member.workspaces)) {
-    const fallback = member.kind === 'dispatched' ? (member.workshop ?? member.workspace) : null;
+    const fallback = member.workspaceMode === 'legacy-workspaces' ? (member.workshop ?? member.workspace) : null;
     member.workspaces = fallback ? [fallback] : [];
   }
   member.workspaces = [...new Set(member.workspaces.map((item) => String(item ?? '').trim()).filter(Boolean))];
-  if (!member.workshop) member.workshop = member.workspaces[0] ?? WRITE_ROOT;
-  if (!member.workspace) member.workspace = member.kind === 'central' ? 'C:/central/committee' : (member.workshop ?? WRITE_ROOT);
+  if (member.workspaceMode !== 'unbound') {
+    if (!member.workshop) member.workshop = member.workspaces[0] ?? WRITE_ROOT;
+    if (!member.workspace) member.workspace = member.kind === 'central' ? 'C:/central/committee' : (member.workshop ?? WRITE_ROOT);
+  } else {
+    if (typeof member.workshop !== 'string') member.workshop = '';
+    if (typeof member.workspace !== 'string') member.workspace = '';
+  }
+  const authority = member.authority && typeof member.authority === 'object' && !Array.isArray(member.authority) ? { ...member.authority } : {};
+  authority.workspaces = [...new Set((Array.isArray(authority.workspaces) ? authority.workspaces : [])
+    .map((item) => String(item ?? '').trim()).filter(Boolean).map((item) => path.resolve(item)))];
+  member.authority = authority;
   // 写根固定：不管中央还是特派，文件工具只能写 C:/central。老的 member.json 里
   // 特派可能还记着「写根=工作区」，读的时候一并收回，不靠盘上的旧值。
   member.writeRoot = WRITE_ROOT;
@@ -248,9 +265,14 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
     if (!fs.statSync(dir).isDirectory()) throw new Error(`工作区不是目录: ${dir}`);
   }
   member.kind = 'dispatched';
+  member.workspaceMode = 'legacy-workspaces';
   member.workspaces = list;
   member.workshop = list[0];
   member.workspace = list[0];
+  member.authority = {
+    ...(member.authority && typeof member.authority === 'object' ? member.authority : {}),
+    workspaces: [...new Set([...(Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : []), ...list])],
+  };
   member.writeRoot = WRITE_ROOT;
   member.writeRoots = [WRITE_ROOT];
   // 派出去就是要管工作区：没挂执行引擎的顺手挂上（优先 agent-toolkit，旧键 my-workshop 兼容）。
@@ -266,7 +288,9 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
 /** 收回派遣：回到中央委员，工作区清空，写根仍是 WRITE_ROOT。 */
 export function revertMember(member) {
   member.kind = 'central';
+  member.workspaceMode = 'unbound';
   member.workspaces = [];
+  // 旧字段保留默认值供历史调用方/测试兼容，但 workspaceMode=unbound 时不再作为身份或可用工作区。
   member.workshop = WRITE_ROOT;
   member.workspace = 'C:/central/committee';
   member.writeRoot = WRITE_ROOT;
@@ -302,7 +326,7 @@ export function suggestTitle(text) {
   return line || '新会话';
 }
 
-export function createSession(member, title = '') {
+export function createSession(member, title = '', options = {}) {
   const session = {
     id: id('s'),
     title: title || '新会话',
@@ -311,6 +335,9 @@ export function createSession(member, title = '') {
     unread: false,
   };
   member.sessions.push(session);
+  if (options.executionContext) {
+    setSessionExecutionContext(member, session.id, options.executionContext, { baseDir: options.baseDir ?? process.cwd() });
+  }
   member.lastActiveAt = now();
   saveMember(member);
   return session;
@@ -367,10 +394,13 @@ export function memberSummary(member) {
     name: member.name,
     tagline: member.tagline ?? '',
     kind: member.kind,
-    workspace: member.workspace,
+    workspace: member.workspace ?? '',
     cwd: member.cwd ?? 'C:/central/committee',
-    workshop: member.workshop ?? member.writeRoot,
+    workshop: member.workshop ?? '',
     workspaces: Array.isArray(member.workspaces) ? member.workspaces : [],
+    workspaceMode: member.workspaceMode ?? (legacyWorkspaceFields(member).length ? 'legacy-workspaces' : 'unbound'),
+    legacyWorkspaceFields: legacyWorkspaceFields(member),
+    authority: member.authority && typeof member.authority === 'object' ? member.authority : { workspaces: [] },
     writeRoot: member.writeRoot,
     writeRoots: (member.writeRoots ?? [member.writeRoot]).filter(Boolean),
     // 写根不在了（被删/被移走）要让人一眼看到：否则第一次发消息只会得到一句 ENOENT。
