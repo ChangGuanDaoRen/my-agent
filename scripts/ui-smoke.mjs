@@ -21,6 +21,8 @@ fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify({
 
 const store = await import('../server/store.mjs');
 const member = store.createMember({ name: '冒烟委员' });
+const dispatched = store.createMember({ name: '特派烟测', kind: 'dispatched' });
+const dispatchedSession = store.createSession(dispatched, '研究规划烟测');
 // 造一个长会话：用来看「打开时不自动滚到底」和右下角箭头
 const longSession = store.createSession(member, '滚动冒烟');
 {
@@ -127,7 +129,78 @@ try {
   const gap = await memberPage.evaluate(`document.querySelectorAll('.gap-note').length`);
   console.log(`${gap >= 1 ? '通过' : '失败'}  断掉的轮次有提示（${gap} 处）`);
   if (gap < 1) failed = true;
+  const centralPlan = await memberPage.evaluate(`JSON.stringify({ toggle: !!document.querySelector('#planToggle'), side: document.querySelector('.side-top .m')?.textContent ?? '' })`);
+  const centralPlanData = JSON.parse(centralPlan);
+  console.log(`${!centralPlanData.toggle ? '通过' : '失败'}  中央委员界面没有研究规划入口`);
+  if (centralPlanData.toggle) failed = true;
+  console.log(`${/中央委员/.test(centralPlanData.side) ? '通过' : '失败'}  中央委员身份清晰显示（${centralPlanData.side}）`);
+  if (!/中央委员/.test(centralPlanData.side)) failed = true;
   await memberPage.close();
+
+  // 特派委员：研究规划入口 + 阶段切换 + 权限档位设置
+  const dispatchedUrl = `http://127.0.0.1:${port}/member/${dispatched.id}?session=${dispatchedSession.id}`;
+  const dispatchedPage = await openPage(browser, dispatchedUrl, { timeoutMs: 15000 });
+  const dispatchedBoot = await dispatchedPage.evaluate(`(async () => {
+    for (let i = 0; i < 100; i += 1) {
+      if (document.querySelector('#head')?.innerText.includes('特派烟测')) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const toggle = document.querySelector('#planToggle');
+    const side = document.querySelector('.side-top .m')?.textContent ?? '';
+    if (!toggle) return JSON.stringify({ ok: false, hasToggle: false, side });
+    toggle.click();
+    await new Promise((r) => setTimeout(r, 250));
+    const stage = document.querySelector('#researchStageToggle');
+    const label = document.querySelector('#planToggle')?.textContent ?? '';
+    if (!stage) return JSON.stringify({ ok: false, hasToggle: true, hasStage: false, side, label });
+    stage.click();
+    await new Promise((r) => setTimeout(r, 300));
+    const stageAfter = document.querySelector('#researchStageToggle')?.textContent ?? '';
+    return JSON.stringify({ ok: true, hasToggle: true, hasStage: true, side, label, stageBefore: stage.textContent, stageAfter });
+  })()`, { timeoutMs: 15000 });
+  const dInfo = JSON.parse(dispatchedBoot);
+  console.log(`${dInfo.hasToggle && dInfo.hasStage && /研究规划/.test(dInfo.label ?? '') ? '通过' : '失败'}  特派委员显示研究规划并区分研究/规划阶段（${dInfo.label ?? ''} / ${dInfo.stageBefore ?? ''} → ${dInfo.stageAfter ?? ''}）`);
+  if (!(dInfo.hasToggle && dInfo.hasStage)) failed = true;
+  console.log(`${/特派委员/.test(dInfo.side ?? '') && /受限/.test(dInfo.side ?? '') ? '通过' : '失败'}  特派委员显示类型与权限档位（${dInfo.side ?? ''}）`);
+  if (!(/特派委员/.test(dInfo.side ?? '') && /受限/.test(dInfo.side ?? ''))) failed = true;
+  const planState = await (await fetch(`http://127.0.0.1:${port}/api/members/${dispatched.id}/sessions/${dispatchedSession.id}/research-plan`)).json();
+  console.log(`${planState.researchPlan?.phase === 'planning' ? '通过' : '失败'}  研究规划阶段状态已持久化（phase=${planState.researchPlan?.phase}）`);
+  if (planState.researchPlan?.phase !== 'planning') failed = true;
+  await dispatchedPage.close();
+
+  // 设置页：权限档位 UI 与真实持久化切换（受限 → 用户权限，不触发 UAC）
+  const settingsUrl = `http://127.0.0.1:${port}/member/${dispatched.id}/settings#dispatch`;
+  const settingsPage = await openPage(browser, settingsUrl, { timeoutMs: 15000 });
+  const permUi = await settingsPage.evaluate(`(async () => {
+    for (let i = 0; i < 100; i += 1) {
+      if (document.body.innerText.includes('持久权限档位')) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const buttons = [...document.querySelectorAll('.kindpick button')].map((b) => b.textContent.trim());
+    const hasAll = ['受限', '用户权限', '管理员权限'].every((label) => buttons.some((t) => t.includes(label)));
+    const userBtn = [...document.querySelectorAll('.kindpick button')].find((b) => b.textContent.includes('用户权限') && !b.textContent.includes('受限'));
+    if (!userBtn) return JSON.stringify({ ok: false, hasAll, buttons });
+    userBtn.click();
+    const check = document.querySelector('label.check input[type=checkbox]');
+    if (check) check.click();
+    const apply = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('应用权限档位'));
+    if (!apply) return JSON.stringify({ ok: false, hasAll, buttons, noApply: true, checked: check?.checked ?? null });
+    const checkedBefore = check?.checked ?? null;
+    apply.click();
+    for (let i = 0; i < 80; i += 1) {
+      await new Promise((r) => setTimeout(r, 150));
+      if (document.body.innerText.includes('当前档位：用户权限')) return JSON.stringify({ ok: true, hasAll, buttons, text: '当前档位：用户权限' });
+    }
+    const resp = await fetch('/api/members/${dispatched.id}').then((r) => r.json()).catch((e) => ({ error: String(e) }));
+    return JSON.stringify({ ok: false, hasAll, buttons, checkedBefore, toast: document.querySelector('#toast')?.textContent ?? '', perm: resp.permissionLevel, body: document.body.innerText.slice(0, 300) });
+  })()`, { timeoutMs: 20000 });
+  const permData = JSON.parse(permUi);
+  console.log(`${permData.ok && permData.hasAll ? '通过' : '失败'}  设置页权限档位展示并切换到用户权限（${permData.ok ? 'ok' : JSON.stringify({ ok: permData.ok, hasAll: permData.hasAll, checkedBefore: permData.checkedBefore, toast: permData.toast, perm: permData.perm, body: permData.body })}）`);
+  if (!(permData.ok && permData.hasAll)) failed = true;
+  const afterSwitch = await (await fetch(`http://127.0.0.1:${port}/api/members/${dispatched.id}`)).json();
+  console.log(`${afterSwitch.permissionLevel === 'user' && afterSwitch.executionEnvironment?.state === 'ready' ? '通过' : '失败'}  权限档位持久化且显示执行环境状态（${afterSwitch.permissionLevel}/${afterSwitch.executionEnvironment?.state}）`);
+  if (!(afterSwitch.permissionLevel === 'user' && afterSwitch.executionEnvironment?.state === 'ready')) failed = true;
+  await settingsPage.close();
 
   // 统计页
   const statsUrl = `http://127.0.0.1:${port}/stats`;

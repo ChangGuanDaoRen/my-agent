@@ -127,7 +127,7 @@ function memberCard(member) {
     <div class="meta">${h(state.models.providers[member.model.provider]?.displayName ?? member.model.provider)}/${h(member.model.model)}</div>
     <div class="meta tagline">${member.tagline ? h(member.tagline) : ''}</div>
     <div class="card-rows">
-      <div class="row"><span>会话 <b>${member.sessionCount}</b>${member.unreadCount ? ` · ${member.unreadCount}未读` : ''}</span><span>${h(member.kind === 'central' ? '写根 C:/central' : '无写根限制')}</span></div>
+      <div class="row"><span>会话 <b>${member.sessionCount}</b>${member.unreadCount ? ` · ${member.unreadCount}未读` : ''}</span><span>${h(member.kind === 'central' ? '中央 · 写 C:/central' : `特派 · ${({ restricted: '受限', user: '用户权限', admin: '管理员' })[member.permissionLevel] ?? '受限'}`)}</span></div>
       <div class="row"><span>最近</span><span>${member.lastActiveAt ? when(member.lastActiveAt) : '—'}</span></div>
     </div>
 `;

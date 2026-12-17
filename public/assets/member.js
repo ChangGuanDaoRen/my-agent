@@ -26,7 +26,18 @@ let lastSent = null;
 let baseTitle = '';
 const PLAN_KEY = `my-agent:plan-mode:${memberId}`;
 let planMode = false;
+let researchStage = 'research';
 try { planMode = localStorage.getItem(PLAN_KEY) === '1'; } catch { /* 隐私模式 */ }
+const PERMISSION_LABELS = { restricted: '受限', user: '用户权限', admin: '管理员权限', central: '中央' };
+function researchPlanningAllowed() { return member?.kind === 'dispatched'; }
+function permissionLabelOf(m) {
+  if (!m) return '';
+  return m.kind === 'central' ? '中央委员' : `特派委员 · ${PERMISSION_LABELS[m.permissionLevel] ?? '受限'}`;
+}
+function syncResearchStageFromSession() {
+  const phase = currentSession?.researchPlan?.phase === 'planning' ? 'planning' : 'research';
+  researchStage = phase;
+}
 let composerKey = '';
 // 运行中队列：steer（下一轮请求前注入）与 followup（这一轮结束后执行）
 let queueItems = [];
@@ -62,6 +73,12 @@ function restoreDraft() {
   let value = '';
   try { value = localStorage.getItem(draftKeyFor(currentSession?.id)) ?? ''; } catch {}
   if (input.value === value) return;
+  // 后台 load() 可能在一轮发送收尾时跑：如果这时输入框已经被另一次恢复/用户写入放了文字，
+  // 而本地草稿刚被这次发送清空，不要把正在显示的文字抹掉；反过来把当前输入落回草稿。
+  if (input.value.trim() !== '' && value === '') {
+    saveDraft();
+    return;
+  }
   input.value = value;
   input.style.height = 'auto';
   input.style.height = `${Math.min(input.scrollHeight, 336)}px`;
@@ -231,10 +248,12 @@ async function sessionTurnRunning(sessionId) {
 async function resolveSubmission(submission) {
   const inTranscript = await sessionHasUserMessage(submission);
   if (inTranscript === true) return { outcome: 'accepted', via: 'transcript' };
+  // 会话记录里明确没有这条：即使此刻有**另一条**新消息正在跑，也不能把旧提交误判成已接受。
+  if (inTranscript === false) return { outcome: 'not-accepted', via: 'transcript' };
+  // 读不到会话记录时才参考运行状态：正在跑至少不能自动重发。
   const running = await sessionTurnRunning(submission.sessionId);
   if (running === true) return { outcome: 'accepted', via: 'running' };
   if (running === null) return { outcome: 'unknown', via: 'state' };
-  if (inTranscript === false) return { outcome: 'not-accepted', via: 'transcript' };
   return { outcome: 'unknown', via: 'transcript' };
 }
 
@@ -492,6 +511,8 @@ async function load({ transcript = true, state: refreshState = true } = {}) {
   }
   // 用刚拉到的对象替换内存里的旧对象：否则轮次结束后标题、running、updatedAt 都是旧的。
   if (currentSession) currentSession = member.sessions.find((item) => item.id === currentSession.id) ?? currentSession;
+  if (!researchPlanningAllowed()) planMode = false;
+  syncResearchStageFromSession();
   setSessionInUrl(currentSession);
   baseTitle = `${member.name} · 委员`;
   if (!document.hidden) document.title = baseTitle;
@@ -523,7 +544,11 @@ function renderSide() {
   const top = el('div', 'side-top');
   top.append(el('div', 'mark', member.name.slice(0, 1)));
   const who = el('div', 'who');
-  who.append(el('div', 'n', member.name), el('div', 'm', `${member.kind === 'central' ? '中央委员' : '特派委员'} · ${member.model.model}`));
+  const envInfo = member.executionEnvironment;
+  const envLabel = member.kind === 'dispatched'
+    ? ` · ${envInfo?.mode === 'elevated' ? (envInfo.state === 'running' ? '提升环境已启动' : '提升环境未启动') : (envInfo?.state === 'ready' ? '执行环境就绪' : '执行环境')}`
+    : '';
+  who.append(el('div', 'n', member.name), el('div', 'm', `${permissionLabelOf(member)} · ${member.model.model}${envLabel}`));
   if (member.tagline) who.append(el('div', 'm tag', member.tagline));
   top.append(who);
   side.append(top);
@@ -559,11 +584,13 @@ function renderSide() {
       if (hasSelection()) return;
       if (streaming) return toast('等这一轮跑完或先停止');
       currentSession = session;
+      syncResearchStageFromSession();
       setSessionInUrl(session);
       toggleDrawer(false);
       renderSide();
       renderHead();
       renderTranscript();
+      renderComposer();
       updateBusy();
       if (!streaming && !live) setStatus(member.status === 'running' ? 'run' : 'idle', member.status === 'running' ? '运行中' : '空闲');
     };
@@ -624,6 +651,7 @@ function setStatus(phase, text, opts = {}) {
     liveState.noteBad = false;
     // 新的一轮旁白 seq 从 1 重新开始，旧的记录不能拦住新句子。
     liveState.saySeq = 0;
+    liveState.activity = '';
   }
   if (phase !== 'run') liveState.tool = null;
   liveState.phase = phase;
@@ -668,6 +696,7 @@ const liveState = {
   noteBad: false,
   turnStartedAt: 0,
   tool: null,      // { name, startedAt }
+  activity: '',    // 来自真实 Tool Event 的人话活动（不是模型生成的旁白）
   lastTool: null,  // { name, status, ms, bytes }
   usage: null,     // 最后一轮「最后一步」的 usage（算上下文占用用）
   turnUsage: newUsage(),    // 当前这一轮的累计用量
@@ -749,6 +778,30 @@ function toolArg(input) {
   const tail = value.split(/[\\/]/).filter(Boolean).pop() ?? value;
   const shown = /[\\/]/.test(value) ? tail : value;
   return shown.length > 40 ? `${shown.slice(0, 40)}…` : shown;
+}
+
+function activityForTool(tool, input, status = 'running', extra = {}) {
+  const parts = String(tool ?? '').split('__');
+  const short = parts[parts.length - 1] || '工具';
+  const arg = toolArg(input);
+  const target = arg ? ` ${arg}` : '';
+  const failed = status && status !== 'completed' && status !== 'running';
+  if (failed) return `工具执行失败：${toolLabel(tool)}${target}${extra.error ? `（${String(extra.error).slice(0, 80)}）` : ''}`;
+  if (status === 'running') {
+    if (short === 'read') return `正在读取${target || '文件'}……`;
+    if (short === 'grep' || short === 'glob' || short === 'find' || short === 'ls') return `正在查找${target || '文件'}……`;
+    if (short === 'search' || short === 'fetch') return `正在搜索${target || '资料'}……`;
+    if (short === 'run_inline' || short === 'run_program' || short === 'workshop_run') return '正在调用 Toolkit Workflow……';
+    if (short === 'write' || short === 'edit') return `正在修改${target || '文件'}……`;
+    if (short === 'process_run') return `正在运行${target || '命令'}……`;
+    return `正在调用${toolLabel(tool)}${target}……`;
+  }
+  if (short === 'read') return `读取了${target || '文件'}`;
+  if (short === 'write' || short === 'edit') return `已完成文件修改${target ? '：' + arg : ''}`;
+  if (short === 'process_run') return `命令已完成${arg ? '：' + arg : ''}`;
+  if (short === 'run_inline' || short === 'run_program' || short === 'workshop_run') return 'Toolkit Workflow 已返回结果';
+  if (extra.ms || extra.bytes) return `${toolLabel(tool)}完成${extra.ms ? ` · ${fmtSecs(extra.ms)}` : ''}`;
+  return `${toolLabel(tool)}完成`;
 }
 
 function toolLine(entry) {
@@ -843,7 +896,8 @@ function paintLivePanel() {
   const say = $('liveSay');
   if (say) {
     // 旁白换段不空行：模型可能回两个换行，这里统一压成一个。
-    const text = String(liveState.say ?? '').replace(/\r\n?/g, '\n').replace(/\n\s*\n+/g, '\n').trim();
+    const sourceText = liveState.activity || liveState.say || liveState.text || '';
+    const text = String(sourceText).replace(/\r\n?/g, '\n').replace(/\n\s*\n+/g, '\n').trim();
     const atBottom = say.scrollHeight - say.scrollTop - say.clientHeight < 24;
     if (say.textContent !== text) {
       say.textContent = text;
@@ -1372,7 +1426,7 @@ async function renderTranscript() {
       if (item.role === 'user') lastUser = item;
       const canRetry = lastUser && (String(lastUser.text ?? '').trim() !== '' || (lastUser.attachments?.length ?? 0) > 0);
       const retry = item.role === 'assistant' && canRetry
-        ? () => sendTurn({ text: lastUser.text, attachments: lastUser.attachments, mode: planMode ? 'plan' : '' })
+        ? () => sendTurn({ text: lastUser.text, attachments: lastUser.attachments, mode: planMode ? 'research_plan' : '', researchStage })
         : null;
       // 单条渲染失败不能把整段对话吞掉：画一条说明，其余照常显示。
       try {
@@ -1510,37 +1564,71 @@ function renderComposer() {
     followup.onclick = () => queueTurn('followup');
     right.append(steer, followup);
   }
-  // 规划模式放在发送键左边：它是「这一轮怎么跑」的开关，紧贴发送处更顺手。
-  right.append(renderPlanToggle(), primary);
+  // 研究规划是特派委员专属模式；入口只在特派委员界面显示。
+  const planToggle = renderPlanToggle();
+  if (planToggle) right.append(planToggle);
+  right.append(primary);
   // 重建发送键后要把图标/禁用状态一起同步；只调 syncSendState 会在运行中显示成箭头。
   updateBusy();
 }
 
 function renderPlanToggle() {
-  const button = el('button', `pill plan-toggle${planMode ? ' on' : ''}`, planMode ? '规划中' : '规划');
+  if (!researchPlanningAllowed()) return null;
+  const wrap = el('span', 'plan-controls');
+  const button = el('button', `pill plan-toggle${planMode ? ' on' : ''}`, planMode ? '研究规划中' : '研究规划');
   button.id = 'planToggle';
   button.type = 'button';
-  button.title = planMode ? '规划模式：只调查与设计，产出一份规划文件；点一下退出' : '规划模式：先调查与设计，产出一份规划文件';
+  button.title = planMode
+    ? '研究规划（特派委员专属）：只研究与规划，不修改项目、不执行命令；点一下退出'
+    : '研究规划（特派委员专属）：先研究再做计划；不会实际修改项目或执行命令';
   button.setAttribute('aria-pressed', String(planMode));
   button.onclick = togglePlanMode;
-  return button;
+  wrap.append(button);
+  if (planMode) {
+    const stage = el('button', `pill plan-stage${researchStage === 'planning' ? ' on' : ''}`, researchStage === 'planning' ? '规划阶段' : '研究阶段');
+    stage.id = 'researchStageToggle';
+    stage.type = 'button';
+    stage.title = researchStage === 'planning' ? '当前：基于研究结果制定计划；点击切回研究阶段' : '当前：只做信息收集与核实；点击进入规划阶段';
+    stage.onclick = toggleResearchStage;
+    wrap.append(stage);
+  }
+  return wrap;
 }
 
 function updatePlanButton() {
   const button = $('planToggle');
   if (!button) return;
-  button.textContent = planMode ? '规划中' : '规划';
+  button.textContent = planMode ? '研究规划中' : '研究规划';
   button.classList.toggle('on', planMode);
   button.setAttribute('aria-pressed', String(planMode));
-  button.title = planMode ? '规划模式：只调查与设计，产出一份规划文件；点一下退出' : '规划模式：先调查与设计，产出一份规划文件';
+  button.title = planMode
+    ? '研究规划（特派委员专属）：只研究与规划，不修改项目、不执行命令；点一下退出'
+    : '研究规划（特派委员专属）：先研究再做计划；不会实际修改项目或执行命令';
+  updateBusy();
 }
 
 function togglePlanMode() {
+  if (!researchPlanningAllowed()) return toast('研究规划是特派委员专属模式，中央委员没有这个模式');
   planMode = !planMode;
   try { localStorage.setItem(PLAN_KEY, planMode ? '1' : '0'); } catch { /* 隐私模式 */ }
-  updatePlanButton();
-  updateBusy();
-  toast(planMode ? '规划模式：只调查与设计，产出一份规划文件' : '已退出规划模式');
+  if (planMode) syncResearchStageFromSession();
+  renderComposer();
+  toast(planMode ? `研究规划：当前${researchStage === 'planning' ? '规划阶段' : '研究阶段'}（不执行修改）` : '已退出研究规划');
+}
+
+async function toggleResearchStage() {
+  if (!researchPlanningAllowed()) return;
+  researchStage = researchStage === 'planning' ? 'research' : 'planning';
+  renderComposer();
+  if (currentSession?.id) {
+    try {
+      await api(`/api/members/${member.id}/sessions/${currentSession.id}/research-plan`, {
+        method: 'POST',
+        body: JSON.stringify({ action: researchStage === 'planning' ? 'start_planning' : 'start_research' }),
+      });
+    } catch (error) { toast(`切换阶段失败：${error.message}`); }
+  }
+  toast(researchStage === 'planning' ? '已进入规划阶段：基于已有研究制定计划' : '已切回研究阶段：继续信息收集与核实');
 }
 
 const THINKING_LABELS = { off: '关', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' };
@@ -1661,7 +1749,7 @@ function updateBusy() {
     // 运行中不再锁输入框：人可以先把下一句打好，等这一轮结束再发。
     input.disabled = false;
     input.placeholder = streaming ? '运行中：Enter 追加指令，Alt+Enter 排到下一轮…'
-      : planMode ? '规划模式：只调查与设计，产出一份规划文件…' : '给委员发消息…';
+      : planMode ? `研究规划（${researchStage === 'planning' ? '规划阶段' : '研究阶段'}）：只研究/规划，不执行修改…` : '给委员发消息…';
   }
 }
 
@@ -1769,8 +1857,11 @@ async function sendTurn(payload) {
   const text = String(payload?.text ?? input.value).trim();
   const attachments = Array.isArray(payload?.attachments) ? payload.attachments.slice() : pendingAttachments.slice();
   if (!text && attachments.length === 0) return;
-  const mode = payload?.mode === 'plan' || (payload?.mode === undefined && planMode) ? 'plan' : '';
-  lastSent = { text, attachments, mode };
+  const requestedMode = payload?.mode === 'plan' || payload?.mode === 'research_plan';
+  const usePlan = researchPlanningAllowed() && (requestedMode || (payload?.mode === undefined && planMode));
+  const mode = usePlan ? 'research_plan' : '';
+  const stage = usePlan ? (payload?.researchStage === 'planning' ? 'planning' : (payload?.researchStage === 'research' ? 'research' : researchStage)) : '';
+  lastSent = { text, attachments, mode, researchStage: stage };
   const sentDraftSessionId = currentSession?.id;
   const sentAttachKey = attachKeyFor(sentDraftSessionId);
   // 第一句不必先去点「新会话」：自动建一个再发
@@ -1787,6 +1878,7 @@ async function sendTurn(payload) {
     text,
     attachments,
     mode,
+    researchStage: stage,
     at: Date.now(),
     state: 'pending',
   };
@@ -1832,7 +1924,7 @@ async function sendTurn(payload) {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
       // submissionId 一起发：服务端写进用户消息，恢复时按 id 精确核对这次提交。
-      body: JSON.stringify({ text, attachments, submissionId: submission.id, ...(mode === 'plan' ? { mode: 'plan' } : {}) }),
+      body: JSON.stringify({ text, attachments, submissionId: submission.id, ...(mode ? { mode, researchStage: stage } : {}) }),
     });
     if (!response.ok || !response.body) {
       // 明确被服务器拒（4xx/5xx）：这条肯定没被接受，带上状态码让人能判断
@@ -1982,7 +2074,7 @@ function handle(event) {
     // 首字到了就不在「等模型」了：之前一直写着「等模型（首字 4.8s）」，
     // 实际上已经在出字，看的人会以为卡在请求上。
   // 思考在不在「等模型」不再提示（用户 2026-12-13：首字耗时这条删掉）。
-    else if (event.phase === 'plan_mode') setStatus('run', `规划模式（已挡掉 ${event.blockedTools ?? 0} 个写工具）`, { note: true });
+    else if (event.phase === 'plan_mode') setStatus('run', `研究规划（${event.stage === 'planning' ? '规划阶段' : '研究阶段'}，已挡掉 ${event.blockedTools ?? 0} 个修改/执行工具）`, { note: true });
     else if (event.phase === 'step_start') setStatus('run', `等模型（第 ${event.step} 步）`);
     else if (event.phase === 'step_end') {
       // 每一步回来都有 usage：累进本轮总额，实时区第3行就是在跑的数字。
@@ -2033,7 +2125,8 @@ function handle(event) {
     liveState.tools.push({ name: event.tool, arg: toolArg(event.input), status: 'running', startedAt: Date.now() });
     liveState.tool = { name: event.tool, startedAt: Date.now() };
     liveState.lastTool = null;
-    setStatus('run', `执行 ${toolLabel(event.tool)}…`);
+    liveState.activity = activityForTool(event.tool, event.input, 'running');
+    setStatus('run', liveState.activity);
     live.steps.scrollTop = live.steps.scrollHeight;
     follow();
     return;
@@ -2052,9 +2145,10 @@ function handle(event) {
         last.bytes = event.bytes;
       }
       liveState.lastTool = { name: entry.step.tool, status: event.status, ms: event.ms, bytes: event.bytes };
+      liveState.activity = activityForTool(entry.step.tool, entry.step.input, event.status ?? 'completed', { ms: event.ms, bytes: event.bytes, error: event.status && event.status !== 'completed' ? event.result : '' });
       liveState.tool = null;
     }
-    setStatus('run', '等模型…');
+    setStatus('run', liveState.tool ? liveState.activity : (liveState.activity || '等模型…'));
     follow();
     return;
   }
@@ -2489,7 +2583,7 @@ if (composerNode) {
 /* ---------------- 斜杠命令 ---------------- */
 const COMMANDS = [
   { id: 'new', label: '新会话', description: '开一段新对话', run: () => createSession() },
-  { id: 'plan', label: '规划模式', description: '切换只读规划：只调查与设计，产出一份规划文件', run: togglePlanMode },
+  { id: 'plan', label: '研究规划', description: '特派委员专属：先研究再做计划，不执行修改', run: togglePlanMode },
   { id: 'stop', label: '停止', description: '停止正在跑的这一轮', run: () => { if (!streaming) return toast('当前没有在跑'); stopTurn(); } },
   { id: 'clear', label: '清空记录', description: '清空当前会话，需确认', run: () => { if (!currentSession) return toast('还没有会话'); clearSession(currentSession); } },
   { id: 'export', label: '导出 Markdown', description: '导出当前会话', run: () => { if (!currentSession) return toast('还没有会话'); window.location.href = `/api/members/${member.id}/sessions/${currentSession.id}/export?format=md`; } },
