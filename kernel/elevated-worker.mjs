@@ -33,10 +33,10 @@ try { fs.unlinkSync(tokenFile); } catch { /* 已删 */ }
 const discoveryFile = path.join(memberDir, 'elevation-runtime.json');
 
 function writeDiscovery(port) {
+  // 只写运行状态；认证令牌只在内存里（Host 也只在内存里留一份），不落盘、不给别的委员读。
   const data = {
     pid: process.pid,
     port,
-    token,
     memberId: path.basename(memberDir),
     home: root,
     startedAt: new Date().toISOString(),
@@ -107,6 +107,11 @@ async function handleTurn(req, res, body) {
   try {
     const member = readJson(path.join(memberDir, 'member.json'), null);
     if (!member) throw new Error(`MEMBER_NOT_FOUND:${memberDir}`);
+    // 每轮都重新确认身份与档位：委员被删、档位被降级之后，旧的提升进程不许再替它干活。
+    if (member.kind !== 'dispatched') throw new Error('PERMISSION_DISPATCHED_ONLY:管理员运行环境只服务特派委员');
+    if (member?.profile?.permissionLevel !== 'admin') {
+      throw new Error(`PERMISSION_NOT_ADMIN:管理员档位已失效（当前档位 ${member?.profile?.permissionLevel ?? 'unknown'}），不再执行任务`);
+    }
     const model = loadModel(member);
     const executionContext = sessionExecutionContext(member, sessionId);
     member.executionContext = executionContext;

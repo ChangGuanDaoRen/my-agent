@@ -6,6 +6,7 @@ import { executionWorkspaces, executionEnv } from './execution-context.mjs';
 import { loadModel } from './model.mjs';
 import { RETIRED_MCP_NAMES } from './mcp/policy.mjs';
 import { permissionLevelOf } from './permissions.mjs';
+import { secretDirs } from './path-policy.mjs';
 
 export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, root = '', executionContext = null } = {}) {
   const ROOT = root;
@@ -62,6 +63,18 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
       return {};
     }
   })();
+  // 秘密目录只维护一份权威配置（Host 的 path-policy）：启动 Toolkit 时显式传同一套。
+  // 只传这一个键，不继承 Host 全部环境变量；Toolkit 侧 AGENT_TOOLKIT_SECRET_DIRS 优先、旧前缀兼容。
+  const toolkitSecretEnv = (() => {
+    try {
+      const dirs = secretDirs(ROOT ? { root: ROOT } : {});
+      if (!Array.isArray(dirs) || dirs.length === 0) return {};
+      const text = dirs.join(';');
+      return { AGENT_TOOLKIT_SECRET_DIRS: text, MY_WORKSHOP_SECRET_DIRS: text };
+    } catch {
+      return {};
+    }
+  })();
   // Memory 可信身份由 Host 运行环境注入，模型不能通过工具参数自报；旧 Host 没有此字段才回退 legacy-local。
   const memberId = String(member?.id ?? '').trim() || 'unknown';
   const memoryAgentId = `my-agent:${memberId}`;
@@ -104,11 +117,11 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
     // 车间型服务：一个工作区一个进程，把该工作区目录传下去。
     if (isWorkspaceService(name)) {
       const mapping = workshopMap.length > 0 ? workshopMap : workshopServers(name, targets, takenNames);
-      if (mapping.length === 0) { push(name, baseArgs, { ...baseEnv, ...taskEnv }, ''); continue; }
+      if (mapping.length === 0) { push(name, baseArgs, { ...baseEnv, ...taskEnv, ...toolkitSecretEnv }, ''); continue; }
       for (const { serverName, workspace } of mapping) {
         const useNewWorkspaceFlag = spec.workspaceArg === true && name === 'agent-toolkit';
         const args = [...baseArgs, useNewWorkspaceFlag ? '--workspace' : '--workshop', workspace];
-        const env = { ...baseEnv, ...taskEnv, ...workshopLlmEnv };
+        const env = { ...baseEnv, ...taskEnv, ...workshopLlmEnv, ...toolkitSecretEnv };
         delete env.MY_WORKSHOP_DATA_DIR;
         delete env.AGENT_TOOLKIT_DATA_DIR;
         push(serverName, args, env, workspace);

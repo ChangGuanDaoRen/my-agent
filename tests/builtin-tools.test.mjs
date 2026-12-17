@@ -182,6 +182,31 @@ test('remember 写待确认记忆箱并带 sessionId；search_sessions 可检索
   assert.equal(await fs.readFile(file, 'utf8'), '# 目标\n- 步骤');
 });
 
+test('process_run 超时：等进程树真的清理完再返回，子孙进程不残留', async () => {
+  const { memberDir, root, skillsRoot } = await fixture();
+  const userTools = createHostTools({ member: { kind: 'dispatched', profile: { permissionLevel: 'user' } }, memberDir, root, skillsRoot });
+  const now = Date.now();
+  const pidFile = path.join(root, `child-${now}.pid`);
+  const code = [
+    "const { spawn } = require('node:child_process');",
+    "const fs = require('node:fs');",
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });",
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+    'setInterval(() => {}, 1000);',
+  ].join(' ');
+  const tool = userTools.find((item) => item.name === 'process_run');
+  const out = JSON.parse(await tool.execute({ command: process.execPath, args: ['-e', code], timeoutMs: 1200 }));
+  assert.equal(out.timedOut, true);
+  assert.equal(out.status, 'timeout');
+  assert.equal(out.ok, false);
+  assert.equal(out.treeKilled, true, '返回前必须确认进程树已结束');
+  const childPid = Number(await fs.readFile(pidFile, 'utf8'));
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  let alive = true;
+  try { process.kill(childPid, 0); } catch { alive = false; }
+  assert.equal(alive, false, '父进程超时被杀后，子进程不能还活着');
+});
+
 test('skill_load / skill_read_reference：按需读技能正文与 references，越界路径拒绝', async () => {
   const { byName } = await fixture();
   const body = await byName.get('skill_load').execute({ name: 'demo' });

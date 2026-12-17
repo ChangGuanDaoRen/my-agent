@@ -2,7 +2,7 @@
 // 使用结构化参数调用 child_process.spawn；不把未转义字符串交给 shell。
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { safeChildEnv } from '../child-env.mjs';
 import { assertNotSecretPath, mentionsSecretPath } from '../path-policy.mjs';
 
@@ -49,16 +49,36 @@ function quoteCmdPath(value) {
   return `"${text}"`;
 }
 
-function killTree(pid) {
-  if (!pid) return;
-  try {
-    if (process.platform === 'win32') {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      killer.unref?.();
-    } else {
-      process.kill(pid, 'SIGKILL');
-    }
-  } catch { /* 进程已经退出 */ }
+function processAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try { process.kill(n, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * 结束整棵进程树并等它真的退出（Windows：taskkill /T /F 同步等完 + 复核 alive）。
+ * 必须在父进程还活着时调用，父进程一先退，taskkill 就找不到它的子孙了。
+ */
+async function killTree(pid, { graceMs = 3000, taskkillTimeoutMs = 5000 } = {}) {
+  const target = Number(pid);
+  if (!Number.isInteger(target) || target <= 0) return { attempted: false, ok: true, status: null, error: null };
+  let status = null;
+  let error = null;
+  if (process.platform === 'win32') {
+    const result = spawnSync('taskkill', ['/pid', String(target), '/T', '/F'], {
+      windowsHide: true, timeout: taskkillTimeoutMs, encoding: 'utf8',
+    });
+    status = result?.status ?? null;
+    error = result?.error ? String(result.error.message ?? result.error) : null;
+  } else {
+    try { process.kill(target, 'SIGKILL'); } catch (err) { error = String(err?.message ?? err); }
+  }
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline && processAlive(target)) await sleep(100);
+  const exited = !processAlive(target);
+  return { attempted: true, ok: exited, status, error };
 }
 
 export function createProcessTools({ permissionPolicy = null } = {}) {
@@ -145,13 +165,18 @@ export function createProcessTools({ permissionPolicy = null } = {}) {
         child.stderr?.setEncoding('utf8');
         child.stdout?.on('data', (chunk) => append('out', chunk));
         child.stderr?.on('data', (chunk) => append('err', chunk));
+        let treeKill = null;
+        const terminate = () => {
+          if (!treeKill) treeKill = killTree(child.pid).catch((err) => ({ attempted: true, ok: false, status: null, error: String(err?.message ?? err) }));
+          return treeKill;
+        };
         const timer = setTimeout(() => {
           timedOut = true;
-          killTree(child.pid);
+          terminate();
         }, timeoutMs);
         const onAbort = () => {
           aborted = true;
-          killTree(child.pid);
+          terminate();
         };
         if (ctx?.signal) {
           if (ctx.signal.aborted) onAbort();
@@ -162,16 +187,21 @@ export function createProcessTools({ permissionPolicy = null } = {}) {
           ctx?.signal?.removeEventListener?.('abort', onAbort);
           reject(new Error(`PROCESS_SPAWN_FAILED:${error?.message ?? error}`));
         });
-        child.once('close', (code, signal) => {
+        child.once('close', async (code, signal) => {
           clearTimeout(timer);
           ctx?.signal?.removeEventListener?.('abort', onAbort);
+          // 超时/取消时先等进程树清理确认，再交回结果：不能主进程一退出就当子孙也结束了。
+          const tree = treeKill ? await treeKill : null;
+          const status = timedOut ? 'timeout' : (aborted ? 'cancelled' : (code === 0 ? 'completed' : 'error'));
           resolve(JSON.stringify({
             ok: code === 0 && !timedOut && !aborted,
+            status,
             exitCode: code,
             signal: signal ?? null,
             timedOut,
             aborted,
             truncated,
+            treeKilled: tree ? tree.ok === true : null,
             stdout,
             stderr,
             cwd,

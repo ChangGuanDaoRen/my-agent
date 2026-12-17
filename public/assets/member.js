@@ -27,6 +27,7 @@ let baseTitle = '';
 const PLAN_KEY = `my-agent:plan-mode:${memberId}`;
 let planMode = false;
 let researchStage = 'research';
+let researchStageBusy = false;
 try { planMode = localStorage.getItem(PLAN_KEY) === '1'; } catch { /* 隐私模式 */ }
 const PERMISSION_LABELS = { restricted: '受限', user: '用户权限', admin: '管理员权限', central: '中央' };
 function researchPlanningAllowed() { return member?.kind === 'dispatched'; }
@@ -766,18 +767,37 @@ function toolLabel(name) {
   return TOOL_VERBS[short] ?? short;
 }
 
-/** 参数摘要：第一个字符串值的文件名/前 40 字；没有就列前两个键。 */
+/** 参数摘要：只取“能安全放进活动摘要”的定位字段（文件名只留末段）。
+ *  URL、搜索词、命令、文件内容一律不进摘要——那些放可展开详情。 */
+const TOOL_ARG_PATH_FIELDS = ['file_path', 'path', 'file', 'dir', 'dir_path', 'target', 'cwd'];
+const TOOL_ARG_NAME_FIELDS = ['name', 'title', 'id', 'skill', 'goalId', 'planId', 'runId', 'stepId'];
+
 function toolArg(input) {
   if (!input || typeof input !== 'object') return '';
-  const first = Object.entries(input).find(([, value]) => typeof value === 'string' && value.trim() !== '');
-  if (!first) {
-    const keys = Object.keys(input);
-    return keys.length ? keys.slice(0, 2).join('、') : '';
+  const pathField = TOOL_ARG_PATH_FIELDS.find((k) => typeof input[k] === 'string' && input[k].trim() !== '');
+  if (pathField) {
+    const value = String(input[pathField]).trim();
+    const base = value.split(/[\\/]/).filter(Boolean).pop() ?? value;
+    return base.length > 40 ? `${base.slice(0, 40)}…` : base;
   }
-  const value = first[1];
-  const tail = value.split(/[\\/]/).filter(Boolean).pop() ?? value;
-  const shown = /[\\/]/.test(value) ? tail : value;
-  return shown.length > 40 ? `${shown.slice(0, 40)}…` : shown;
+  const nameField = TOOL_ARG_NAME_FIELDS.find((k) => typeof input[k] === 'string' && input[k].trim() !== '');
+  if (nameField) {
+    const value = String(input[nameField]).trim();
+    return value.length > 40 ? `${value.slice(0, 40)}…` : value;
+  }
+  return '';
+}
+
+const TOOL_STATUS_TEXT = {
+  running: '跑着',
+  completed: '完成',
+  cancelled: '已取消',
+  timeout: '超时',
+  error: '失败',
+  approval_required: '等待批准',
+};
+function toolStatusText(status) {
+  return TOOL_STATUS_TEXT[status] ?? (status || '');
 }
 
 function activityForTool(tool, input, status = 'running', extra = {}) {
@@ -785,30 +805,32 @@ function activityForTool(tool, input, status = 'running', extra = {}) {
   const short = parts[parts.length - 1] || '工具';
   const arg = toolArg(input);
   const target = arg ? ` ${arg}` : '';
-  const failed = status && status !== 'completed' && status !== 'running';
-  if (failed) return `工具执行失败：${toolLabel(tool)}${target}${extra.error ? `（${String(extra.error).slice(0, 80)}）` : ''}`;
+  if (status === 'cancelled') return `已取消：${toolLabel(tool)}${target}`;
+  if (status === 'timeout') return `超时：${toolLabel(tool)}${target}`;
+  if (status === 'approval_required') return `等待批准：${toolLabel(tool)}${target}`;
+  if (status && status !== 'completed' && status !== 'running') {
+    return `工具执行失败：${toolLabel(tool)}${target}${extra.error ? `（${String(extra.error).slice(0, 80)}）` : ''}`;
+  }
   if (status === 'running') {
     if (short === 'read') return `正在读取${target || '文件'}……`;
     if (short === 'grep' || short === 'glob' || short === 'find' || short === 'ls') return `正在查找${target || '文件'}……`;
-    if (short === 'search' || short === 'fetch') return `正在搜索${target || '资料'}……`;
+    if (short === 'search' || short === 'fetch') return '正在查资料……';
     if (short === 'run_inline' || short === 'run_program' || short === 'workshop_run') return '正在调用 Toolkit Workflow……';
     if (short === 'write' || short === 'edit') return `正在修改${target || '文件'}……`;
-    if (short === 'process_run') return `正在运行${target || '命令'}……`;
+    if (short === 'process_run') return '正在运行命令……';
     return `正在调用${toolLabel(tool)}${target}……`;
   }
   if (short === 'read') return `读取了${target || '文件'}`;
   if (short === 'write' || short === 'edit') return `已完成文件修改${target ? '：' + arg : ''}`;
-  if (short === 'process_run') return `命令已完成${arg ? '：' + arg : ''}`;
+  if (short === 'process_run') return '命令已完成';
+  if (short === 'search' || short === 'fetch') return '资料已取回';
   if (short === 'run_inline' || short === 'run_program' || short === 'workshop_run') return 'Toolkit Workflow 已返回结果';
   if (extra.ms || extra.bytes) return `${toolLabel(tool)}完成${extra.ms ? ` · ${fmtSecs(extra.ms)}` : ''}`;
   return `${toolLabel(tool)}完成`;
 }
 
 function toolLine(entry) {
-  const status = entry.status === 'running' ? '跑着'
-    : entry.status === 'completed' ? '完成'
-      : entry.status === 'error' ? '失败' : (entry.status || '');
-  const bits = [status];
+  const bits = [toolStatusText(entry.status)];
   if (entry.status === 'running') bits.push(fmtSecs(Date.now() - (entry.startedAt ?? Date.now())));
   else if (Number.isFinite(entry.ms)) bits.push(fmtSecs(entry.ms));
   if (!entry.status || entry.status === 'completed' || entry.status === 'error') {
@@ -1134,7 +1156,9 @@ function stepRow(step, result) {
   summary.append(el('span', 'caret', '▶'), el('span', 'dot'), el('span', 'name', step.tool));
   summary.append(el('span', 'arg', briefArgs(step.input)));
   if (result) {
-    const tag = el('span', `tag${result.status && result.status !== 'completed' ? ' bad' : ''}`, result.status === 'completed' ? '完成' : (result.status || '出错'));
+    const st = result.status || 'error';
+    const bad = st === 'error' || st === 'timeout';
+    const tag = el('span', `tag${bad ? ' bad' : ''}`, toolStatusText(st));
     summary.append(tag);
   }
   wrap.append(summary);
@@ -1198,11 +1222,14 @@ function hasCardResult(result) {
 function procSummary(steps) {
   const calls = steps.filter((step) => step.kind === 'call').length;
   const results = steps.filter((step) => step.kind === 'result');
-  const failed = results.filter((step) => step.status && step.status !== 'completed').length;
+  // 只有 error / timeout 算「出错」；cancelled 是用户取消，不能混进失败数。
+  const failed = results.filter((step) => ['error', 'timeout', 'failed'].includes(step.status)).length;
+  const cancelled = results.filter((step) => step.status === 'cancelled').length;
   const totalMs = results.reduce((sum, step) => sum + (Number.isFinite(step.durationMs) ? step.durationMs : 0), 0);
   const bits = [`${calls} 个步骤`];
   if (totalMs) bits.push(`${(totalMs / 1000).toFixed(1)}s`);
   if (failed) bits.push(`${failed} 步出错`);
+  if (cancelled) bits.push(`${cancelled} 步取消`);
   return bits.join(' · ');
 }
 
@@ -1222,7 +1249,14 @@ function stepsBlock(steps) {
     // 思考統一放到最后（2026-12-13 委员长习惯：上面滚工具，下面看思考）。
     // 以前是按到达顺序插：思考往往在工具之前，就把它顶到上面了。
     if (step.kind === 'thinking') { thinking.push(step.text ?? ''); continue; }
-    if (step.kind === 'call') { pending.set(step.callId, step); box.append(stepRow(step, null)); continue; }
+    if (step.kind === 'call') {
+      pending.set(step.callId, step);
+      const placeholder = stepRow(step, null);
+      // 记下 callId：结果回来时按它替换占位行。少了这一步，历史记录里每一步会画成两行。
+      if (step.callId) placeholder.dataset.call = step.callId;
+      box.append(placeholder);
+      continue;
+    }
     const call = pending.get(step.callId);
     if (call) {
       const row = stepRow(call, step);
@@ -1273,10 +1307,11 @@ function artifactPaths(steps) {
 
 function briefArgs(input) {
   if (!input || typeof input !== 'object') return '';
-  const first = Object.entries(input).find(([, value]) => typeof value === 'string');
-  if (!first) return Object.keys(input).join(', ');
-  const value = first[1];
-  return value.length > 90 ? `${value.slice(0, 90)}…` : value;
+  // 摘要行只放安全定位信息（文件名末段 / 名称字段）；搜索词、URL、命令、正文都点开详情再看。
+  const safe = toolArg(input);
+  if (safe) return safe;
+  const keys = Object.keys(input);
+  return keys.length ? `${keys.length} 个参数（点开看）` : '';
 }
 
 /* 错误框：只看真正的错，MCP 启动日志折进「完整输出」，不再把一屏 stderr 摊在对话里 */
@@ -1585,10 +1620,13 @@ function renderPlanToggle() {
   button.onclick = togglePlanMode;
   wrap.append(button);
   if (planMode) {
-    const stage = el('button', `pill plan-stage${researchStage === 'planning' ? ' on' : ''}`, researchStage === 'planning' ? '规划阶段' : '研究阶段');
+    const stage = el('button', `pill plan-stage${researchStage === 'planning' ? ' on' : ''}`, researchStageBusy ? '切换中…' : (researchStage === 'planning' ? '规划阶段' : '研究阶段'));
     stage.id = 'researchStageToggle';
     stage.type = 'button';
-    stage.title = researchStage === 'planning' ? '当前：基于研究结果制定计划；点击切回研究阶段' : '当前：只做信息收集与核实；点击进入规划阶段';
+    stage.disabled = researchStageBusy;
+    stage.title = researchStageBusy
+      ? '阶段切换中，等这一下请求回来'
+      : (researchStage === 'planning' ? '当前：基于研究结果制定计划；点击切回研究阶段' : '当前：只做信息收集与核实；点击进入规划阶段');
     stage.onclick = toggleResearchStage;
     wrap.append(stage);
   }
@@ -1618,17 +1656,34 @@ function togglePlanMode() {
 
 async function toggleResearchStage() {
   if (!researchPlanningAllowed()) return;
-  researchStage = researchStage === 'planning' ? 'research' : 'planning';
-  renderComposer();
-  if (currentSession?.id) {
-    try {
-      await api(`/api/members/${member.id}/sessions/${currentSession.id}/research-plan`, {
-        method: 'POST',
-        body: JSON.stringify({ action: researchStage === 'planning' ? 'start_planning' : 'start_research' }),
-      });
-    } catch (error) { toast(`切换阶段失败：${error.message}`); }
+  if (researchStageBusy) return; // 请求还没回来，快速连点不重复发
+  const next = researchStage === 'planning' ? 'research' : 'planning';
+  const labelOf = (stage) => (stage === 'planning' ? '规划阶段' : '研究阶段');
+  if (!currentSession?.id) {
+    // 还没开会话：阶段只存在本地，下一轮带上
+    researchStage = next;
+    renderComposer();
+    toast(`已切到${labelOf(next)}（下一轮起生效）`);
+    return;
   }
-  toast(researchStage === 'planning' ? '已进入规划阶段：基于已有研究制定计划' : '已切回研究阶段：继续信息收集与核实');
+  researchStageBusy = true;
+  renderComposer();
+  try {
+    await api(`/api/members/${member.id}/sessions/${currentSession.id}/research-plan`, {
+      method: 'POST',
+      body: JSON.stringify({ action: next === 'planning' ? 'start_planning' : 'start_research' }),
+    });
+    // 请求成功后才改前端状态；失败时保持原阶段
+    researchStage = next;
+    toast(streaming
+      ? `已切到${labelOf(next)}：正在跑的这一轮不受影响，从下一轮生效`
+      : `已切到${labelOf(next)}：${next === 'planning' ? '基于已有研究制定计划' : '继续信息收集与核实'}`);
+  } catch (error) {
+    toast(`切换阶段失败：${error.message}（仍是${labelOf(researchStage)}）`);
+  } finally {
+    researchStageBusy = false;
+    renderComposer();
+  }
 }
 
 const THINKING_LABELS = { off: '关', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' };

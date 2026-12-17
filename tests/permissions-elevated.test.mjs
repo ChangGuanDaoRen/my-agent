@@ -6,6 +6,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -28,8 +29,9 @@ async function scratch(prefix) {
 const { buildMcpServers } = await import('../kernel/mcp-servers.mjs');
 const { permissionPolicyOf, permissionLevelOf } = await import('../kernel/permissions.mjs');
 const { isToolAllowedForMember, isPlanAllowed } = await import('../kernel/mcp/policy.mjs');
+const { isSecretPath } = await import('../kernel/path-policy.mjs');
 const { normalizeResearchPlan, applyResearchPlanAction, finalizeResearchPlanAfterTurn, isResearchPlanToolAllowed } = await import('../kernel/research-plan.mjs');
-const { startElevatedWorker, callElevatedTurn, shutdownElevated, elevationStatus, switchMemberPermission } = await import('../server/elevation.mjs');
+const { startElevatedWorker, callElevatedTurn, shutdownElevated, elevationStatus, switchMemberPermission, discoveryPath, killProcessTree, forgetElevationToken } = await import('../server/elevation.mjs');
 const { runTurn } = await import('../kernel/agent.mjs');
 const { normalizeMember } = await import('../server/store.mjs');
 
@@ -121,6 +123,12 @@ test('MCP 路由：受限与中央默认拒绝可修改/控制外部系统的工
   assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_create_issue' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, restricted), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, { kind: 'central' }), false);
+  // 多工作区时服务名被复制成 agent-toolkit-<目录slug>：策略必须照样认它（否则受限档位用不了 Toolkit）
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-my-agent__run_inline' }, restricted), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-agent-toolkit__capability_invoke' }, restricted), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-my-agent__run_inline' }, { kind: 'central' }), false);
+  assert.equal(isPlanAllowed({ name: 'mcp__agent-toolkit-my-agent__workflow_result' }, { stage: 'planning' }), true);
+  assert.equal(isPlanAllowed({ name: 'mcp__agent-toolkit-my-agent__run_inline' }, { stage: 'planning' }), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__memory__memory_search' }, restricted), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__unknown__mutate' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__eval' }, user), true);
@@ -166,6 +174,13 @@ test('管理员档位：独立提升进程启动、执行真实模型轮次、�
     workers.push(started.pid);
     assert.notEqual(started.pid, process.pid, '必须是独立进程，不是主 Host 内标记');
     assert.equal(elevationStatus(memberDir).state, 'running');
+    // 令牌不落盘：discovery 只有运行状态，委员目录里也不留令牌文件
+    const discoveryRaw = fs.readFileSync(discoveryPath(memberDir), 'utf8');
+    assert.equal('token' in JSON.parse(discoveryRaw), false, 'discovery 文件不许含认证令牌');
+    assert.equal(discoveryRaw.includes(started.token ?? '@@none@@'), false);
+    for (const name of fs.readdirSync(memberDir)) {
+      assert.equal(/token/i.test(name), false, `委员目录里不许留令牌文件：${name}`);
+    }
     const events = [];
     const result = await callElevatedTurn({
       memberDir,
@@ -184,5 +199,125 @@ test('管理员档位：独立提升进程启动、执行真实模型轮次、�
     if (started) { try { await shutdownElevated(memberDir); } catch { /* ignore */ } }
     if (prevDirect === undefined) delete process.env.MY_AGENT_ELEVATION_TEST_DIRECT;
     else process.env.MY_AGENT_ELEVATION_TEST_DIRECT = prevDirect;
+  }
+});
+
+test('管理员 Worker 每轮校验档位：委员被改成 restricted 后拒绝执行', async () => {
+  const root = await scratch('elevated-recheck-');
+  const memberDir = path.join(root, 'data', 'members', 'm-recheck');
+  fs.mkdirSync(memberDir, { recursive: true });
+  const member = normalizeMember({ id: 'm-recheck', name: '复核委员', kind: 'dispatched', profile: { permissionLevel: 'admin' }, mcp: [], sessions: [] });
+  fs.writeFileSync(path.join(memberDir, 'member.json'), JSON.stringify(member, null, 2), 'utf8');
+  const prevDirect = process.env.MY_AGENT_ELEVATION_TEST_DIRECT;
+  process.env.MY_AGENT_ELEVATION_TEST_DIRECT = '1';
+  let started = null;
+  try {
+    started = await startElevatedWorker({ memberDir, root, workerPath: path.join(REPO, 'kernel', 'elevated-worker.mjs'), timeoutMs: 15000 });
+    workers.push(started.pid);
+    // 档位被降级（或委员被改成非特派）：旧提升进程必须拒绝继续干活
+    fs.writeFileSync(path.join(memberDir, 'member.json'), JSON.stringify({ ...member, profile: { ...member.profile, permissionLevel: 'restricted' } }, null, 2), 'utf8');
+    const result = await callElevatedTurn({ memberDir, payload: { id: 'e2', sessionId: 's-recheck', text: '随便干点活', attachments: [], mode: '' } });
+    const final = result.events.find((e) => e.type === 'final');
+    assert.ok(final, '被拒绝时也要交回 final');
+    assert.match(String(final.error ?? final.text ?? ''), /PERMISSION_NOT_ADMIN/, '必须按档位拒绝，不能照常执行');
+  } finally {
+    if (started) { try { await shutdownElevated(memberDir); } catch { /* ignore */ } }
+    if (prevDirect === undefined) delete process.env.MY_AGENT_ELEVATION_TEST_DIRECT;
+    else process.env.MY_AGENT_ELEVATION_TEST_DIRECT = prevDirect;
+  }
+});
+
+test('权限降级：提升进程没停下来就不许改档位；停下来了才改', async () => {
+  const root = await scratch('elevated-stop-');
+  const memberDir = path.join(root, 'data', 'members', 'm-stop');
+  fs.mkdirSync(memberDir, { recursive: true });
+  const member = normalizeMember({ id: 'm-stop', name: '降级委员', kind: 'dispatched', profile: { permissionLevel: 'admin' }, mcp: [], sessions: [] });
+  // 一个不会自己退出的“提升进程”占位（真实进程，能验证 alive 判定）
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true });
+  child.unref();
+  workers.push(child.pid);
+  fs.writeFileSync(discoveryPath(memberDir), JSON.stringify({
+    pid: child.pid, port: 1, memberId: 'm-stop', home: root, startedAt: new Date().toISOString(), elevated: true,
+  }), 'utf8');
+
+  // 1) taskkill 失败、进程还活着 → 拒绝降级，档位与运行环境都不变
+  const failingKill = () => ({ status: 1, error: new Error('mock: taskkill failed') });
+  await assert.rejects(
+    () => switchMemberPermission({ member, memberDir, root, permissionLevel: 'user', confirm: true, spawnKill: failingKill }),
+    /ELEVATION_SHUTDOWN_FAILED/,
+  );
+  assert.equal(permissionLevelOf(member), 'admin', '进程没停就不许改档位');
+  assert.equal(elevationStatus(memberDir).state, 'orphaned', '运行环境还在（进程活着）');
+
+  // 2) taskkill 正常 → 确认进程真的退出，才把档位改成 user
+  const changed = await switchMemberPermission({ member, memberDir, root, permissionLevel: 'user', confirm: true });
+  assert.equal(changed.changed, true);
+  assert.equal(permissionLevelOf(member), 'user');
+  assert.equal(elevationStatus(memberDir).state, 'stopped');
+  assert.equal(fs.existsSync(discoveryPath(memberDir)), false, '降级后不该留 discovery 文件');
+  await killProcessTree(child.pid);
+});
+
+test('Host 重启后：内存令牌丢失 → 旧提升进程标 orphaned，重新启动时会先结束它再建新的', async () => {
+  const root = await scratch('elevated-restart-');
+  const memberDir = path.join(root, 'data', 'members', 'm-restart');
+  fs.mkdirSync(memberDir, { recursive: true });
+  const member = normalizeMember({ id: 'm-restart', name: '重启委员', kind: 'dispatched', profile: { permissionLevel: 'admin' }, mcp: [], sessions: [] });
+  fs.writeFileSync(path.join(memberDir, 'member.json'), JSON.stringify(member, null, 2), 'utf8');
+  const prevDirect = process.env.MY_AGENT_ELEVATION_TEST_DIRECT;
+  process.env.MY_AGENT_ELEVATION_TEST_DIRECT = '1';
+  let first = null;
+  let second = null;
+  try {
+    first = await startElevatedWorker({ memberDir, root, workerPath: path.join(REPO, 'kernel', 'elevated-worker.mjs'), timeoutMs: 15000 });
+    workers.push(first.pid);
+    assert.equal(elevationStatus(memberDir).state, 'running');
+    // 模拟 Host 重启：进程内存清空，磁盘上还留着 discovery
+    forgetElevationToken(memberDir);
+    const orphaned = elevationStatus(memberDir);
+    assert.equal(orphaned.state, 'orphaned');
+    assert.equal(orphaned.usable, false);
+    // 重新建立：先结束旧的（不靠令牌），再起新的
+    second = await startElevatedWorker({ memberDir, root, workerPath: path.join(REPO, 'kernel', 'elevated-worker.mjs'), timeoutMs: 15000 });
+    workers.push(second.pid);
+    assert.notEqual(second.pid, first.pid, '必须重建提升进程，不能继承旧进程');
+    assert.equal(elevationStatus(memberDir).state, 'running');
+    let oldAlive = true;
+    try { process.kill(first.pid, 0); } catch { oldAlive = false; }
+    assert.equal(oldAlive, false, '旧提升进程必须已被结束');
+  } finally {
+    try { await shutdownElevated(memberDir); } catch { /* ignore */ }
+    if (prevDirect === undefined) delete process.env.MY_AGENT_ELEVATION_TEST_DIRECT;
+    else process.env.MY_AGENT_ELEVATION_TEST_DIRECT = prevDirect;
+  }
+});
+
+test('秘密目录单一权威：Host 把同一套目录显式传给 Toolkit 子进程', async () => {
+  const root = await scratch('perm-secret-');
+  const s1 = path.join(root, 'secret-a');
+  const s2 = path.join(root, 'secret-b');
+  fs.mkdirSync(s1, { recursive: true });
+  fs.mkdirSync(s2, { recursive: true });
+  const member = { id: 'm-sec', kind: 'dispatched', profile: { permissionLevel: 'restricted' }, mcp: ['agent-toolkit'], workspaces: [root] };
+  const catalog = { 'agent-toolkit': { transport: 'stdio', command: process.execPath, args: ['x'], env: {}, workspaceArg: true } };
+  const prev = process.env.MY_AGENT_SECRET_DIRS;
+  try {
+    // 默认：只有 C:/my/key
+    delete process.env.MY_AGENT_SECRET_DIRS;
+    const def = buildMcpServers({ member, memberDir: path.join(root, 'm'), catalog, root });
+    assert.equal(def.length, 1);
+    assert.equal(def[0].env.AGENT_TOOLKIT_SECRET_DIRS, 'C:/my/key');
+    assert.equal(isSecretPath('C:/my/key/vault.json', { root }), true);
+    // 用户加两个自定义目录：只改 Host 一处配置，Toolkit 收到的是同一套
+    process.env.MY_AGENT_SECRET_DIRS = `${s1};${s2}`;
+    const custom = buildMcpServers({ member, memberDir: path.join(root, 'm'), catalog, root });
+    assert.equal(custom[0].env.AGENT_TOOLKIT_SECRET_DIRS, [path.resolve(s1), path.resolve(s2)].join(';'));
+    assert.equal(custom[0].env.MY_WORKSHOP_SECRET_DIRS, custom[0].env.AGENT_TOOLKIT_SECRET_DIRS);
+    assert.equal(isSecretPath(path.join(s1, 'vault.json'), { root }), true);
+    assert.equal(isSecretPath(path.join(s2, 'nested', 'k.json'), { root }), true);
+    assert.equal(isSecretPath(path.join(root, 'public.txt'), { root }), false, '普通目录仍然可读');
+  } finally {
+    if (prev === undefined) delete process.env.MY_AGENT_SECRET_DIRS;
+    else process.env.MY_AGENT_SECRET_DIRS = prev;
   }
 });

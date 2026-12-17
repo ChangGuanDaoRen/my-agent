@@ -59,7 +59,7 @@ export function isPlanAllowed(tool, options = {}) {
     if (at <= 5) return false;
     const server = name.slice(5, at);
     const shortName = name.slice(at + 2);
-    const allowed = PLAN_ALLOWED_MCP[server];
+    const allowed = planAllowedTools(server);
     base = Boolean(allowed && allowed.has(shortName));
   }
   if (!base) return false;
@@ -73,9 +73,24 @@ export function isPlanAllowed(tool, options = {}) {
 // - user/admin 特派委员：全部可用；
 // - 受限特派委员与中央委员：只读/信息类 MCP 可直接用；agent-toolkit 是受限档位的工作区执行入口，
 //   允许全部 Toolkit 工具（由 Toolkit 工作区边界约束）；其他可修改/控制外部系统的 MCP 工具默认拒绝。
+// 工作区型服务在多个工作区时会被复制成 `<服务名>-<目录slug>`（见 workshops.mjs）：
+// 策略白名单必须按前缀认它，否则多工作区机器上受限档位与规划模式会把 Toolkit 全部拒掉。
 const TOOLKIT_SERVERS = new Set(['agent-toolkit', 'my-workshop']);
+const TOOLKIT_SERVER_PATTERN = /^(agent-toolkit|my-workshop)-[a-z0-9][a-z0-9-]*$/i;
+
+export function isToolkitServer(server) {
+  const name = String(server ?? '');
+  return TOOLKIT_SERVERS.has(name) || TOOLKIT_SERVER_PATTERN.test(name);
+}
+
 const SYSTEM_INFO_SERVERS = new Set(['memory', 'search', 'machine']);
 const READ_ONLY_PREFIX = /^(get|list|search|read|status|stats|info|inspect|describe|doctor|tabs|sections|query|find)/i;
+
+function planAllowedTools(server) {
+  if (PLAN_ALLOWED_MCP[server]) return PLAN_ALLOWED_MCP[server];
+  if (isToolkitServer(server)) return PLAN_ALLOWED_MCP['agent-toolkit'];
+  return null;
+}
 
 export function isToolAllowedForMember(tool, member) {
   const name = String(tool?.name ?? '');
@@ -87,9 +102,9 @@ export function isToolAllowedForMember(tool, member) {
   if (at <= 5) return false;
   const server = name.slice(5, at);
   const shortName = name.slice(at + 2);
-  if (policy.kind === 'dispatched' && TOOLKIT_SERVERS.has(server)) return true;
+  if (policy.kind === 'dispatched' && isToolkitServer(server)) return true;
   if (SYSTEM_INFO_SERVERS.has(server)) return true;
-  const planAllowed = PLAN_ALLOWED_MCP[server];
+  const planAllowed = planAllowedTools(server);
   if (planAllowed && planAllowed.has(shortName)) return true;
   // 未知服务/未知工具在受限与中央角色下默认拒绝，避免新挂一个 MCP 就绕过受限档位。
   return READ_ONLY_PREFIX.test(shortName) && !/eval|harvest|fetch|write|append|send|delete|update|create|run|exec/i.test(shortName);

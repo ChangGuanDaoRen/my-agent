@@ -413,7 +413,11 @@ function executionEnvironmentOf(member) {
     return {
       mode: 'elevated', state: status.state === 'running' ? 'running' : 'stopped',
       pid: status.pid ?? null, startedAt: status.startedAt ?? null, activeTasks: active,
-      detail: status.state === 'running' ? '管理员提升运行进程运行中' : '管理员运行环境未启动（切回 admin 或发送消息前需重新确认 UAC）',
+      detail: status.state === 'running'
+        ? '管理员提升运行进程运行中'
+        : status.state === 'orphaned'
+          ? '管理员提升进程还在，但本 Host 重启过、内存里的凭据已失效：请重启提升运行环境（或重新确认档位）'
+          : '管理员运行环境未启动（切回 admin 或发送消息前需重新确认 UAC）',
     };
   }
   const active = (member.sessions ?? []).filter((session) => running.has(`${member.id}/${session.id}`)).length;
