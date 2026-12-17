@@ -58,8 +58,9 @@ test('Member 不再要求固定 Workspace：dispatched 无工作区也能创建�
   assert.deepEqual(member.workspaces, []);
   assert.deepEqual(member.authority?.workspaces ?? [], []);
   assert.deepEqual(legacyWorkspaceFields(member), []);
-  assert.equal(member.writeRoot, '');
-  assert.deepEqual(member.writeRoots, []);
+  assert.equal(member.writeRoot, 'C:/central');
+  assert.deepEqual(member.writeRoots, ['C:/central']);
+  assert.equal(member.profile.permissionLevel, 'restricted');
   assert.equal(member.kind, 'dispatched');
   const catalog = { 'agent-toolkit': { transport: 'stdio', command: 'node', args: ['mcp.mjs'], workspaceArg: true } };
   const servers = buildMcpServers({ member: { ...member, mcp: ['agent-toolkit'] }, memberDir: '', catalog, root: home });
@@ -79,8 +80,9 @@ test('旧 Member 字段保留兼容：旧记录 normalize 后仍可按旧工作�
   assert.deepEqual(legacy.workspaces, [alpha]);
   assert.equal(legacy.workshop, alpha);
   assert.deepEqual(legacy.workspace, alpha);
-  assert.deepEqual(legacy.writeRoots, [], '特派委员无写根限制');
-  assert.equal(legacy.writeRoot, '');
+  assert.deepEqual(legacy.writeRoots, ['C:/central'], '默认受限档位只直接写中央区域，工作区通过 Toolkit');
+  assert.equal(legacy.writeRoot, 'C:/central');
+  assert.equal(legacy.profile.permissionLevel, 'restricted');
   assert.ok(legacyWorkspaceFields(legacy).includes('workshop'));
   assert.ok(authorizedWorkspaces(legacy).includes(alpha));
   assert.deepEqual(executionWorkspaces({ member: legacy }), [alpha]);
@@ -140,7 +142,9 @@ test('Prompt Composer：任务执行上下文进提示词（不泄露 env 值）
   assert.match(text, /任务环境变量名（不显示值）：TASK_SECRET/);
   assert.equal(text.includes('do-not-print-value'), false, '任务 env 值不能进提示词');
   assert.match(text, /不是 Agent 身份/);
-  assert.match(text, /特派委员无写根限制/);
+  assert.match(text, /受限档位/);
+  assert.match(text, /读取全盘/);
+  assert.match(text, /agent-toolkit Toolkit/);
   assert.ok(meta.executionContext.workspaces.includes(ws));
 });
 

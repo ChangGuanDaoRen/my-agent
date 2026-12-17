@@ -4,7 +4,7 @@
 // 约定：thinking 是增量（前端追加），text 是累计全文（前端覆盖）。
 import { streamChat } from './llm.mjs';
 import { createRuntime } from './mcp/manager.mjs';
-import { isParallelReadOnly, isPlanAllowed } from './mcp/policy.mjs';
+import { isParallelReadOnly, isPlanAllowed, isToolAllowedForMember } from './mcp/policy.mjs';
 import { composeSystemPrompt } from './prompt/composer.mjs';
 import { sessionExecutionContext } from './execution-context.mjs';
 import { loadHistory, appendHistory, rewriteHistory, sessionFile, appendEvent } from './session.mjs';
@@ -15,7 +15,7 @@ import pathMod from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export { createRuntime } from './mcp/manager.mjs';
-export { isParallelReadOnly, isPlanAllowed } from './mcp/policy.mjs';
+export { isParallelReadOnly, isPlanAllowed, isToolAllowedForMember } from './mcp/policy.mjs';
 export { renderMcpInstructions } from './prompt/composer.mjs';
 
 // 步数不再设上限（2026-12-12 用户要求）：只受停止信号与模型自己交回 final 约束。
@@ -448,30 +448,37 @@ function addUsage(total, usage) {
   total.steps += 1;
 }
 
-export async function runTurn({ member, memberDir, sessionId, text, attachments, emit, signal, llm, runtime, mode }) {
+export async function runTurn({ member, memberDir, sessionId, text, attachments, emit, signal, llm, runtime, mode, researchStage }) {
   const startedAt = Date.now();
   // 本轮从一开始就建累加器：历史压缩也算钱，压缩请求的 usage 也计进来。
   const turnUsage = newUsageTotal();
   // 这个会话的运行中队列：服务器写、这里在回合边界取
   const queuePath = queueFileOf(memberDir, sessionId);
-  const planMode = mode === 'plan';
-  emit({ type: 'status', phase: 'turn_start', turn: 1, at: startedAt, mode: planMode ? 'plan' : 'normal' });
-  appendEvent(memberDir, sessionId, { type: 'turn/start', turn: 1, mode: planMode ? 'plan' : 'normal' });
+  const requestedPlan = mode === 'plan' || mode === 'research_plan';
+  if (requestedPlan && member.kind !== 'dispatched') {
+    throw new Error('RESEARCH_PLAN_DISPATCHED_ONLY:研究规划是特派委员专属模式，中央委员没有这个模式');
+  }
+  const planMode = requestedPlan;
+  const planStage = researchStage === 'planning' ? 'planning' : 'research';
+  emit({ type: 'status', phase: 'turn_start', turn: 1, at: startedAt, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
+  appendEvent(memberDir, sessionId, { type: 'turn/start', turn: 1, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
 
   const ownRuntime = runtime === undefined;
   const executionContext = member.executionContext ?? sessionExecutionContext(member, sessionId);
   const turnMember = executionContext ? { ...member, executionContext } : member;
   const active = runtime ?? await createRuntime({ member: turnMember, memberDir, emit, getSessionId: () => sessionId });
   const tools = active.tools;
-  const availableTools = planMode ? tools.filter(isPlanAllowed) : tools;
+  const roleAllowed = tools.filter((tool) => isToolAllowedForMember(tool, turnMember));
+  const availableTools = planMode ? roleAllowed.filter((tool) => isPlanAllowed(tool, { stage: planStage })) : roleAllowed;
 
   const historyTask = compactHistory({ memberDir, sessionId, history: loadHistory(memberDir, sessionId), llm, emit, signal, onUsage: (usage) => addUsage(turnUsage, usage) });
   const [history, composed] = await Promise.all([
     historyTask,
-    composeSystemPrompt({ member: turnMember, memberDir, sessionId, runtime: active, text, emit, planMode }),
+    composeSystemPrompt({ member: turnMember, memberDir, sessionId, runtime: active, text, emit, planMode, researchStage: planStage }),
   ]);
   let system = composed.text;
-  if (planMode) emit({ type: 'status', phase: 'plan_mode', blockedTools: tools.length - availableTools.length });
+  if (planMode) emit({ type: 'status', phase: 'plan_mode', mode: 'research_plan', stage: planStage, blockedTools: tools.length - availableTools.length });
+  else if (roleAllowed.length < tools.length) emit({ type: 'status', phase: 'permission_policy', permissionLevel: turnMember.kind === 'central' ? 'central' : (turnMember.profile?.permissionLevel ?? 'restricted'), blockedTools: tools.length - roleAllowed.length });
   system += `${String.fromCharCode(10, 10)}长任务（跨多轮、会换模型、中途要停）在阶段完成时用 handoff_update 记一笔：目标、验收、已核实事实（带来源）、已完成、产物路径、失败、未决、下一步；只记结论与指针，推断标 verified:false。`;
 
   const messages = [
@@ -677,7 +684,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         return parsed.ok ? { call, args: parsed.value } : { call, args: {}, argsError: parsed.error };
       });
       for (const { call, args } of toolCalls) {
-        emit({ type: 'tool_call', callId: call.id, tool: call.function.name, input: args });
+        emit({ type: 'tool_call', callId: call.id, tool: call.function.name, input: args, at: Date.now() });
         appendEvent(memberDir, sessionId, {
           type: 'tool/call', callId: call.id, tool: call.function.name,
           input: JSON.stringify(args).slice(0, 600),
@@ -718,7 +725,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const finishToolCall = (outcome) => {
         const { call, status, resultText, ms } = outcome;
         const clipped = clipResult(resultText);
-        emit({ type: 'tool_result', callId: call.id, status, result: clipped, ms, bytes: Buffer.byteLength(resultText, 'utf8') });
+        emit({ type: 'tool_result', callId: call.id, status, result: clipped, ms, bytes: Buffer.byteLength(resultText, 'utf8'), at: Date.now() });
         const toolMessage = { role: 'tool', tool_call_id: call.id, content: clipped };
         messages.push(toolMessage);
         appendHistory(memberDir, sessionId, [toolMessage]);
@@ -760,7 +767,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const toolMessage = { role: 'tool', tool_call_id: callId, content: note };
       messages.push(toolMessage);
       appendHistory(memberDir, sessionId, [toolMessage]);
-      emit({ type: 'tool_result', callId, status: 'error', result: note });
+      emit({ type: 'tool_result', callId, status: 'error', result: note, at: Date.now() });
       appendEvent(memberDir, sessionId, { type: 'tool/result', callId, status: 'error', skipped: true });
     }
     pendingToolCalls.clear();

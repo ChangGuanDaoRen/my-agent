@@ -10,6 +10,8 @@ import { createPlanTool } from '../plan.mjs';
 import { loadSkill, readSkillReference, resolveSkillsRoot } from '../prompt/skills.mjs';
 import { legacyWorkspaceFields, redactExecutionContext } from '../execution-context.mjs';
 import { createGoalTools } from '../goal-tools.mjs';
+import { createProcessTools } from './process.mjs';
+import { permissionPolicyOf } from '../permissions.mjs';
 
 export function createHostTools({
   member = {},
@@ -23,13 +25,21 @@ export function createHostTools({
 } = {}) {
   const tools = [];
 
-  // 文件工具（read / write / edit / ls / grep / glob）：复用 agent-base 的成熟实现。
-  // 中央委员按 writeRoots 限制；特派委员无写根限制（可写任意路径）。
-  const resolvedRoots = (Array.isArray(writeRoots) ? writeRoots : []).filter(Boolean);
-  if (resolvedRoots.length === 0 && writeRoot) resolvedRoots.push(writeRoot);
-  const allowAnyWrite = member?.kind === 'dispatched';
-  const files = createFileTools({ writeRoot, writeRoots: resolvedRoots, memberDir, getSessionId, allowAnyWrite });
+  // 文件工具：所有委员全盘读（秘密目录在 filesystem 入口拒绝）；写边界由类型×权限档位决定。
+  // 中央委员 / 受限特派委员只能写中央区域；user/admin 特派委员可写全盘（仍排除秘密目录）。
+  const policy = permissionPolicyOf(member);
+  const explicitRoots = (Array.isArray(writeRoots) ? writeRoots : []).filter(Boolean);
+  if (explicitRoots.length === 0 && writeRoot) explicitRoots.push(writeRoot);
+  const resolvedRoots = policy.allowAnyWrite ? [] : (explicitRoots.length > 0 ? explicitRoots : policy.writeRoots);
+  const files = createFileTools({
+    writeRoot: resolvedRoots[0] ?? '',
+    writeRoots: resolvedRoots,
+    memberDir,
+    getSessionId,
+    allowAnyWrite: policy.allowAnyWrite,
+  });
   tools.push(...files);
+  tools.push(...createProcessTools({ permissionPolicy: policy }));
 
   // 与 glob 同义的 find 别名：有些模型习惯叫 find，保留同一个实现，避免两套遍历逻辑漂移。
   const globTool = files.find((tool) => tool.name === 'glob');
@@ -119,11 +129,19 @@ export function createHostTools({
         executionContext: redactExecutionContext(ctx),
         legacyWorkspaceFields: legacyWorkspaceFields(member),
         authorityWorkspaces: Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : [],
-        writableRoots: Array.isArray(member.writeRoots) ? member.writeRoots : (member.writeRoot ? [member.writeRoot] : []),
-        writeUnrestricted: member.kind === 'dispatched',
+        permissionLevel: policy.permissionLevel,
+        readableScope: policy.readScope,
+        writableScope: policy.writeScope,
+        writableRoots: resolvedRoots,
+        writeUnrestricted: policy.allowAnyWrite,
+        directExec: policy.directExec,
+        toolkitRequiredForWorkspace: policy.toolkitRequiredForWorkspace,
+        researchPlanning: policy.researchPlanning,
         note: member.kind === 'dispatched'
-          ? 'Workspace 是任务/执行资源，不是 Agent 身份；特派委员无写根限制（内置 write/edit 可写任意路径），执行引擎策略仍生效。'
-          : 'Workspace 是任务/执行资源，不是 Agent 身份；中央委员写入仍受 writeRoots 限制，写入权限由 Host 文件工具与执行引擎策略强制。',
+          ? (policy.permissionLevel === 'restricted'
+            ? '受限档位：读取全盘（秘密目录除外），中央区域可直接写；工作区里的项目修改与命令执行必须通过 Toolkit 能力完成。'
+            : `特派委员 ${policy.permissionLevel} 档位：以当前 Windows 身份长期运行；读取全盘（秘密目录除外），可写除秘密目录外的路径，可直接使用 process_run 或选择 Toolkit。`)
+          : '中央委员：读取全盘（秘密目录除外），写入限于中央区域；不是总调度器，不拥有研究规划模式。',
       }, null, 2);
     },
   });

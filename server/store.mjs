@@ -7,6 +7,8 @@ import { running } from './runtime.mjs';
 import { catalogSkills, saveSkillCatalog, availableSkills } from '../kernel/prompt/skills.mjs';
 import { RETIRED_MCP_NAMES } from '../kernel/mcp/policy.mjs';
 import { legacyWorkspaceFields, setSessionExecutionContext, redactMemberExecutionContexts } from '../kernel/execution-context.mjs';
+import { PERMISSION_LEVELS, normalizePermissionProfile, permissionLevelOf, permissionPolicyOf } from '../kernel/permissions.mjs';
+import { elevationStatus } from './elevation.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // 2026-12-16：ROOT 尊重 MY_AGENT_HOME（与 kernel/model.mjs 一致）。
@@ -139,6 +141,7 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
     name: String(name || (central ? '委员' : '特派委员')),
     tagline: String(tagline ?? ''),
     kind: central ? 'central' : 'dispatched',
+    profile: central ? {} : { permissionLevel: 'restricted' },
     cwd,
     // 旧版工作区字段保留读取兼容；新身份用 workspaceMode + Authority 表达，任务级 Workspace 在会话执行上下文里。
     workspaceMode: requested.length > 0 ? 'legacy-workspaces' : 'unbound',
@@ -219,6 +222,7 @@ export function loadMember(memberId) {
 // 老记录没有 cwd / workshop：就地补默认值，不改盘上的文件
 export function normalizeMember(member) {
   if (!member.cwd) member.cwd = 'C:/central/committee';
+  normalizePermissionProfile(member);
   const legacy = legacyWorkspaceFields(member);
   if (!member.workspaceMode) {
     member.workspaceMode = legacy.length > 0 ? 'legacy-workspaces' : 'unbound';
@@ -240,11 +244,12 @@ export function normalizeMember(member) {
   authority.workspaces = [...new Set((Array.isArray(authority.workspaces) ? authority.workspaces : [])
     .map((item) => String(item ?? '').trim()).filter(Boolean).map((item) => path.resolve(item)))];
   member.authority = authority;
-  // 写根策略：中央委员固定 C:/central；特派委员没有写根限制（writeRoots 为空表示不限制）。
-  // 老的 member.json 里特派的旧写根值不再强制收回，运行时也不使用它们做限制。
+  // 写根策略由类型×权限档位共同决定：受限特派与中央委员只能写中央区域；
+  // user/admin 特派委员可写全盘（仍排除秘密目录）。writeRoots 留空表示不按固定写根限制。
+  const policy = permissionPolicyOf(member);
   if (member.kind === 'dispatched') {
-    member.writeRoot = '';
-    member.writeRoots = [];
+    member.writeRoot = policy.allowAnyWrite ? '' : WRITE_ROOT;
+    member.writeRoots = policy.allowAnyWrite ? [] : [WRITE_ROOT];
   } else {
     member.writeRoot = WRITE_ROOT;
     member.writeRoots = [WRITE_ROOT];
@@ -261,7 +266,7 @@ export function normalizeMember(member) {
 }
 /**
  * 派遣：把委员挂到一组工作区上（第一个是主车间）。
- * 只改「管哪些工作区」与类型；特派委员无写根限制（writeRoots 置空）。
+ * 只改「管哪些工作区」与类型；默认受限档位只直接写中央区域。
  * 这里就地改对象、返回它，存盘由调用方 saveMember 负责。
  */
 export function dispatchMember(member, roots, catalog = mcpCatalog()) {
@@ -272,6 +277,9 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
     if (!fs.statSync(dir).isDirectory()) throw new Error(`工作区不是目录: ${dir}`);
   }
   member.kind = 'dispatched';
+  if (!PERMISSION_LEVELS.includes(member.profile?.permissionLevel)) {
+    member.profile = { ...(member.profile && typeof member.profile === 'object' ? member.profile : {}), permissionLevel: 'restricted' };
+  }
   member.workspaceMode = 'legacy-workspaces';
   member.workspaces = list;
   member.workshop = list[0];
@@ -280,8 +288,9 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
     ...(member.authority && typeof member.authority === 'object' ? member.authority : {}),
     workspaces: [...new Set([...(Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : []), ...list])],
   };
-  member.writeRoot = '';
-  member.writeRoots = [];
+  const dispatchedPolicy = permissionPolicyOf(member);
+  member.writeRoot = dispatchedPolicy.allowAnyWrite ? '' : WRITE_ROOT;
+  member.writeRoots = dispatchedPolicy.allowAnyWrite ? [] : [WRITE_ROOT];
   // 派出去就是要管工作区：没挂执行引擎的顺手挂上（优先 agent-toolkit，旧键 my-workshop 兼容）。
   // catalog 可传进来：目录里没有 data/mcp.json 时（例如刚克隆）测试也能覆盖这条规则。
   if (!Array.isArray(member.mcp)) member.mcp = [];
@@ -295,6 +304,7 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
 /** 收回派遣：回到中央委员，工作区清空，写根恢复为固定 WRITE_ROOT。 */
 export function revertMember(member) {
   member.kind = 'central';
+  if (member.profile && typeof member.profile === 'object') delete member.profile.permissionLevel;
   member.workspaceMode = 'unbound';
   member.workspaces = [];
   // 旧字段保留默认值供历史调用方/测试兼容，但 workspaceMode=unbound 时不再作为身份或可用工作区。
@@ -395,12 +405,35 @@ export function appendTranscript(memberId, sessionId, entry) {
   appendJsonl(sessionFile(memberId, sessionId), { at: now(), ...entry });
 }
 
+function executionEnvironmentOf(member) {
+  const policy = permissionPolicyOf(member);
+  if (policy.permissionLevel === 'admin') {
+    const status = elevationStatus(memberDir(member.id));
+    const active = (member.sessions ?? []).filter((session) => running.has(`${member.id}/${session.id}`)).length;
+    return {
+      mode: 'elevated', state: status.state === 'running' ? 'running' : 'stopped',
+      pid: status.pid ?? null, startedAt: status.startedAt ?? null, activeTasks: active,
+      detail: status.state === 'running' ? '管理员提升运行进程运行中' : '管理员运行环境未启动（切回 admin 或发送消息前需重新确认 UAC）',
+    };
+  }
+  const active = (member.sessions ?? []).filter((session) => running.has(`${member.id}/${session.id}`)).length;
+  return {
+    mode: member.kind === 'central' ? 'in-process' : 'in-process',
+    state: 'ready', pid: null, startedAt: null, activeTasks: active,
+    detail: member.kind === 'central' ? '主 Host 进程（普通用户）' : `${policy.permissionLevel === 'user' ? '用户权限' : '受限档位'}（主 Host 进程，普通用户）`,
+  };
+}
+
 export function memberSummary(member) {
   return {
     id: member.id,
     name: member.name,
     tagline: member.tagline ?? '',
     kind: member.kind,
+    profile: member.profile && typeof member.profile === 'object' ? member.profile : {},
+    permissionLevel: permissionLevelOf(member),
+    permissionPolicy: permissionPolicyOf(member),
+    executionEnvironment: executionEnvironmentOf(member),
     workspace: member.workspace ?? '',
     cwd: member.cwd ?? 'C:/central/committee',
     workshop: member.workshop ?? '',
@@ -410,7 +443,7 @@ export function memberSummary(member) {
     authority: member.authority && typeof member.authority === 'object' ? member.authority : { workspaces: [] },
     writeRoot: member.kind === 'dispatched' ? '' : member.writeRoot,
     writeRoots: member.kind === 'dispatched' ? [] : (member.writeRoots ?? [member.writeRoot]).filter(Boolean),
-    writeUnrestricted: member.kind === 'dispatched',
+    writeUnrestricted: permissionPolicyOf(member).allowAnyWrite,
     // 写根不在了（被删/被移走）要让人一眼看到：否则第一次发消息只会得到一句 ENOENT。
     // 特派委员没有写根限制，不存在这个问题。
     writeRootExists: member.kind === 'dispatched' ? true : (() => {

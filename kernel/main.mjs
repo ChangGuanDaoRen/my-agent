@@ -36,18 +36,20 @@ function parseArgv(argv) {
   const rest = [];
   let sessionId = process.env.MY_AGENT_SESSION_ID ?? '';
   let mode = '';
+  let stage = '';
   let serve = false;
   for (let index = 0; index < argv.length; index += 1) {
     const item = argv[index];
     if (item === '--json') continue;
     if (item === '--serve') { serve = true; continue; }
     if (item === '--mode') { mode = argv[index + 1] ?? ''; index += 1; continue; }
+    if (item === '--research-stage') { stage = argv[index + 1] ?? ''; index += 1; continue; }
     if (item === '--session-id') { sessionId = argv[index + 1] ?? sessionId; index += 1; continue; }
     if (item === '--member-dir') { process.env.MY_AGENT_MEMBER_DIR = argv[index + 1]; index += 1; continue; }
     if (item === '--text') { rest.push(argv[index + 1] ?? ''); index += 1; continue; }
     rest.push(item);
   }
-  return { sessionId, text: rest.join(' ').trim(), serve, mode: mode === 'plan' ? 'plan' : '' };
+  return { sessionId, text: rest.join(' ').trim(), serve, mode: (mode === 'plan' || mode === 'research_plan') ? 'plan' : '', stage: stage === 'planning' ? 'planning' : 'research' };
 }
 
 /**
@@ -80,6 +82,8 @@ async function serve(memberDir) {
       workspace: member.workspace,
       cwd: member.cwd,
       executionContext: member.executionContext ?? null,
+      profile: member.profile ?? null,
+      kind: member.kind ?? null,
     });
     if (runtime && runtime.key === key) return runtime.value;
     if (runtime) runtime.value.close();
@@ -100,7 +104,8 @@ async function serve(memberDir) {
     }
     const text = typeof req.text === 'string' ? req.text : '';
     const attachments = Array.isArray(req.attachments) ? req.attachments : [];
-    const mode = req.mode === 'plan' ? 'plan' : '';
+    const mode = (req.mode === 'plan' || req.mode === 'research_plan') ? 'plan' : '';
+    const researchStage = req.researchStage === 'planning' ? 'planning' : 'research';
 
     // 每次收活都重新读委员配置：改了模型 / MCP / 车间，下一轮就生效
     const member = readJson(path.join(memberDir, 'member.json'));
@@ -135,6 +140,7 @@ async function serve(memberDir) {
         llm: model,
         runtime: active,
         mode,
+        researchStage,
       });
     } catch (error) {
       const aborted = error?.name === 'AbortError';
@@ -283,6 +289,7 @@ async function main() {
     signal: controller.signal,
     llm: model,
     mode: args.mode,
+    researchStage: args.stage,
   });
   return answer;
 }

@@ -5,6 +5,7 @@ import { workshopTargets, workshopServers } from './workshops.mjs';
 import { executionWorkspaces, executionEnv } from './execution-context.mjs';
 import { loadModel } from './model.mjs';
 import { RETIRED_MCP_NAMES } from './mcp/policy.mjs';
+import { permissionLevelOf } from './permissions.mjs';
 
 export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, root = '', executionContext = null } = {}) {
   const ROOT = root;
@@ -61,6 +62,21 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
       return {};
     }
   })();
+  // Memory 可信身份由 Host 运行环境注入，模型不能通过工具参数自报；旧 Host 没有此字段才回退 legacy-local。
+  const memberId = String(member?.id ?? '').trim() || 'unknown';
+  const memoryAgentId = `my-agent:${memberId}`;
+  const memoryProfile = {
+    name: `my-agent:${permissionLevelOf(member)}`,
+    readScopes: ['user_global', 'project_shared', 'agent_private', 'episodic', 'legacy_unclassified'],
+    writeScopes: ['user_global', 'project_shared', 'agent_private'],
+    allowedProjects: ['*'],
+    readAgents: ['my-agent', memoryAgentId],
+    allowAdd: true,
+    allowSupersede: true,
+    // 事件采集仍受 Access Profile 门禁；默认事件策略是最小化（各内容开关关闭）。
+    collectEvents: true,
+    defaultScope: 'user_global',
+  };
   const servers = [];
   for (const name of mounted) {
     const spec = catalog[name];
@@ -68,6 +84,10 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
     if (spec.transport !== 'stdio') continue;
     const baseArgs = [...(spec.args ?? [])];
     const baseEnv = { ...(spec.env ?? {}) };
+    if (name === 'memory') {
+      baseEnv.MEMORY_AGENT_ID = memoryAgentId;
+      baseEnv.MEMORY_ACCESS_PROFILE = JSON.stringify(memoryProfile);
+    }
     const push = (serverName, args, env, workspace = '') => {
       servers.push({
         serverName,

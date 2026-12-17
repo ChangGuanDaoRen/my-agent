@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
+import { assertNotSecretPath, isSecretPath } from '../path-policy.mjs';
 
 // 二进制探测只看开头这么多字节。
 const BINARY_SNIFF_BYTES = 8 * 1024;
@@ -226,6 +227,7 @@ async function walkFiles(root, { onFile, maxFiles = Infinity, maxDepth = 20 } = 
       if (stopped) return;
       if (entry.isSymbolicLink()) continue;
       const full = path.join(dir, entry.name);
+      if (isSecretPath(full)) continue;
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
         await walk(full, depth + 1);
@@ -243,12 +245,12 @@ async function walkFiles(root, { onFile, maxFiles = Infinity, maxDepth = 20 } = 
 }
 
 export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId, allowAnyWrite = false }) {
-  // 中央委员按 writeRoots 限制写入边界；特派委员（allowAnyWrite）取消写根限制，可写任意路径。
-  // 一个委员可以管多个工作区（管理范围），工序车间仍是单值 workshop——两件事，不要混。
+  // 写边界：中央委员与受限特派委员只能写中央区域（writeRoots）；用户/管理员特派委员可写全盘（仍排除秘密目录）。
+  // 读取：所有委员全盘可读（受 Windows ACL 限制），秘密目录在入口直接拒绝。
   const roots = (Array.isArray(writeRoots) ? writeRoots : []).filter(Boolean);
   if (roots.length === 0 && writeRoot) roots.push(writeRoot);
   const insideAny = (file) => (allowAnyWrite ? true : roots.some((root) => inside(file, root)));
-  const where = allowAnyWrite ? '任意路径（特派委员无写根限制）' : roots.join('、');
+  const where = allowAnyWrite ? '任意路径（仍排除秘密目录）' : roots.join('、');
 
   return [
     {
@@ -266,6 +268,7 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
       async execute(args) {
         const file = String(args?.file_path ?? '');
         if (file === '') throw new Error('READ_NO_PATH');
+        assertNotSecretPath(file);
         const stat = await fsp.stat(file);
         if (!stat.isFile()) throw new Error(`READ_NOT_FILE:${file}`);
         if (stat.size > 0 && await looksBinary(file)) {
@@ -289,12 +292,12 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
     },
     {
       name: 'write',
-      description: '写一个文本文件（覆盖，原子写）。何时用：新建文件或整篇重写；只改一处用 edit。失败时：WRITE_OUTSIDE 说明路径不在可写目录里（中央委员限制；特派委员无写根限制）。',
+      description: '写一个文本文件（覆盖，原子写）。何时用：新建文件或整篇重写；只改一处用 edit。失败时：WRITE_OUTSIDE 说明路径不在可写目录里（中央/受限只写中央区域；user/admin 特派可写除秘密目录外路径）。',
       parameters: {
         type: 'object',
         required: ['file_path', 'content'],
         properties: {
-          file_path: { type: 'string', description: '绝对路径（中央委员必须在授权目录内；特派委员无写根限制）' },
+          file_path: { type: 'string', description: '绝对路径（中央/受限必须在授权目录内；user/admin 特派可写除秘密目录外路径）' },
           content: { type: 'string', description: '完整内容' },
         },
       },
@@ -302,6 +305,7 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
         const file = String(args?.file_path ?? '');
         const content = String(args?.content ?? '');
         if (file === '') throw new Error('WRITE_NO_PATH');
+        assertNotSecretPath(file);
         if (!insideAny(file)) throw new Error(`WRITE_OUTSIDE:${file}（只能写 ${where} 里面）`);
 
         let existed = false;
@@ -321,12 +325,12 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
     },
     {
       name: 'edit',
-      description: '按锚点改文件：把oldText换成newText，返回diff。何时用：已有文件局部修改；整篇重写用write。锚点与文件换行不一致（CRLF/LF）会自动匹配，并按文件原换行写回。失败时：EDIT_NOT_UNIQUE 加长锚点或传all；EDIT_NOT_FOUND 先read确认原文；EDIT_OUTSIDE 路径不在可写目录（中央委员限制，特派委员无写根限制）。',
+      description: '按锚点改文件：把oldText换成newText，返回diff。何时用：已有文件局部修改；整篇重写用write。锚点与文件换行不一致（CRLF/LF）会自动匹配，并按文件原换行写回。失败时：EDIT_NOT_UNIQUE 加长锚点或传all；EDIT_NOT_FOUND 先read确认原文；EDIT_OUTSIDE 路径不在可写目录（中央/受限只写中央区域；user/admin 特派可写除秘密目录外路径）。',
       parameters: {
         type: 'object',
         required: ['file_path', 'oldText', 'newText'],
         properties: {
-          file_path: { type: 'string', description: '绝对路径（中央委员必须在授权目录内；特派委员无写根限制）' },
+          file_path: { type: 'string', description: '绝对路径（中央/受限必须在授权目录内；user/admin 特派可写除秘密目录外路径）' },
           oldText: { type: 'string', description: '要被替换的原文，必须与文件里的内容逐字一致' },
           newText: { type: 'string', description: '替换成什么；空字符串表示删掉' },
           all: { type: 'boolean', description: 'true 时替换全部出现；默认要求唯一' },
@@ -338,6 +342,7 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
         const newText = String(args?.newText ?? '');
         const all = args?.all === true;
         if (file === '') throw new Error('EDIT_NO_PATH');
+        assertNotSecretPath(file);
         if (oldText === '') throw new Error('EDIT_EMPTY_ANCHOR（oldText 不能为空，否则会命中每一处）');
         if (!insideAny(file)) throw new Error(`EDIT_OUTSIDE:${file}（只能改 ${where} 里面）`);
 
@@ -393,7 +398,9 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
       async execute(args) {
         const dir = String(args?.dir_path ?? '');
         if (dir === '') throw new Error('LS_NO_PATH');
-        const entries = await fsp.readdir(dir, { withFileTypes: true });
+        assertNotSecretPath(dir);
+        const allEntries = await fsp.readdir(dir, { withFileTypes: true });
+        const entries = allEntries.filter((entry) => !isSecretPath(path.join(dir, entry.name)));
         if (entries.length === 0) return `${dir}：空目录`;
         const lines = entries
           .sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1))
@@ -425,12 +432,14 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
           throw new Error(`GREP_BAD_PATTERN:${error?.message ?? error}`);
         }
         const rootArg = String(args?.path ?? process.cwd());
+        assertNotSecretPath(rootArg);
         const maxResults = Math.max(1, Number(args?.max_results) || 100);
         const fileFilter = args?.glob ? globToRegExp(args.glob) : null;
         const hits = [];
         let scanned = 0;
 
         const scanOne = async (full, name) => {
+          if (isSecretPath(full)) return true;
           if (fileFilter && !fileFilter.test(name)) return true;
           let stat;
           try { stat = await fsp.stat(full); } catch { return true; }
@@ -495,12 +504,14 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
         const pattern = String(args?.pattern ?? '');
         if (pattern === '') throw new Error('GLOB_NO_PATTERN');
         const root = path.resolve(String(args?.path ?? process.cwd()));
+        assertNotSecretPath(root);
         const maxResults = Math.max(1, Number(args?.max_results) || 200);
         const re = globToRegExp(pattern);
         const found = [];
 
         await walkFiles(root, {
           onFile: async (file) => {
+            if (isSecretPath(file)) return true;
             const rel = path.relative(root, file).replace(/\\/g, '/');
             if (re.test(rel) || re.test(path.basename(file))) {
               found.push(file);

@@ -1,4 +1,6 @@
-// 本地工具信任策略：只根据 Host 自己的名单决定并行、规划模式放行与旧服务过滤。
+// 本地工具信任策略：只根据 Host 自己的名单决定并行、研究规划模式放行与旧服务过滤。
+import { isResearchPlanToolAllowed } from '../research-plan.mjs';
+import { permissionPolicyOf } from '../permissions.mjs';
 // 不读取外部 MCP 自报的 readOnlyHint / annotations 作为授权依据。
 
 export const RETIRED_MCP_NAMES = new Set(['persona', 'agent-base', 'my-agent-base']);
@@ -47,14 +49,48 @@ export const PLAN_ALLOWED_MCP = {
   'my-workshop': new Set(['list', 'capability_list', 'capability_get', 'validate_program', 'workflow_list', 'workflow_validate', 'workflow_status', 'workflow_stats', 'workflow_inspect', 'workflow_result', 'status', 'stats', 'inspect', 'result', 'wait']),
 };
 
-export function isPlanAllowed(tool) {
+export function isPlanAllowed(tool, options = {}) {
   const name = String(tool?.name ?? '');
   if (name === '') return false;
-  if (!name.startsWith('mcp__')) return PLAN_ALLOWED_BUILTIN.has(name);
+  let base = false;
+  if (!name.startsWith('mcp__')) base = PLAN_ALLOWED_BUILTIN.has(name);
+  else {
+    const at = name.indexOf('__', 5);
+    if (at <= 5) return false;
+    const server = name.slice(5, at);
+    const shortName = name.slice(at + 2);
+    const allowed = PLAN_ALLOWED_MCP[server];
+    base = Boolean(allowed && allowed.has(shortName));
+  }
+  if (!base) return false;
+  // 研究阶段禁止规划类工具；规划阶段放行。
+  const stage = options?.stage === undefined ? 'planning' : (options.stage === 'planning' ? 'planning' : 'research');
+  return isResearchPlanToolAllowed(tool, stage);
+}
+
+
+// 按委员类型×权限档位过滤 MCP 工具：
+// - user/admin 特派委员：全部可用；
+// - 受限特派委员与中央委员：只读/信息类 MCP 可直接用；agent-toolkit 是受限档位的工作区执行入口，
+//   允许全部 Toolkit 工具（由 Toolkit 工作区边界约束）；其他可修改/控制外部系统的 MCP 工具默认拒绝。
+const TOOLKIT_SERVERS = new Set(['agent-toolkit', 'my-workshop']);
+const SYSTEM_INFO_SERVERS = new Set(['memory', 'search', 'machine']);
+const READ_ONLY_PREFIX = /^(get|list|search|read|status|stats|info|inspect|describe|doctor|tabs|sections|query|find)/i;
+
+export function isToolAllowedForMember(tool, member) {
+  const name = String(tool?.name ?? '');
+  if (name === '') return false;
+  if (!name.startsWith('mcp__')) return true;
+  const policy = permissionPolicyOf(member);
+  if (policy.kind === 'dispatched' && (policy.permissionLevel === 'user' || policy.permissionLevel === 'admin')) return true;
   const at = name.indexOf('__', 5);
   if (at <= 5) return false;
   const server = name.slice(5, at);
   const shortName = name.slice(at + 2);
-  const allowed = PLAN_ALLOWED_MCP[server];
-  return Boolean(allowed && allowed.has(shortName));
+  if (policy.kind === 'dispatched' && TOOLKIT_SERVERS.has(server)) return true;
+  if (SYSTEM_INFO_SERVERS.has(server)) return true;
+  const planAllowed = PLAN_ALLOWED_MCP[server];
+  if (planAllowed && planAllowed.has(shortName)) return true;
+  // 未知服务/未知工具在受限与中央角色下默认拒绝，避免新挂一个 MCP 就绕过受限档位。
+  return READ_ONLY_PREFIX.test(shortName) && !/eval|harvest|fetch|write|append|send|delete|update|create|run|exec/i.test(shortName);
 }

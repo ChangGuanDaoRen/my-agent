@@ -4,14 +4,15 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
-  ROOT, DATA, MEMBERS, MCP_FILE, MODELS, mcpCatalog, memberDir,
+  ROOT, CODE_ROOT, DATA, MEMBERS, MCP_FILE, MODELS, mcpCatalog, memberDir,
   readJson, writeJson, readText, writeText, readInbox, invalidateCaches,
   createMember, loadMember, saveMember, dispatchMember, revertMember, createSession, sessionFile,
   readTranscript, memberShell, memberStatus, memberDetail, modelCatalog, modelConfigs, state, allSessions, skillsCatalog, saveSkillsCatalog, id, forkSession,
-  searchSessions, exportSessionMarkdown,
+  searchSessions, exportSessionMarkdown, memberSummary,
 } from './store.mjs';
 
-import { runTurn, streamTurn, stopSession, isRunning, normalizeSubmissionId } from './runner.mjs';
+import { runTurn, streamTurn, stopSession, isRunning, normalizeSubmissionId, resetMemberHost } from './runner.mjs';
+import { switchMemberPermission, startElevatedWorker, elevationStatus } from './elevation.mjs';
 import { appendQueue, readQueue, removeQueueItem, queueFileOf } from '../kernel/queue.mjs';
 import { collectStats } from './stats.mjs';
 import { serverInfo, latestLog } from './info.mjs';
@@ -19,7 +20,9 @@ import { mcpCosts } from './mcp-cost.mjs';
 import { refreshModelCapabilities } from './models-live.mjs';
 import { testMcp } from './mcp-test.mjs';
 import { setSessionExecutionContext, legacyWorkspaceFields, authorizedWorkspaces } from '../kernel/execution-context.mjs';
-import { listGoals, getGoal, createGoal, confirmGoal, selectStrategy, approvePlan, rejectPlan, recordCheckpoint, restoreGoalRevision, restorePlanRevision } from '../kernel/goals.mjs';
+import { listGoals, getGoal, createGoal, confirmGoal, selectStrategy, approvePlan, rejectPlan, recordCheckpoint, restoreGoalRevision, restorePlanRevision, openQuestion } from '../kernel/goals.mjs';
+import { normalizeResearchPlan, applyResearchPlanAction, finalizeResearchPlanAfterTurn, RESEARCH_PLAN_STATE_LABELS } from '../kernel/research-plan.mjs';
+import { PERMISSION_LEVELS, permissionLevelOf } from '../kernel/permissions.mjs';
 import { redactExecutionContext, redactMemberExecutionContexts } from '../kernel/execution-context.mjs';
 
 const execFileP = promisify(execFile);
@@ -878,7 +881,44 @@ export async function handleApi(req, res, url) {
       }
 
       if (req.method === 'GET' && parts[3] === 'status' && parts.length === 4) {
-        sendJson(res, 200, { status: memberStatus(member) });
+        sendJson(res, 200, { status: memberStatus(member), executionEnvironment: memberSummary(member).executionEnvironment });
+        return true;
+      }
+
+      // 特派委员持久权限档位：restricted / user / admin。切换需要明确确认；启动失败保持原档位。
+      if (parts[3] === 'permissions' && req.method === 'POST') {
+        if (member.kind !== 'dispatched') {
+          sendJson(res, 400, { error: '只有特派委员有权限档位；中央委员固定使用共同读取权与中央写入权', code: 'PERMISSION_DISPATCHED_ONLY' });
+          return true;
+        }
+        const body = await readBody(req);
+        const { running } = await import('./runtime.mjs');
+        if ([...running].some((item) => item.startsWith(`${member.id}/`))) {
+          sendJson(res, 409, { error: '这个委员还有活动任务；请先完成任务、取消或保存恢复状态后再切换权限档位', code: 'MEMBER_BUSY' });
+          return true;
+        }
+        try {
+          if (body.action === 'restart') {
+            if (permissionLevelOf(member) !== 'admin') throw new Error('PERMISSION_NOT_ADMIN');
+            if (body.confirm !== true) throw new Error('PERMISSION_CHANGE_CONFIRM_REQUIRED:重启管理员提升环境需要确认（会触发 UAC）');
+            const started = await startElevatedWorker({ memberDir: memberDir(member.id), root: ROOT, workerPath: path.join(CODE_ROOT, 'kernel', 'elevated-worker.mjs') });
+            sendJson(res, 200, { ok: true, permissionLevel: 'admin', environment: { state: 'running', pid: started.pid, port: started.port, startedAt: started.startedAt }, member: memberDetail(loadMember(member.id)) });
+            return true;
+          }
+          const next = String(body.permissionLevel ?? '').trim();
+          const result = await switchMemberPermission({
+            member, memberDir: memberDir(member.id), root: ROOT, permissionLevel: next, confirm: body.confirm === true, workerPath: path.join(CODE_ROOT, 'kernel', 'elevated-worker.mjs'), nodePath: process.execPath,
+          });
+          if (result.changed) {
+            saveMember(member);
+            resetMemberHost(member.id);
+          }
+          const fresh = loadMember(member.id);
+          sendJson(res, 200, { ok: true, ...result, member: memberDetail(fresh) });
+        } catch (error) {
+          const code = /^([A-Z0-9_]+):/.exec(String(error?.message ?? ''))?.[1] ?? undefined;
+          sendJson(res, 400, { error: String(error?.message ?? error), code });
+        }
         return true;
       }
 
@@ -976,7 +1016,7 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
-      if (req.method === 'GET' && parts[3] === 'sessions' && parts[4]) {
+      if (req.method === 'GET' && parts[3] === 'sessions' && parts[4] && parts.length === 5) {
         const session = member.sessions.find((s) => s.id === parts[4]) ?? null;
         // 打开会话就等于读过：不能再让「未读」点一直挂着。
         if (session?.unread) { session.unread = false; saveMember(member); }
@@ -1045,6 +1085,33 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
+      // 研究规划：特派委员专属；中央委员没有这个模式。
+      if (parts[3] === 'sessions' && parts[4] && parts[5] === 'research-plan') {
+        const session = member.sessions.find((item) => item.id === parts[4]);
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        if (req.method === 'GET') {
+          const state = normalizeResearchPlan(session.researchPlan);
+          sendJson(res, 200, { researchPlan: { ...state, label: RESEARCH_PLAN_STATE_LABELS[state.status] ?? state.status }, allowed: member.kind === 'dispatched' });
+          return true;
+        }
+        if (req.method === 'POST') {
+          if (member.kind !== 'dispatched') {
+            sendJson(res, 400, { error: 'RESEARCH_PLAN_DISPATCHED_ONLY:研究规划是特派委员专属模式，中央委员没有这个模式', code: 'RESEARCH_PLAN_DISPATCHED_ONLY' });
+            return true;
+          }
+          const body = await readBody(req);
+          const action = String(body.action ?? '');
+          if (!['start_research', 'start_planning', 'cancel', 'reset', 'research_done', 'waiting_info'].includes(action)) {
+            sendJson(res, 400, { error: `未知研究规划操作：${action}` });
+            return true;
+          }
+          session.researchPlan = applyResearchPlanAction(session.researchPlan, action);
+          saveMember(member);
+          sendJson(res, 200, { researchPlan: { ...session.researchPlan, label: RESEARCH_PLAN_STATE_LABELS[session.researchPlan.status] ?? session.researchPlan.status } });
+          return true;
+        }
+      }
+
       // 运行中队列：面板刷新或换页后还能看到排着的指令，并能撤掉
       if (req.method === 'GET' && parts[3] === 'sessions' && parts[5] === 'queue') {
         const session = member.sessions.find((item) => item.id === parts[4]);
@@ -1067,7 +1134,42 @@ export async function handleApi(req, res, url) {
         if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
         const body = await readBody(req);
         const text = String(body.text ?? '').trim();
-        const mode = body.mode === 'plan' ? 'plan' : '';
+        const rawMode = body.mode;
+        const planRequested = rawMode === 'plan' || rawMode === 'research_plan';
+        if (planRequested && member.kind !== 'dispatched') {
+          sendJson(res, 400, { error: 'RESEARCH_PLAN_DISPATCHED_ONLY:研究规划是特派委员专属模式，中央委员没有这个模式', code: 'RESEARCH_PLAN_DISPATCHED_ONLY' });
+          return true;
+        }
+        const currentResearch = normalizeResearchPlan(session.researchPlan);
+        const researchStage = body.researchStage === 'planning'
+          ? 'planning'
+          : (body.researchStage === 'research' ? 'research' : (currentResearch.phase === 'planning' ? 'planning' : 'research'));
+        const mode = planRequested ? 'research_plan' : '';
+        if (planRequested) {
+          session.researchPlan = applyResearchPlanAction(session.researchPlan, researchStage === 'planning' ? 'start_planning' : 'start_research');
+        }
+        const finalizeResearch = (result) => {
+          if (!planRequested) return;
+          let goals = [];
+          try { goals = listGoals(memberDir(member.id), { sessionId: session.id }); } catch { goals = []; }
+          const hasOpenQuestion = goals.some((goal) => Boolean(openQuestion(goal)));
+          const hasPendingPlan = goals.some((goal) => (goal.plans ?? []).some((plan) => plan.status === 'proposed' && !plan.stale));
+          const hasApprovedPlan = goals.some((goal) => (goal.plans ?? []).some((plan) => plan.status === 'approved' && !plan.stale));
+          const aborted = String(result?.error ?? '') === '已停止';
+          const next = finalizeResearchPlanAfterTurn(session.researchPlan, {
+            ok: result?.ok !== false && !result?.error,
+            aborted,
+            hasOpenQuestion,
+            hasPendingPlan,
+            hasApprovedPlan,
+          });
+          session.researchPlan = next;
+          try {
+            const fresh = loadMember(member.id);
+            const target = (fresh.sessions ?? []).find((item) => item.id === session.id);
+            if (target) { target.researchPlan = next; saveMember(fresh); }
+          } catch { /* 会话可能已删 */ }
+        };
         // 客户端提交 id（可选）：写进用户消息，恢复时据此精确核对是哪一次提交。
         // 形状不对就当没传，不让它污染记录。
         const submissionId = normalizeSubmissionId(body.submissionId);
@@ -1104,16 +1206,19 @@ export async function handleApi(req, res, url) {
           push({ type: 'accepted', sessionId: session.id, at: new Date().toISOString(), ...(submissionId ? { submissionId } : {}) });
           const heartbeat = setInterval(() => { try { res.write(': ping' + String.fromCharCode(10, 10)); } catch {} }, 15000);
           try {
-            await streamTurn(member, session, text, push, { attachments, mode, submissionId });
+            const result = await streamTurn(member, session, text, push, { attachments, mode, submissionId, researchStage });
+            finalizeResearch(result);
           } catch (error) {
             push({ type: 'done', ok: false, error: String(error?.message ?? error) });
+            finalizeResearch({ ok: false, error: String(error?.message ?? error) });
           } finally {
             clearInterval(heartbeat);
             res.end();
           }
           return true;
         }
-        const result = await runTurn(member, session, text, { attachments, mode, submissionId });
+        const result = await runTurn(member, session, text, { attachments, mode, submissionId, researchStage });
+        finalizeResearch(result);
         sendJson(res, result.ok ? 200 : 500, {
           ...result,
           transcript: readTranscript(member.id, session.id),

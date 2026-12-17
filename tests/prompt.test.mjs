@@ -129,8 +129,14 @@ test('规划模式与记忆背景进提示词；MCP 相同自述去重', async (
       { serverName: 'b', ok: true, instructions: '同样说明' },
     ],
   };
-  const { text, meta } = await composeSystemPrompt({ member: { id: 'm', kind: 'central' }, memberDir, sessionId: 's-m', root, runtime, text: '问题', planMode: true });
-  assert.match(text, /当前模式：规划/);
+  const { text, meta } = await composeSystemPrompt({ member: { id: 'm', kind: 'dispatched', profile: { permissionLevel: 'restricted' } }, memberDir, sessionId: 's-m', root, runtime, text: '问题', planMode: true });
+  assert.match(text, /当前模式：研究规划/);
+  assert.match(text, /研究阶段/);
+  assert.match(text, /规划阶段/);
+  assert.equal(meta.researchPlan, 'research');
+  const central = await composeSystemPrompt({ member: { id: 'c', kind: 'central' }, memberDir, sessionId: 's-c', root, runtime, text: '问题', planMode: true });
+  assert.equal(central.text.includes('当前模式：研究规划'), false, '中央委员没有研究规划模式');
+  assert.equal(central.meta.researchPlan, null);
   assert.match(text, /## 记忆背景/);
   assert.match(text, /记忆摘要/);
   assert.match(text, /### a、b/);

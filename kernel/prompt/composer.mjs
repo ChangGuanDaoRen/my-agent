@@ -11,7 +11,7 @@ import { availableSkills, renderSkillsIndex, resolveSkillsRoot } from './skills.
 import { buildContextSections } from './context.mjs';
 import { prefetchMemory } from '../memory/prefetch.mjs';
 import { readHandoff, renderHandoff } from '../handoff.mjs';
-import { PLAN_SECTION } from '../plan.mjs';
+import { RESEARCH_PLAN_SECTION } from '../research-plan.mjs';
 import { RETIRED_MCP_NAMES } from '../mcp/policy.mjs';
 import { sessionExecutionContext } from '../execution-context.mjs';
 import { listGoals, renderGoalContext } from '../goals.mjs';
@@ -119,6 +119,7 @@ export async function composeSystemPrompt({
   text = '',
   emit = () => {},
   planMode = false,
+  researchStage = 'research',
   memory: suppliedMemory,
 } = {}) {
   const agentRoot = resolveAgentRoot(root);
@@ -200,8 +201,10 @@ export async function composeSystemPrompt({
     }
   }
 
-  if (planMode) {
-    parts.push(PLAN_SECTION);
+  const researchPlanActive = Boolean(planMode && member.kind === 'dispatched');
+  if (researchPlanActive) {
+    parts.push(RESEARCH_PLAN_SECTION);
+    emit({ type: 'status', phase: 'research_plan', stage: researchStage === 'planning' ? 'planning' : 'research' });
   }
 
   return {
@@ -216,6 +219,7 @@ export async function composeSystemPrompt({
       handoffLoaded: Boolean(handoff),
       executionContext: executionContext ? { workspaces, cwd, resources: executionContext.resources ?? [], envKeys: Object.keys(executionContext.env ?? {}) } : null,
       goals: goals.map((goal) => ({ id: goal.id, revision: goal.revision, status: goal.status })),
+      researchPlan: researchPlanActive ? (researchStage === 'planning' ? 'planning' : 'research') : null,
     },
   };
 }

@@ -22,18 +22,19 @@ async function workspace(name) {
   return root;
 }
 
-test('normalizeMember：特派委员不再收回写根限制（writeRoots 置空）', () => {
+test('normalizeMember：特派委员默认受限档位，只直接写中央区域（工作区走 Toolkit）', () => {
   const member = normalizeMember({
     id: 'm-test', kind: 'dispatched', workshop: 'C:/work/alpha', workspace: 'C:/work/alpha',
     writeRoot: 'C:/work/alpha', writeRoots: ['C:/work/alpha'], mcp: [],
   });
-  assert.deepEqual(member.writeRoots, []);
-  assert.equal(member.writeRoot, '');
+  assert.deepEqual(member.writeRoots, ['C:/central']);
+  assert.equal(member.writeRoot, 'C:/central');
+  assert.equal(member.profile.permissionLevel, 'restricted');
   assert.deepEqual(member.workspaces, ['C:/work/alpha']);
   assert.equal(member.workshop, 'C:/work/alpha');
 });
 
-test('dispatchMember：两个工作区都记下，特派委员无写根限制', async () => {
+test('dispatchMember：两个工作区都记下，默认受限档位只写中央区域', async () => {
   const alpha = await workspace('alpha');
   const beta = await workspace('beta');
   const member = normalizeMember({ id: 'm-test', kind: 'central', mcp: [] });
@@ -41,8 +42,9 @@ test('dispatchMember：两个工作区都记下，特派委员无写根限制', 
   assert.equal(member.kind, 'dispatched');
   assert.deepEqual(member.workspaces, [alpha, beta]);
   assert.equal(member.workshop, alpha);
-  assert.deepEqual(member.writeRoots, []);
-  assert.equal(member.writeRoot, '');
+  assert.deepEqual(member.writeRoots, ['C:/central']);
+  assert.equal(member.writeRoot, 'C:/central');
+  assert.equal(member.profile.permissionLevel, 'restricted');
   // 派工只换工作区，不改 cwd：和普通中央委员的默认 cwd 一致
   assert.equal(member.cwd, normalizeMember({ id: 'm-central-ref', kind: 'central' }).cwd);
 });

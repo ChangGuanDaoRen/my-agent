@@ -193,13 +193,13 @@ test('Prompt Composer：注入 Goal/Strategy/Plan 摘要与规划模式流程，
   fs.mkdirSync(path.join(root, 'data', 'rules', 'hosts'), { recursive: true });
   fs.writeFileSync(path.join(root, 'data', 'rules', 'global', '00-a.md'), '# 全局\n- 规则\n');
   fs.writeFileSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent.md'), '# Host\n- 规则\n');
-  const member = { id: 'm-1', sessions: [{ id: 's-p' }] };
+  const member = { id: 'm-1', kind: 'dispatched', profile: { permissionLevel: 'restricted' }, sessions: [{ id: 's-p' }] };
   const { text, meta } = await composeSystemPrompt({ member, memberDir, sessionId: 's-p', root, runtime: { tools: [], mcpServers: [] }, planMode: true });
   assert.match(text, /## 目标与规划/);
   assert.ok(text.includes(goal.id));
   assert.ok(text.includes(plan.id));
   assert.match(text, /Goal Discovery → Strategy → Plan/);
-  assert.match(text, /模型不能自己确认\/选策略\/批准/);
+  assert.match(text, /模型不能自行确认\/批准/);
   assert.match(text, /Plan 不等于 Workflow/);
   assert.ok(meta.goals.some((g) => g.id === goal.id));
 });

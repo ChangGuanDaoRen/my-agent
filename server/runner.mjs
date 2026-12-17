@@ -11,6 +11,8 @@ import { running, children } from './runtime.mjs';
 import { poke } from './events.mjs';
 import { createNarrator, takeNarration } from './narrate.mjs';
 import { safeChildEnv } from '../kernel/child-env.mjs';
+import { permissionLevelOf } from '../kernel/permissions.mjs';
+import { callElevatedTurn, stopElevatedTurn, readElevationDiscovery } from './elevation.mjs';
 
 const IDLE_MS = 30 * 60 * 1000; // 常驻进程空闲多久回收（不丢活：会话状态在盘上）
 // 单轮不再设时长上限（2026-12-13 用户令「不要加限制」）：原来 4 小时，跑久了会被硬砍。
@@ -46,8 +48,8 @@ function collectSteps(events) {
   let thinking = '';
   for (const event of events) {
     if (event.type === 'thinking' && typeof event.text === 'string') { thinking += event.text; continue; }
-    if (event.type === 'tool_call') steps.push({ kind: 'call', callId: event.callId, tool: event.tool, input: event.input });
-    else if (event.type === 'tool_result') steps.push({ kind: 'result', callId: event.callId, status: event.status, result: String(event.result ?? '') });
+    if (event.type === 'tool_call') steps.push({ kind: 'call', callId: event.callId, tool: event.tool, input: event.input, at: event.at ?? null });
+    else if (event.type === 'tool_result') steps.push({ kind: 'result', callId: event.callId, status: event.status, result: String(event.result ?? ''), ms: event.ms ?? null, bytes: event.bytes ?? null, at: event.at ?? null });
   }
   if (thinking.trim()) steps.unshift({ kind: 'thinking', text: thinking });
   return steps;
@@ -280,12 +282,95 @@ function ensureHost(member) {
   return spawnHost(member);
 }
 
+function elevatedMeta(finalEvent) {
+  return finalEvent ? {
+    usage: finalEvent.usage,
+    usageTotal: finalEvent.turnUsage,
+    durationMs: finalEvent.durationMs,
+    bootMs: undefined,
+    firstTokenMs: finalEvent.firstTokenMs,
+    mcpMs: finalEvent.mcpMs,
+  } : {};
+}
+
+async function streamTurnElevated(member, session, text, onEvent, emit, attachments, mode, researchStage, submissionId) {
+  const key = `${member.id}/${session.id}`;
+  const events = [];
+  let lastText = '';
+  const onWorkerEvent = (event) => {
+    if (event.type === 'text' && typeof event.text === 'string') lastText = event.text;
+    else events.push(event);
+    emit(event);
+  };
+  let error = null;
+  try {
+    await callElevatedTurn({
+      memberDir: memberDir(member.id),
+      payload: {
+        id: 'elevated',
+        sessionId: session.id,
+        text,
+        attachments,
+        mode: mode === 'plan' ? 'research_plan' : '',
+        researchStage: researchStage === 'planning' ? 'planning' : 'research',
+        submissionId,
+      },
+      onEvent: onWorkerEvent,
+    });
+  } catch (err) {
+    error = String(err?.message ?? err);
+  }
+  running.delete(key);
+  children.delete(key);
+  const finalEvent = events.find((event) => event.type === 'final');
+  const ok = !error && Boolean(finalEvent) && finalEvent.reason?.kind !== 'error' && finalEvent.reason?.kind !== 'stopped';
+  const answer = (finalEvent?.text || lastText || '').trim();
+  const finalError = error ?? (ok ? null : (finalEvent?.error ?? (finalEvent ? '失败' : '提升进程没有交回 final')));
+  return finishTurn(member, session, text, answer, finalError, collectSteps(events), emit, ok, attachments, elevatedMeta(finalEvent));
+}
+
+async function runTurnElevated(member, session, text, attachments, mode, researchStage, submissionId) {
+  const key = `${member.id}/${session.id}`;
+  const events = [];
+  let lastText = '';
+  let error = null;
+  try {
+    await callElevatedTurn({
+      memberDir: memberDir(member.id),
+      payload: {
+        id: 'elevated', sessionId: session.id, text, attachments,
+        mode: mode === 'plan' ? 'research_plan' : '',
+        researchStage: researchStage === 'planning' ? 'planning' : 'research',
+        submissionId,
+      },
+      onEvent: (event) => {
+        if (event.type === 'text' && typeof event.text === 'string') lastText = event.text;
+        else events.push(event);
+        poke('turn', { memberId: member.id, sessionId: session.id, event });
+      },
+    });
+  } catch (err) {
+    error = String(err?.message ?? err);
+  }
+  running.delete(key);
+  children.delete(key);
+  const finalEvent = events.find((event) => event.type === 'final');
+  const ok = !error && Boolean(finalEvent) && finalEvent.reason?.kind !== 'error' && finalEvent.reason?.kind !== 'stopped';
+  const answer = (finalEvent?.text || lastText || '').trim();
+  const finalError = error ?? (ok ? null : (finalEvent?.error ?? (finalEvent ? '失败' : '提升进程没有交回 final')));
+  return finishTurn(member, session, text, answer, finalError, collectSteps(events), () => {}, ok, attachments, elevatedMeta(finalEvent));
+}
+
 /* ---------------- 一次性进程（回退） ---------------- */
 
-function spawnOnce(member, session, text, mode = '') {
+function normalizeTurnMode(mode) {
+  return (mode === 'plan' || mode === 'research_plan') ? 'plan' : '';
+}
+
+function spawnOnce(member, session, text, mode = '', researchStage = 'research') {
   const cwd = prepareSession(member, session);
   const args = [path.join(CODE_ROOT, 'kernel', 'main.mjs'), '--json'];
-  if (mode === 'plan') args.push('--mode', 'plan');
+  if (normalizeTurnMode(mode) === 'plan') args.push('--mode', 'plan', '--research-stage', researchStage === 'planning' ? 'planning' : 'research');
   args.push(text);
   let child;
   try {
@@ -303,16 +388,20 @@ function spawnOnce(member, session, text, mode = '') {
 
 export function runTurn(member, session, text, options = {}) {
   const attachments = Array.isArray(options.attachments) ? options.attachments : [];
-  const mode = options.mode === 'plan' ? 'plan' : '';
+  const mode = normalizeTurnMode(options.mode);
+  const researchStage = options.researchStage === 'planning' ? 'planning' : 'research';
   const submissionId = normalizeSubmissionId(options.submissionId);
   const key = `${member.id}/${session.id}`;
   if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
   running.add(key);
   beginTurn(member, session, text, attachments, submissionId);
+  if (permissionLevelOf(member) === 'admin') {
+    return runTurnElevated(member, session, text, attachments, mode, researchStage, submissionId);
+  }
 
   let child;
   try {
-    child = spawnOnce(member, session, text, mode);
+    child = spawnOnce(member, session, text, mode, researchStage);
   } catch (error) {
     // 起不来也要收尾：否则这个会话会永久显示「正在跑」，面板再发消息全被拒。
     running.delete(key);
@@ -377,14 +466,14 @@ export function runTurn(member, session, text, options = {}) {
 
 /* ---------------- 带流的一轮 ---------------- */
 
-function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode = '') {
+function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode = '', researchStage = 'research') {
   const key = `${member.id}/${session.id}`;
   // 调用方（streamTurn 的回退路径）已经释放过 running，这里重新占上，
   // 否则面板会显示空闲，却还有一轮在跑。
   running.add(key);
   let child;
   try {
-    child = spawnOnce(member, session, text, mode);
+    child = spawnOnce(member, session, text, mode, researchStage);
   } catch (error) {
     // 回退路径也起不来：释放 running 并交回一轮失败（而不是抛出去让调用方悬着）
     running.delete(key);
@@ -458,7 +547,8 @@ function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode 
  */
 export function streamTurn(member, session, text, onEvent, options = {}) {
   const attachments = Array.isArray(options.attachments) ? options.attachments : [];
-  const mode = options.mode === 'plan' ? 'plan' : '';
+  const mode = normalizeTurnMode(options.mode);
+  const researchStage = options.researchStage === 'planning' ? 'planning' : 'research';
   const submissionId = normalizeSubmissionId(options.submissionId);
   const key = `${member.id}/${session.id}`;
   if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
@@ -472,7 +562,10 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
     // 同一条事件也推给全局总线：页面刷新后能重新接上正在跑的轮次。
     poke('turn', { memberId: member.id, sessionId: session.id, event });
   };
-  const narrator = createNarrator({ member, session, text, emit });
+  const narrator = member.narration === true ? createNarrator({ member, session, text, emit }) : { observe() {} };
+  if (permissionLevelOf(member) === 'admin') {
+    return streamTurnElevated(member, session, text, onEvent, emit, attachments, mode, researchStage, submissionId);
+  }
 
   let host;
   try {
@@ -481,7 +574,7 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
     // 常驻起不来（比如环境被改坏）：退回一次性进程，宁可慢一轮也不断服务。
     // 注意：running 已经加过，回退时必须释放，否则这个会话永久显示「正在跑」。
     running.delete(key);
-    return streamTurnOnce(member, session, text, onEvent, emit, attachments, mode);
+    return streamTurnOnce(member, session, text, onEvent, emit, attachments, mode, researchStage);
   }
 
   if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
@@ -543,7 +636,7 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
     waiter.sessionId = session.id;
     host.pending.set(id, waiter);
     try {
-      host.child.stdin.write(`${JSON.stringify({ id, sessionId: session.id, text, attachments, ...(mode ? { mode } : {}) })}\n`);
+      host.child.stdin.write(`${JSON.stringify({ id, sessionId: session.id, text, attachments, ...(mode ? { mode, researchStage } : {}) })}\n`);
     } catch (error) {
       // 写不进去（EPIPE / 流已销毁）说明这个常驻进程已经不可用了：
       //   - 立刻判死并从 hosts 里摘掉，否则下一次请求还会复用它，继续失败；
@@ -553,13 +646,21 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
       clearTimeout(waiter.timer);
       running.delete(key);
       invalidateHost(member.id, host, error?.code ?? error?.message ?? error);
-      resolve(streamTurnOnce(member, session, text, onEvent, emit, attachments, mode));
+      resolve(streamTurnOnce(member, session, text, onEvent, emit, attachments, mode, researchStage));
     }
   });
 }
 
 // 只给测试用：把三张表暴露出来，好在不启动真内核的情况下断言「停谁、状态怎么报」。
 // 生产代码不读取它，也不会写它；正常运行时它与 hosts/children/running 是同一份对象。
+export function resetMemberHost(memberId) {
+  const host = hosts.get(memberId);
+  if (!host) return false;
+  hosts.delete(memberId);
+  try { host.child.kill(); } catch { /* 已退 */ }
+  return true;
+}
+
 export const _testState = { hosts, children, running };
 
 /** 这个会话此刻有没有一轮在跑（面板据此决定消息是追加还是直接发）。 */
@@ -587,6 +688,11 @@ export function stopSession(memberId, sessionId, options = {}) {
   //   requested：停止请求是否真的送到了目标（stdin 写失败就是 false）
   //   confirmed：是否已确认停下（默认不等待，confirmMs>0 时会有界等一小会儿）
   // 兼容性：stopped=true 仍然表示「我们这边已经把该做的做了」，老调用方不用改。
+  const disc = readElevationDiscovery(memberDir(memberId));
+  if (disc?.alive && running.has(`${memberId}/${sessionId}`)) {
+    stopElevatedTurn(memberDir(memberId), sessionId).catch(() => {});
+    return { stopped: true, state: 'requested', requested: true, confirmed: false };
+  }
   const host = hosts.get(memberId);
   const pendingSessionIds = host && host.pending.size > 0
     ? [...host.pending.values()].map((waiter) => waiter.sessionId)
