@@ -885,7 +885,7 @@ export async function handleApi(req, res, url) {
           if (req.method === 'POST' && !goalId) {
             const body = await readBody(req);
             const { sessionId, ...input } = body;
-            sendJson(res, 200, { goal: createGoal({ memberDir: memberDir(member.id), sessionId: String(sessionId ?? ''), input }) });
+            sendJson(res, 200, { goal: await createGoal({ memberDir: memberDir(member.id), sessionId: String(sessionId ?? ''), input }) });
             return true;
           }
           if (req.method === 'GET' && goalId && parts.length === 5) {
@@ -898,12 +898,12 @@ export async function handleApi(req, res, url) {
             if (expectedRevision === undefined || expectedRevision === null || expectedRevision === '') {
               throw new Error('GOAL_EXPECTED_REVISION_REQUIRED:确认 Goal 需要携带用户当时看到的 Goal Revision');
             }
-            sendJson(res, 200, { goal: confirmGoal({ memberDir: memberDir(member.id), goalId, by: 'user', note: body.note ?? '', expectedRevision }) });
+            sendJson(res, 200, { goal: await confirmGoal({ memberDir: memberDir(member.id), goalId, by: 'user', note: body.note ?? '', expectedRevision }) });
             return true;
           }
           if (req.method === 'POST' && goalId && parts[5] === 'restore' && parts.length === 6) {
             const body = await readBody(req);
-            sendJson(res, 200, { goal: restoreGoalRevision({ memberDir: memberDir(member.id), goalId, revision: body.revision, reason: body.reason ?? '' }) });
+            sendJson(res, 200, { goal: await restoreGoalRevision({ memberDir: memberDir(member.id), goalId, revision: body.revision, reason: body.reason ?? '' }) });
             return true;
           }
           if (req.method === 'POST' && goalId && parts[5] === 'strategies' && parts[7] === 'select' && parts.length === 8) {
@@ -912,7 +912,7 @@ export async function handleApi(req, res, url) {
             if (expectedRevision === undefined || expectedRevision === null || expectedRevision === '') {
               throw new Error('GOAL_EXPECTED_REVISION_REQUIRED:选择 Strategy 需要携带用户当时看到的 Goal Revision');
             }
-            sendJson(res, 200, { goal: selectStrategy({ memberDir: memberDir(member.id), goalId, strategyId: parts[6], by: 'user', expectedRevision }) });
+            sendJson(res, 200, { goal: await selectStrategy({ memberDir: memberDir(member.id), goalId, strategyId: parts[6], by: 'user', expectedRevision }) });
             return true;
           }
           if (goalId && parts[5] === 'plans' && parts[6] && parts.length === 8 && req.method === 'POST') {
@@ -928,22 +928,22 @@ export async function handleApi(req, res, url) {
               if (expectedPlanRevision === undefined || expectedPlanRevision === null || expectedPlanRevision === '') {
                 throw new Error('PLAN_EXPECTED_REVISION_REQUIRED:批准 Plan 需要携带用户当时看到的 Plan Revision');
               }
-              sendJson(res, 200, approvePlan({
+              sendJson(res, 200, await approvePlan({
                 memberDir: memberDir(member.id), goalId, planId, by: 'user', note: body.note ?? '',
                 expectedRevision, expectedPlanRevision,
               }));
               return true;
             }
             if (action === 'reject') {
-              sendJson(res, 200, rejectPlan({ memberDir: memberDir(member.id), goalId, planId, by: 'user', reason: body.reason ?? '' }));
+              sendJson(res, 200, await rejectPlan({ memberDir: memberDir(member.id), goalId, planId, by: 'user', reason: body.reason ?? '' }));
               return true;
             }
             if (action === 'checkpoint') {
-              sendJson(res, 200, recordCheckpoint({ memberDir: memberDir(member.id), goalId, planId, note: body.note ?? '', status: body.status ?? '', resultSummary: body.resultSummary ?? '', execution: body.execution ?? null }));
+              sendJson(res, 200, await recordCheckpoint({ memberDir: memberDir(member.id), goalId, planId, note: body.note ?? '', status: body.status ?? '', resultSummary: body.resultSummary ?? '', execution: body.execution ?? null }));
               return true;
             }
             if (action === 'restore') {
-              sendJson(res, 200, restorePlanRevision({ memberDir: memberDir(member.id), goalId, planId, revision: body.revision, reason: body.reason ?? '' }));
+              sendJson(res, 200, await restorePlanRevision({ memberDir: memberDir(member.id), goalId, planId, revision: body.revision, reason: body.reason ?? '' }));
               return true;
             }
           }
@@ -1272,16 +1272,16 @@ export async function handleApi(req, res, url) {
             const branchId = body.branchId ? String(body.branchId) : contextLineId;
             let result;
             if (action === 'restore') {
-              result = restoreBlock({ memberDir: dir, sessionId: session.id, blockId: String(body.blockId ?? ''), branchId });
+              result = await restoreBlock({ memberDir: dir, sessionId: session.id, blockId: String(body.blockId ?? ''), branchId });
               if (result.ok) appendEvent(dir, session.id, { type: 'context/restored', blockId: result.block.blockId, restored: result.restored, branchId: result.block.branchId ?? 'main' });
             } else if (action === 'undo') {
-              result = undoLast({ memberDir: dir, sessionId: session.id, branchId });
+              result = await undoLast({ memberDir: dir, sessionId: session.id, branchId });
               if (result.ok) appendEvent(dir, session.id, { type: 'context/undone', undoneAction: result.undoneAction ?? null, undoneBlockId: result.undoneBlockId ?? null, branchId: result.branchId ?? 'main' });
             } else if (action === 'pin') {
-              result = pinMessage({ memberDir: dir, sessionId: session.id, messageId: String(body.messageId ?? ''), branchId });
+              result = await pinMessage({ memberDir: dir, sessionId: session.id, messageId: String(body.messageId ?? ''), branchId });
               if (result.ok) appendEvent(dir, session.id, { type: 'context/pinned', messageId: String(body.messageId ?? ''), branchId: result.branchId ?? 'main' });
             } else {
-              result = unpinMessage({ memberDir: dir, sessionId: session.id, messageId: String(body.messageId ?? ''), branchId });
+              result = await unpinMessage({ memberDir: dir, sessionId: session.id, messageId: String(body.messageId ?? ''), branchId });
               if (result.ok) appendEvent(dir, session.id, { type: 'context/unpinned', messageId: String(body.messageId ?? ''), branchId: result.branchId ?? 'main' });
             }
             result.ok = result.ok !== false;
@@ -1444,11 +1444,11 @@ export async function handleApi(req, res, url) {
           }
           return '';
         };
-        const afterLineChange = (lineId, parentLineId = 'main', forkIndex = null) => {
+        const afterLineChange = async (lineId, parentLineId = 'main', forkIndex = null) => {
           try {
-            ensureContextBranch({ memberDir: dir, sessionId: session.id, lineId, parentLineId, forkIndex });
+            await ensureContextBranch({ memberDir: dir, sessionId: session.id, lineId, parentLineId, forkIndex });
             const active = loadActiveLine(dir, session.id, { lineId });
-            reconcileContextForLine({ memberDir: dir, sessionId: session.id, lineId, messages: active.messages });
+            await reconcileContextForLine({ memberDir: dir, sessionId: session.id, lineId, messages: active.messages });
           } catch { /* 上下文对齐失败不影响会话操作 */ }
         };
         const indexOfId = (mid) => Number(String(mid).replace(/^m-/, '')) - 1;
@@ -1456,16 +1456,16 @@ export async function handleApi(req, res, url) {
           if (action === 'truncate') {
             const fromMessageId = resolveTarget();
             if (!fromMessageId) { sendJson(res, 400, { error: '缺少要截断到的消息（fromMessageId 或 transcriptIndex）' }); return true; }
-            const result = truncateLine({ memberDir: dir, sessionId: session.id, fromMessageId, reason: String(body.reason ?? 'truncate') });
+            const result = await truncateLine({ memberDir: dir, sessionId: session.id, fromMessageId, reason: String(body.reason ?? 'truncate') });
             const view = truncateTranscriptView(member.id, session.id, indexOfId(fromMessageId));
-            afterLineChange(result.lineId);
+            await afterLineChange(result.lineId);
             sendJson(res, 200, { ok: true, lineId: result.lineId, fromMessageId, removedActive: result.removedActive, remainingActive: result.remainingActive, transcript: view });
             return true;
           }
           if (action === 'delete-last-turn') {
-            const result = deleteLastTurn({ memberDir: dir, sessionId: session.id });
+            const result = await deleteLastTurn({ memberDir: dir, sessionId: session.id });
             const view = truncateTranscriptView(member.id, session.id, indexOfId(result.removedUserMessageId));
-            afterLineChange(result.lineId);
+            await afterLineChange(result.lineId);
             sendJson(res, 200, { ok: true, lineId: result.lineId, removedMessageId: result.removedUserMessageId, transcript: view });
             return true;
           }
@@ -1483,30 +1483,30 @@ export async function handleApi(req, res, url) {
             const source = transcript.find((entry) => entry?.role === 'user' && entry.messageId === target._mid) ?? null;
             const text = typeof target.content === 'string' ? target.content : String(source?.text ?? '');
             const attachments = Array.isArray(source?.attachments) ? source.attachments : [];
-            const result = truncateLine({ memberDir: dir, sessionId: session.id, fromMessageId: target._mid, reason: 'regenerate' });
+            const result = await truncateLine({ memberDir: dir, sessionId: session.id, fromMessageId: target._mid, reason: 'regenerate' });
             const view = truncateTranscriptView(member.id, session.id, indexOfId(target._mid));
-            afterLineChange(result.lineId);
+            await afterLineChange(result.lineId);
             sendJson(res, 200, { ok: true, lineId: result.lineId, text, attachments, fromMessageId: target._mid, transcript: view });
             return true;
           }
           if (action === 'branch') {
             const fromMessageId = resolveTarget();
             if (!fromMessageId) { sendJson(res, 400, { error: '缺少分支起点消息（fromMessageId 或 transcriptIndex）' }); return true; }
-            const result = createBranch({ memberDir: dir, sessionId: session.id, fromMessageId, title: String(body.title ?? '') });
-            afterLineChange(result.lineId, result.parentLineId, result.forkIndex);
+            const result = await createBranch({ memberDir: dir, sessionId: session.id, fromMessageId, title: String(body.title ?? '') });
+            await afterLineChange(result.lineId, result.parentLineId, result.forkIndex);
             sendJson(res, 200, { ok: true, lineId: result.lineId, parentLineId: result.parentLineId, forkMessageId: result.forkMessageId, forkIndex: result.forkIndex, activeLineId: result.lineId });
             return true;
           }
           if (action === 'switch') {
-            const result = switchLine({ memberDir: dir, sessionId: session.id, lineId: String(body.lineId ?? '') });
+            const result = await switchLine({ memberDir: dir, sessionId: session.id, lineId: String(body.lineId ?? '') });
             const line = loadConversation(dir, session.id).lines[result.lineId];
-            afterLineChange(result.lineId, line?.parentLineId ?? 'main', line?.forkIndex ?? null);
+            await afterLineChange(result.lineId, line?.parentLineId ?? 'main', line?.forkIndex ?? null);
             sendJson(res, 200, { ok: true, lineId: result.lineId });
             return true;
           }
           if (action === 'delete-line') {
-            const result = deleteLine({ memberDir: dir, sessionId: session.id, lineId: String(body.lineId ?? '') });
-            afterLineChange(result.activeLineId);
+            const result = await deleteLine({ memberDir: dir, sessionId: session.id, lineId: String(body.lineId ?? '') });
+            await afterLineChange(result.activeLineId);
             sendJson(res, 200, { ok: true, lineId: result.lineId, activeLineId: result.activeLineId });
             return true;
           }

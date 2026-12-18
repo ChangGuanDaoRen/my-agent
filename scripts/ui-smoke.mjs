@@ -96,8 +96,8 @@ try {
   if (!shellData.queueRow || !shellData.input) failed = true;
   console.log(`${!shellData.topLive ? '通过' : '失败'}  顶部常驻三行区已移除（P1-4）`);
   if (shellData.topLive) failed = true;
-  const leftovers = JSON.parse(await memberPage.evaluate(`(() => { const think = document.querySelector('.think'); const preview = think?.querySelector('.think-preview'); const pstyle = preview ? getComputedStyle(preview) : null; return JSON.stringify({ metaButtons: document.querySelectorAll('#transcript .a-meta .a-copy').length, thinkArg: document.querySelectorAll('.think > summary .arg').length, thinkOpen: think ? think.open : null, previewHeight: preview ? preview.getBoundingClientRect().height : -1, previewLine: pstyle ? parseFloat(pstyle.lineHeight) : 0, clamp: pstyle?.webkitLineClamp ?? '' }); })()`));
-  console.log(`${leftovers.metaButtons === 0 ? '通过' : '失败'}  消息底部不再有复制/路径/重跑按钮（${leftovers.metaButtons}）`);
+  const leftovers = JSON.parse(await memberPage.evaluate(`(() => { const think = document.querySelector('.think'); const preview = think?.querySelector('.think-preview'); const pstyle = preview ? getComputedStyle(preview) : null; return JSON.stringify({ metaButtons: [...document.querySelectorAll('#transcript .a-meta .a-copy')].filter((b) => /复制路径|重跑/.test(b.textContent ?? '')).length, editButtons: [...document.querySelectorAll('#transcript .u-actions .a-copy')].filter((b) => /编辑重发/.test(b.textContent ?? '')).length, thinkArg: document.querySelectorAll('.think > summary .arg').length, thinkOpen: think ? think.open : null, previewHeight: preview ? preview.getBoundingClientRect().height : -1, previewLine: pstyle ? parseFloat(pstyle.lineHeight) : 0, clamp: pstyle?.webkitLineClamp ?? '' }); })()`));
+  console.log(`${leftovers.metaButtons === 0 ? '通过' : '失败'}  消息底部不再有旧的「复制路径/重跑」按钮（${leftovers.metaButtons}；编辑重发入口 ${leftovers.editButtons} 个）`);
   if (leftovers.metaButtons !== 0) failed = true;
   // 思考标题现在带「N 字」，默认收起；折叠时只露三行预览（P1-6）
   console.log(`${leftovers.thinkArg >= 1 ? '通过' : '失败'}  思考标题带字数（${leftovers.thinkArg} 处）`);

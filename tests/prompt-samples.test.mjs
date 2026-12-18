@@ -110,7 +110,7 @@ test('样本：多个 Skills、MCP 断开、Memory 注入、Handoff、Goal', asy
   assert.equal(withMemory.meta.memoryPrefetched, true);
 
   await writeHandoff(memberDir, 's-hand', { goal: '完成迁移', next: ['跑测试'] });
-  const goal = createGoal({ memberDir, sessionId: 's-hand', input: { title: '样本目标', desiredOutcome: '可验收' } });
+  const goal = await createGoal({ memberDir, sessionId: 's-hand', input: { title: '样本目标', desiredOutcome: '可验收' } });
   const withHandoff = await composeSystemPrompt({
     member, memberDir, sessionId: 's-hand', root, runtime: runtime(), text: '继续',
     memory: null,

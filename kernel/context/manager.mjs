@@ -66,7 +66,7 @@ function strictIndexOfId(messages, messageId) {
  * 块引用的起止消息都还在活动消息里且连续 → 更新 fromIndex/toIndex；
  * 否则标记 invalidated 并取消折叠（保留块与原文，可审计，不再影响活动上下文）。
  */
-export function reconcileContextForLine({ memberDir, sessionId, lineId = 'main', messages = null } = {}) {
+export async function reconcileContextForLine({ memberDir, sessionId, lineId = 'main', messages = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
     const list = Array.isArray(messages) ? withMessageIds(messages) : loadCanonicalMessages(memberDir, sessionId);
@@ -625,7 +625,7 @@ export async function compactNow({
   let saved = null;
   let activeTokensAfter = null;
   try {
-    const result = mutateContextState(memberDir, sessionId, (fresh) => {
+    const result = await mutateContextState(memberDir, sessionId, (fresh) => {
       // 锁内复核：别的进程可能刚改过状态（并发生成块 / 恢复 / pin）
       for (const existing of foldedBlocks(fresh, messages.length, branchId)) {
         if (!(end < existing.fromIndex || start > existing.toIndex)) {
@@ -718,7 +718,7 @@ export async function compactRange({ memberDir, sessionId, range = {}, llm, emit
 /* ---------------- 恢复 / 回滚 / 保护 ---------------- */
 
 /** 恢复指定压缩块到活动上下文：把块标为未折叠，原文重新进入后续模型请求。 */
-export function restoreBlock({ memberDir, sessionId, blockId, branchId = null } = {}) {
+export async function restoreBlock({ memberDir, sessionId, blockId, branchId = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
     const block = state.blocks.find((item) => item.blockId === blockId);
@@ -752,7 +752,7 @@ export function restoreBlock({ memberDir, sessionId, blockId, branchId = null } 
 }
 
 /** 撤销当前分支上一次压缩/恢复：按该分支的版本快照把折叠状态回退到上一步（原文从不丢失；不影响其他分支）。 */
-export function undoLast({ memberDir, sessionId, branchId = null } = {}) {
+export async function undoLast({ memberDir, sessionId, branchId = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
     const effectiveBranch = branchId ? normalizeBranchId(branchId) : (state.branchId ?? 'main');
@@ -801,7 +801,7 @@ export function undoLast({ memberDir, sessionId, branchId = null } = {}) {
   });
 }
 
-export function pinMessage({ memberDir, sessionId, messageId, branchId = null } = {}) {
+export async function pinMessage({ memberDir, sessionId, messageId, branchId = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const messages = loadCanonicalMessages(memberDir, sessionId);
     const index = indexOfMessageId(messages, messageId);
@@ -818,7 +818,7 @@ export function pinMessage({ memberDir, sessionId, messageId, branchId = null } 
   });
 }
 
-export function unpinMessage({ memberDir, sessionId, messageId, branchId = null } = {}) {
+export async function unpinMessage({ memberDir, sessionId, messageId, branchId = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
     const effectiveBranch = branchId ? normalizeBranchId(branchId) : (state.branchId ?? 'main');
@@ -833,7 +833,7 @@ export function unpinMessage({ memberDir, sessionId, messageId, branchId = null 
 }
 
 /** 会话行切换/新建后同步 Context State 的当前分支（branchId 与 lineId 对齐；新分支按 forkIndex 继承父块）。 */
-export function ensureContextBranch({ memberDir, sessionId, lineId = 'main', parentLineId = 'main', forkIndex = null } = {}) {
+export async function ensureContextBranch({ memberDir, sessionId, lineId = 'main', parentLineId = 'main', forkIndex = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
     const target = normalizeBranchId(lineId);
@@ -969,6 +969,8 @@ export function inspectContext({ memberDir, sessionId, llm = {}, branchId = null
       triggerTokens: budget.triggerTokens,
       keepTokens: budget.keepTokens,
     },
+    // Context State 文件损坏/读不出时不为空串：readContextState 带回 corrupt 标记，这里透出去给界面提示。
+    corrupt: state.corrupt ?? null,
     updatedAt: state.updatedAt ?? null,
   };
 }
@@ -1026,11 +1028,12 @@ export async function prepareActiveContext({ memberDir, sessionId, llm = {}, emi
     messages = withMessageIds(activeMessages);
     const preState = readContextState(memberDir, sessionId);
     const preBranch = branchId ? normalizeBranchId(branchId) : (preState.branchId ?? 'main');
-    reconcileContextForLine({ memberDir, sessionId, lineId: preBranch, messages });
+    await reconcileContextForLine({ memberDir, sessionId, lineId: preBranch, messages });
   } else {
     messages = loadCanonicalMessages(memberDir, sessionId);
   }
   let state = readContextState(memberDir, sessionId);
+  if (state.corrupt) emit?.({ type: 'status', phase: 'context_corrupt', corrupt: state.corrupt });
   const effectiveBranch = branchId ? normalizeBranchId(branchId) : (state.branchId ?? 'main');
   let projection = projectMessages(messages, state, effectiveBranch);
   const info = { compacted: false, blockId: null, reason: '', activeTokens: estimateMessagesTokens(projection), branchId: effectiveBranch };

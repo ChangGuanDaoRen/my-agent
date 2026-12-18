@@ -1330,11 +1330,12 @@ function paintContextModal() {
     box.append(timeline);
   }
 
-  // 工具输出治理总览（分类与保留策略；不改历史）
-  if (inspect.toolOutputs?.length) {
+  // 工具输出治理总览（分类与保留策略；不改历史）。没有工具结果也显示一行，说明「暂无工具输出」。
+  if (Array.isArray(inspect.toolOutputs)) {
     const tools = el('details', 'ctx-tools');
     tools.append(el('summary', '', `工具输出治理（${inspect.toolOutputs.length} 条）`));
     const list = el('div', 'ctx-tool-list');
+    if (inspect.toolOutputs.length === 0) list.append(el('div', 'ctx-tool-row', '暂无工具输出（活动上下文里没有工具结果）'));
     for (const item of inspect.toolOutputs.slice(-10).reverse()) {
       list.append(el('div', 'ctx-tool-row', `${item.id} · ${item.category} · ${item.strategy} · ${fmtBytes(item.bytes)} · ${item.recoverable ? '可恢复原文' : '仅摘要'}`));
     }

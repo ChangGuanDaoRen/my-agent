@@ -52,7 +52,7 @@ function lockIsStale(lock, nowMs = Date.now()) {
   return nowMs - mtimeMs > GOAL_LOCK_STALE_MS;
 }
 
-function withGoalLock(memberDir, goalId, fn, { timeoutMs = 3000 } = {}) {
+async function withGoalLock(memberDir, goalId, fn, { timeoutMs = 3000 } = {}) {
   const dir = goalsDir(memberDir);
   fs.mkdirSync(dir, { recursive: true });
   const lock = `${goalFile(memberDir, goalId)}.lock`;
@@ -72,11 +72,11 @@ function withGoalLock(memberDir, goalId, fn, { timeoutMs = 3000 } = {}) {
       if (Date.now() - started > timeoutMs) {
         throw new Error(`GOAL_LOCK_TIMEOUT:${goalId}（如确认无进程在写，可人工检查并删除 ${lock}）`);
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+      await new Promise((resolve) => { const timer = setTimeout(resolve, 40); timer.unref?.(); });
     }
   }
   try {
-    return fn();
+    return await fn();
   } finally {
     try { if (fd !== null) fs.closeSync(fd); } catch { /* ignore */ }
     try { fs.rmSync(lock, { force: true }); } catch { /* ignore */ }
@@ -272,7 +272,7 @@ function assertExpectedRevision(goal, expectedRevision, label = 'GOAL') {
   }
 }
 
-export function createGoal({ memberDir, sessionId = '', input = {} } = {}) {
+export async function createGoal({ memberDir, sessionId = '', input = {} } = {}) {
   const now = nowIso();
   const patch = sanitizePatch(input);
   if (!patch.title) throw new Error('GOAL_TITLE_REQUIRED');
@@ -331,7 +331,7 @@ export function listGoals(memberDir, { sessionId = '', includeAllSessions = fals
   return out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
 }
 
-function mutateGoal(memberDir, goalId, fn) {
+async function mutateGoal(memberDir, goalId, fn) {
   return withGoalLock(memberDir, goalId, () => {
     const goal = readGoalRaw(memberDir, goalId);
     const result = fn(goal);
@@ -340,7 +340,7 @@ function mutateGoal(memberDir, goalId, fn) {
   });
 }
 
-export function updateGoal({ memberDir, goalId, patch = {}, reason = '' } = {}) {
+export async function updateGoal({ memberDir, goalId, patch = {}, reason = '' } = {}) {
   return mutateGoal(memberDir, goalId, (goal) => {
     const changes = sanitizePatch(patch);
     const keys = Object.keys(changes);
@@ -361,7 +361,7 @@ export function updateGoal({ memberDir, goalId, patch = {}, reason = '' } = {}) 
   });
 }
 
-export function askGoalQuestion({ memberDir, goalId, question, why = '', options = [] } = {}) {
+export async function askGoalQuestion({ memberDir, goalId, question, why = '', options = [] } = {}) {
   const text = String(question ?? '').trim();
   if (text === '') throw new Error('GOAL_QUESTION_EMPTY');
   return mutateGoal(memberDir, goalId, (goal) => {
@@ -387,7 +387,7 @@ export function askGoalQuestion({ memberDir, goalId, question, why = '', options
   });
 }
 
-export function answerGoalQuestion({ memberDir, goalId, questionId = '', answer } = {}) {
+export async function answerGoalQuestion({ memberDir, goalId, questionId = '', answer } = {}) {
   const text = String(answer ?? '').trim();
   if (text === '') throw new Error('GOAL_ANSWER_EMPTY');
   return mutateGoal(memberDir, goalId, (goal) => {
@@ -407,7 +407,7 @@ export function answerGoalQuestion({ memberDir, goalId, questionId = '', answer 
 }
 
 /** 可信用户入口：确认目标（不等于选策略，也不等于批准执行）。 */
-export function confirmGoal({ memberDir, goalId, by = 'user', note = '', expectedRevision } = {}) {
+export async function confirmGoal({ memberDir, goalId, by = 'user', note = '', expectedRevision } = {}) {
   return mutateGoal(memberDir, goalId, (goal) => {
     assertExpectedRevision(goal, expectedRevision, 'GOAL');
     if (openQuestionOf(goal)) throw new Error('GOAL_HAS_OPEN_QUESTION:还有未回答的澄清问题，不能确认目标');
@@ -424,7 +424,7 @@ export function confirmGoal({ memberDir, goalId, by = 'user', note = '', expecte
   });
 }
 
-export function proposeStrategy({ memberDir, goalId, strategy = {} } = {}) {
+export async function proposeStrategy({ memberDir, goalId, strategy = {} } = {}) {
   const title = String(strategy.title ?? '').trim();
   const summary = String(strategy.summary ?? '').trim();
   if (title === '') throw new Error('STRATEGY_TITLE_REQUIRED');
@@ -451,7 +451,7 @@ export function proposeStrategy({ memberDir, goalId, strategy = {} } = {}) {
 }
 
 /** 可信用户入口：选定实现路径。 */
-export function selectStrategy({ memberDir, goalId, strategyId, by = 'user', expectedRevision } = {}) {
+export async function selectStrategy({ memberDir, goalId, strategyId, by = 'user', expectedRevision } = {}) {
   const id = String(strategyId ?? '').trim();
   if (!id) throw new Error('STRATEGY_ID_REQUIRED');
   return mutateGoal(memberDir, goalId, (goal) => {
@@ -525,7 +525,7 @@ function validatePlanPatch(plan, patch = {}) {
   return out;
 }
 
-export function createPlan({ memberDir, goalId, plan = {} } = {}) {
+export async function createPlan({ memberDir, goalId, plan = {} } = {}) {
   return mutateGoal(memberDir, goalId, (goal) => {
     if (openQuestionOf(goal)) throw new Error('GOAL_HAS_OPEN_QUESTION:还有未回答的澄清问题，先澄清目标');
     if (!goal.goalConfirmed) throw new Error('GOAL_NOT_CONFIRMED:先让用户确认目标');
@@ -563,7 +563,7 @@ export function createPlan({ memberDir, goalId, plan = {} } = {}) {
   });
 }
 
-export function revisePlan({ memberDir, goalId, planId, patch = {}, reason = '' } = {}) {
+export async function revisePlan({ memberDir, goalId, planId, patch = {}, reason = '' } = {}) {
   return mutateGoal(memberDir, goalId, (goal) => {
     if (openQuestionOf(goal)) throw new Error('GOAL_HAS_OPEN_QUESTION:还有未回答的澄清问题');
     if (!goal.goalConfirmed) throw new Error('GOAL_NOT_CONFIRMED:目标未确认，不能修订计划');
@@ -593,7 +593,7 @@ export function revisePlan({ memberDir, goalId, planId, patch = {}, reason = '' 
 }
 
 /** 可信用户入口：批准具体计划执行（绑定 goalRevision + strategyId + planRevision，不授予工具/资源权限）。 */
-export function approvePlan({ memberDir, goalId, planId, by = 'user', note = '', expectedRevision, expectedGoalRevision, expectedPlanRevision } = {}) {
+export async function approvePlan({ memberDir, goalId, planId, by = 'user', note = '', expectedRevision, expectedGoalRevision, expectedPlanRevision } = {}) {
   return mutateGoal(memberDir, goalId, (goal) => {
     const wantGoalRevision = expectedGoalRevision ?? expectedRevision;
     assertExpectedRevision(goal, wantGoalRevision, 'GOAL');
@@ -630,7 +630,7 @@ export function approvePlan({ memberDir, goalId, planId, by = 'user', note = '',
   });
 }
 
-export function rejectPlan({ memberDir, goalId, planId, by = 'user', reason = '' } = {}) {
+export async function rejectPlan({ memberDir, goalId, planId, by = 'user', reason = '' } = {}) {
   return mutateGoal(memberDir, goalId, (goal) => {
     const plan = goal.plans.find((item) => item.id === planId);
     if (!plan) throw new Error(`PLAN_NOT_FOUND:${planId}`);
@@ -659,7 +659,7 @@ export function isPlanApproved(goal, plan) {
   );
 }
 
-export function recordCheckpoint({ memberDir, goalId, planId, note = '', status = '', resultSummary = '', execution = null } = {}) {
+export async function recordCheckpoint({ memberDir, goalId, planId, note = '', status = '', resultSummary = '', execution = null } = {}) {
   if (status && !EXECUTION_STATUSES.includes(status)) throw new Error(`CHECKPOINT_BAD_STATUS:${status}`);
   return mutateGoal(memberDir, goalId, (goal) => {
     const plan = goal.plans.find((item) => item.id === planId);
@@ -691,7 +691,7 @@ export function recordCheckpoint({ memberDir, goalId, planId, note = '', status 
   });
 }
 
-export function restoreGoalRevision({ memberDir, goalId, revision, reason = '' } = {}) {
+export async function restoreGoalRevision({ memberDir, goalId, revision, reason = '' } = {}) {
   const rev = Number(revision);
   return mutateGoal(memberDir, goalId, (goal) => {
     const entry = goal.revisions.find((item) => item.revision === rev && item.snapshot);
@@ -718,7 +718,7 @@ export function restoreGoalRevision({ memberDir, goalId, revision, reason = '' }
   });
 }
 
-export function restorePlanRevision({ memberDir, goalId, planId, revision, reason = '' } = {}) {
+export async function restorePlanRevision({ memberDir, goalId, planId, revision, reason = '' } = {}) {
   const rev = Number(revision);
   return mutateGoal(memberDir, goalId, (goal) => {
     if (!goal.goalConfirmed || !goal.selectedStrategyId) throw new Error('STRATEGY_NOT_SELECTED:需要先确认目标与策略');

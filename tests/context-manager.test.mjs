@@ -260,7 +260,7 @@ test('区间归一化：不会切断工具调用配对；保护区间的压缩�
     assertToolPairs(messages.slice(extended.startIndex, extended.endIndex + 1), '归一化后的区间');
 
     // pin 一条后，包含它的区间被拒
-    pinMessage({ memberDir: dir, sessionId: 's-range', messageId: 'm-2' });
+    await pinMessage({ memberDir: dir, sessionId: 's-range', messageId: 'm-2' });
     const blocked = await compactNow({
       memberDir: dir, sessionId: 's-range', llm: model.llm,
       options: { fromId: 'm-1', toId: 'm-6' },
@@ -299,7 +299,7 @@ test('保护消息（pin）：自动压缩避开保护消息，unpin 后可包�
   writeHistory(dir, 's-pin', 12);
   const model = await fakeSummaryModel();
   try {
-    pinMessage({ memberDir: dir, sessionId: 's-pin', messageId: 'm-4' });
+    await pinMessage({ memberDir: dir, sessionId: 's-pin', messageId: 'm-4' });
     const first = await prepareActiveContext({ memberDir: dir, sessionId: 's-pin', llm: model.llm });
     assert.equal(first.info.compacted, true);
     const state = readContextState(dir, 's-pin');
@@ -308,7 +308,7 @@ test('保护消息（pin）：自动压缩避开保护消息，unpin 后可包�
     }
     // 被 pin 的消息仍在投影中可见
     assert.ok(first.messages.some((message) => typeof message.content === 'string' && message.content.includes('问题 1：')));
-    unpinMessage({ memberDir: dir, sessionId: 's-pin', messageId: 'm-4' });
+    await unpinMessage({ memberDir: dir, sessionId: 's-pin', messageId: 'm-4' });
     assert.deepEqual(readContextState(dir, 's-pin').pins, []);
   } finally {
     await model.close();
@@ -332,7 +332,7 @@ test('恢复块（重新进入活动上下文）与撤销上一次压缩：原�
     assert.equal(projectMessages(loadCanonicalMessages(dir, 's-restore'), readContextState(dir, 's-restore')).length, beforeCount);
 
     // 恢复到活动上下文：块标为未折叠，原文重新进入投影
-    const restored = restoreBlock({ memberDir: dir, sessionId: 's-restore', blockId });
+    const restored = await restoreBlock({ memberDir: dir, sessionId: 's-restore', blockId });
     assert.equal(restored.ok, true);
     assert.equal(restored.restored, true);
     const afterRestore = projectMessages(loadCanonicalMessages(dir, 's-restore'), readContextState(dir, 's-restore'));
@@ -340,7 +340,7 @@ test('恢复块（重新进入活动上下文）与撤销上一次压缩：原�
     assert.notEqual(afterRestore[0].content, auto.messages[0].content);
 
     // 撤销上一次恢复：回到压缩后的状态（版本历史可查）
-    const undone = undoLast({ memberDir: dir, sessionId: 's-restore' });
+    const undone = await undoLast({ memberDir: dir, sessionId: 's-restore' });
     assert.equal(undone.ok, true);
     assert.equal(undone.undoneAction, 'restore');
     const afterUndo = projectMessages(loadCanonicalMessages(dir, 's-restore'), readContextState(dir, 's-restore'));
@@ -348,7 +348,7 @@ test('恢复块（重新进入活动上下文）与撤销上一次压缩：原�
     assert.match(afterUndo[0].content, /之前对话的摘要/);
 
     // 再撤销一次：回到未压缩（原文全部展开）
-    const undone2 = undoLast({ memberDir: dir, sessionId: 's-restore' });
+    const undone2 = await undoLast({ memberDir: dir, sessionId: 's-restore' });
     assert.equal(undone2.ok, true);
     assert.equal(undone2.undoneAction, 'compact');
     assert.equal(projectMessages(loadCanonicalMessages(dir, 's-restore'), readContextState(dir, 's-restore')).length, 36);

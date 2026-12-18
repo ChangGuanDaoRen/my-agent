@@ -6,7 +6,7 @@ import { streamChat } from './llm.mjs';
 import { createRuntime } from './mcp/manager.mjs';
 import { isParallelReadOnly, isPlanAllowed, isToolAllowedForMember } from './mcp/policy.mjs';
 import { composeSystemPrompt } from './prompt/composer.mjs';
-import { sessionExecutionContext } from './execution-context.mjs';
+import { sessionExecutionContext, redactSensitiveText } from './execution-context.mjs';
 import { appendHistory, sessionFile, appendEvent } from './session.mjs';
 import { loadActiveLine } from './conversation.mjs';
 import { defaultHookRegistry } from './hooks.mjs';
@@ -67,6 +67,22 @@ function clipResult(text) {
   const tail = value.slice(-tailLen).replace(/^[\uDC00-\uDFFF]/, '');
   const omitted = value.length - head.length - tail.length;
   return `${head}${String.fromCharCode(10, 10)}…（已截断 ${omitted} 字符；要看全文用 read 分段读，或让工具把结果落盘）…${String.fromCharCode(10, 10)}${tail}`;
+}
+// 工具调用日志/面板参数里的敏感字段名：只改事件副本，不动真正传给工具的 args。
+const SENSITIVE_ARG_KEY = /(?:password|passwd|pwd|secret|token|api[-_]?key|authorization|cookie|credential|private[-_]?key|access[-_]?key)/i;
+/** 敏感参数脱敏副本：对象/数组递归，敏感键整值打码，普通字符串走统一凭据形态脱敏。 */
+export function scrubToolInput(value, depth = 0) {
+  if (depth > 6) return '…';
+  if (Array.isArray(value)) return value.map((item) => scrubToolInput(item, depth + 1));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, inner] of Object.entries(value)) {
+      out[key] = SENSITIVE_ARG_KEY.test(key) ? '[redacted]' : scrubToolInput(inner, depth + 1);
+    }
+    return out;
+  }
+  if (typeof value === 'string') return redactSensitiveText(value);
+  return value;
 }
 // 同一工具 + 同一参数连续调用超过这个次数就判空转。2026-12-13 按用户令关掉（Infinity）；
 // 这条是 2026-12-11 一轮里 memory_context 同参被调了 145 次之后才加的。
@@ -629,10 +645,12 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         return parsed.ok ? { call, args: parsed.value } : { call, args: {}, argsError: parsed.error };
       });
       for (const { call, args } of toolCalls) {
-        emit({ type: 'tool_call', callId: call.id, tool: call.function.name, input: args, at: Date.now() });
+        // 事件/日志里的参数副本脱敏（敏感字段打码、凭据形态打码）；真正执行仍用未脱敏的 args。
+        const safeArgs = scrubToolInput(args);
+        emit({ type: 'tool_call', callId: call.id, tool: call.function.name, input: safeArgs, at: Date.now() });
         appendEvent(memberDir, sessionId, {
           type: 'tool/call', callId: call.id, tool: call.function.name,
-          input: JSON.stringify(args).slice(0, 600),
+          input: JSON.stringify(safeArgs).slice(0, 600),
         });
       }
 

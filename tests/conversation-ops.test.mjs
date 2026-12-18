@@ -64,7 +64,7 @@ test('编辑/截断：截断后旧消息仍在原文；新追加消息进入活�
     { role: 'user', content: 'u2' }, { role: 'assistant', content: 'a2' },
     { role: 'user', content: 'u3' }, { role: 'assistant', content: 'a3' },
   ]);
-  const result = truncateLine({ memberDir: dir, sessionId: sid, fromMessageId: 'm-5', reason: 'edit' });
+  const result = await truncateLine({ memberDir: dir, sessionId: sid, fromMessageId: 'm-5', reason: 'edit' });
   assert.equal(result.ok, true);
   assert.equal(result.removedActive, 2);
   assert.equal(result.remainingActive, 4);
@@ -82,7 +82,7 @@ test('编辑/截断：截断后旧消息仍在原文；新追加消息进入活�
   assert.equal(state.lines.main.baseRefs.length, 4);
   assert.equal(state.lines.main.startIndex, 6);
   // 再次截断到 m-3：baseRefs 变成 m-1,m-2；之后追加继续进活动行
-  truncateLine({ memberDir: dir, sessionId: sid, fromMessageId: 'm-3', reason: 'edit' });
+  await truncateLine({ memberDir: dir, sessionId: sid, fromMessageId: 'm-3', reason: 'edit' });
   active = loadActiveLine(dir, sid);
   assert.deepEqual(active.ids, ['m-1', 'm-2']);
   writeKernelHistory(dir, sid, [{ role: 'user', content: 'u2-改' }]);
@@ -100,12 +100,12 @@ test('删除最近一轮：移除最后一条用户消息及之后的助手/工�
     { role: 'tool', tool_call_id: 'c1', content: '结果' },
     { role: 'assistant', content: 'a2' },
   ]);
-  const result = deleteLastTurn({ memberDir: dir, sessionId: sid });
+  const result = await deleteLastTurn({ memberDir: dir, sessionId: sid });
   assert.equal(result.removedUserMessageId, 'm-3');
   assert.equal(loadHistory(dir, sid).length, 6, '原文一条不少');
   const active = loadActiveLine(dir, sid);
   assert.deepEqual(active.ids, ['m-1', 'm-2']);
-  assert.throws(() => deleteLastTurn({ memberDir: dir, sessionId: 's3-empty' }), /NO_TURN_TO_DELETE/);
+  await assert.rejects(() => deleteLastTurn({ memberDir: dir, sessionId: 's3-empty' }), /NO_TURN_TO_DELETE/);
 });
 
 test('分支：子行继承 fork 点前的活动前缀，父子之后各自追加互不可见', async () => {
@@ -115,7 +115,7 @@ test('分支：子行继承 fork 点前的活动前缀，父子之后各自追�
     { role: 'user', content: 'u1' }, { role: 'assistant', content: 'a1' },
     { role: 'user', content: 'u2' }, { role: 'assistant', content: 'a2' },
   ]);
-  const branch = createBranch({ memberDir: dir, sessionId: sid, fromMessageId: 'm-2', title: '方案 B' });
+  const branch = await createBranch({ memberDir: dir, sessionId: sid, fromMessageId: 'm-2', title: '方案 B' });
   assert.equal(branch.parentLineId, 'main');
   assert.equal(branch.forkIndex, 2);
   let state = loadConversation(dir, sid);
@@ -126,7 +126,7 @@ test('分支：子行继承 fork 点前的活动前缀，父子之后各自追�
   assert.deepEqual(childActive.ids, ['m-1', 'm-2', 'm-5', 'm-6']);
   assert.equal(childActive.messages[2].content, 'b-u');
   // 切回 main：看不到分支里的消息
-  switchLine({ memberDir: dir, sessionId: sid, lineId: 'main' });
+  await switchLine({ memberDir: dir, sessionId: sid, lineId: 'main' });
   const mainActive = loadActiveLine(dir, sid);
   assert.deepEqual(mainActive.ids, ['m-1', 'm-2', 'm-3', 'm-4']);
   // main 继续追加：不影响分支
@@ -135,12 +135,12 @@ test('分支：子行继承 fork 点前的活动前缀，父子之后各自追�
   const childAgain = loadActiveLine(dir, sid, { lineId: branch.lineId });
   assert.deepEqual(childAgain.ids, ['m-1', 'm-2', 'm-5', 'm-6'], '分支看不到 main 后续消息');
   // 删除分支（不物理删除原文）
-  const removed = deleteLine({ memberDir: dir, sessionId: sid, lineId: branch.lineId });
+  const removed = await deleteLine({ memberDir: dir, sessionId: sid, lineId: branch.lineId });
   assert.equal(removed.activeLineId, 'main');
   state = loadConversation(dir, sid);
   assert.equal(state.lines[branch.lineId].status, 'deleted');
-  assert.throws(() => deleteLine({ memberDir: dir, sessionId: sid, lineId: 'main' }), /LINE_MAIN_PROTECTED/);
-  assert.throws(() => switchLine({ memberDir: dir, sessionId: sid, lineId: branch.lineId }), /LINE_NOT_FOUND/);
+  await assert.rejects(() => deleteLine({ memberDir: dir, sessionId: sid, lineId: 'main' }), /LINE_MAIN_PROTECTED/);
+  await assert.rejects(() => switchLine({ memberDir: dir, sessionId: sid, lineId: branch.lineId }), /LINE_NOT_FOUND/);
 });
 
 test('上下文块对齐：仍连续则更新位置，被截断则失效（不删块、不改原文）', async () => {
@@ -158,9 +158,9 @@ test('上下文块对齐：仍连续则更新位置，被截断则失效（不�
   writeContextState(dir, sid, state);
 
   // 在 m-7 处截断：m-1..m-4 仍连续存在 → 块仍有效，位置不变
-  truncateLine({ memberDir: dir, sessionId: sid, fromMessageId: 'm-7', reason: 'edit' });
+  await truncateLine({ memberDir: dir, sessionId: sid, fromMessageId: 'm-7', reason: 'edit' });
   let active = loadActiveLine(dir, sid);
-  let rec = reconcileContextForLine({ memberDir: dir, sessionId: sid, lineId: 'main', messages: active.messages });
+  let rec = await reconcileContextForLine({ memberDir: dir, sessionId: sid, lineId: 'main', messages: active.messages });
   assert.equal(rec.ok, true);
   let ctx = readContextState(dir, sid);
   let block = ctx.blocks.find((b) => b.blockId === 'blk-1');
@@ -171,9 +171,9 @@ test('上下文块对齐：仍连续则更新位置，被截断则失效（不�
   assert.equal(projected[0].content.includes('摘要'), true, '块仍参与投影');
 
   // 在 m-3 处截断：块覆盖的 m-3/m-4 被截掉 → 块失效（folded=false, invalidated=true），但保留在状态里
-  truncateLine({ memberDir: dir, sessionId: sid, fromMessageId: 'm-3', reason: 'edit' });
+  await truncateLine({ memberDir: dir, sessionId: sid, fromMessageId: 'm-3', reason: 'edit' });
   active = loadActiveLine(dir, sid);
-  reconcileContextForLine({ memberDir: dir, sessionId: sid, lineId: 'main', messages: active.messages });
+  await reconcileContextForLine({ memberDir: dir, sessionId: sid, lineId: 'main', messages: active.messages });
   ctx = readContextState(dir, sid);
   block = ctx.blocks.find((b) => b.blockId === 'blk-1');
   assert.equal(block.folded, false);
@@ -193,8 +193,8 @@ test('ensureContextBranch：分支与 Context State 对齐，forkIndex 之前的
   const state = readContextState(dir, sid);
   state.blocks.push({ blockId: 'blk-pre', branchId: 'main', fromId: 'm-1', toId: 'm-2', fromIndex: 0, toIndex: 1, messageCount: 2, summary: '早前摘要', folded: true, sourceRef: { fromIndex: 0, toIndex: 1 } });
   writeContextState(dir, sid, state);
-  const branch = createBranch({ memberDir: dir, sessionId: sid, fromMessageId: 'm-2' });
-  ensureContextBranch({ memberDir: dir, sessionId: sid, lineId: branch.lineId, parentLineId: 'main', forkIndex: branch.forkIndex });
+  const branch = await createBranch({ memberDir: dir, sessionId: sid, fromMessageId: 'm-2' });
+  await ensureContextBranch({ memberDir: dir, sessionId: sid, lineId: branch.lineId, parentLineId: 'main', forkIndex: branch.forkIndex });
   const ctx = readContextState(dir, sid);
   assert.equal(ctx.branchId, branch.lineId);
   assert.ok(ctx.branches[branch.lineId]);

@@ -143,86 +143,106 @@ export function blocksForBranch(state, branchId = 'main') {
 function normalizeState(raw, sessionId) {
   const base = blankContextState(sessionId);
   if (!raw || typeof raw !== 'object') return base;
-  const branchId = typeof raw.branchId === 'string' && raw.branchId ? raw.branchId : 'main';
-  const branches = raw.branches && typeof raw.branches === 'object' ? { ...raw.branches } : {};
+  const { corrupt: _ignoredCorrupt, ...rest } = raw;
+  const branchId = typeof rest.branchId === 'string' && rest.branchId ? rest.branchId : 'main';
+  const branches = rest.branches && typeof rest.branches === 'object' ? { ...rest.branches } : {};
   if (!branches.main) branches.main = { ...base.branches.main };
   if (!branches[branchId]) branches[branchId] = { id: branchId, parentBranchId: null, forkMessageId: null, forkIndex: null, createdAt: null, status: 'active', title: '' };
   const branchPins = {};
-  if (raw.branchPins && typeof raw.branchPins === 'object') {
-    for (const [id, list] of Object.entries(raw.branchPins)) {
+  if (rest.branchPins && typeof rest.branchPins === 'object') {
+    for (const [id, list] of Object.entries(rest.branchPins)) {
       if (Array.isArray(list)) branchPins[id] = [...new Set(list.map(String))];
     }
   }
   return {
     ...base,
-    ...raw,
+    ...rest,
     v: CONTEXT_STATE_VERSION,
     sessionId: base.sessionId,
     branchId,
     branches,
-    blocks: Array.isArray(raw.blocks)
-      ? raw.blocks.filter((item) => item && typeof item.blockId === 'string').map((item) => ({ ...item, branchId: item.branchId ?? 'main' }))
+    blocks: Array.isArray(rest.blocks)
+      ? rest.blocks.filter((item) => item && typeof item.blockId === 'string').map((item) => ({ ...item, branchId: item.branchId ?? 'main' }))
       : [],
-    pins: Array.isArray(raw.pins) ? [...new Set(raw.pins.map(String))] : [],
+    pins: Array.isArray(rest.pins) ? [...new Set(rest.pins.map(String))] : [],
     branchPins,
-    versions: Array.isArray(raw.versions)
-      ? raw.versions.map((item) => (item && typeof item === 'object' ? { ...item, branchId: item.branchId ?? 'main' } : item))
+    versions: Array.isArray(rest.versions)
+      ? rest.versions.map((item) => (item && typeof item === 'object' ? { ...item, branchId: item.branchId ?? 'main' } : item))
       : [],
-    activeVersion: Number.isInteger(raw.activeVersion) ? raw.activeVersion : 0,
-    lastCompaction: raw.lastCompaction && typeof raw.lastCompaction === 'object' ? raw.lastCompaction : null,
+    activeVersion: Number.isInteger(rest.activeVersion) ? rest.activeVersion : 0,
+    lastCompaction: rest.lastCompaction && typeof rest.lastCompaction === 'object' ? rest.lastCompaction : null,
   };
 }
 
+function corruptMarker(error) {
+  return {
+    code: error?.code ?? 'PARSE_ERROR',
+    message: String(error?.message ?? error).slice(0, 200),
+    at: new Date().toISOString(),
+  };
+}
+
+/**
+ * 读 Context State。文件不存在按空状态处理；
+ * 读取失败或 JSON 损坏时返回带 corrupt 标记的空状态（不静默吞掉，调用方要告警/提示）。
+ */
 export function readContextState(memberDir, sessionId) {
   const file = contextStateFile(memberDir, sessionId);
+  let text;
   try {
-    return normalizeState(JSON.parse(fs.readFileSync(file, 'utf8')), sessionId);
-  } catch {
-    return blankContextState(sessionId);
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return blankContextState(sessionId);
+    return { ...blankContextState(sessionId), corrupt: corruptMarker(error) };
+  }
+  try {
+    return normalizeState(JSON.parse(text), sessionId);
+  } catch (error) {
+    return { ...blankContextState(sessionId), corrupt: corruptMarker(error) };
   }
 }
 
-function sleepSync(ms) {
-  const sab = new SharedArrayBuffer(4);
-  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+function sleep(ms) {
+  return new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 }
 
 /**
  * 同一会话的 Context State 写入用锁文件串行化（跨进程：内核进程与面板进程可能同时写）。
  * 锁文件用 O_EXCL 创建；超过 staleMs 的锁视为上次进程崩掉留下的残留，清掉重试。
  * 拿不到锁就报 CONTEXT_LOCKED，不静默覆盖别人的修改。
+ * 等待用 setTimeout（非阻塞），不占用事件循环。
  */
-export function withContextLock(memberDir, sessionId, fn, { timeoutMs = 3000, staleMs = 20000 } = {}) {
+export async function withContextLock(memberDir, sessionId, fn, { timeoutMs = 3000, staleMs = 20000 } = {}) {
   const dir = contextDir(memberDir);
-  fs.mkdirSync(dir, { recursive: true });
+  await fs.promises.mkdir(dir, { recursive: true });
   const lockFile = path.join(dir, `${assertSessionId(sessionId)}.lock`);
   const started = Date.now();
-  let fd = null;
+  let handle = null;
   for (;;) {
     try {
-      fd = fs.openSync(lockFile, 'wx');
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      handle = await fs.promises.open(lockFile, 'wx');
+      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
       break;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
       try {
-        const stat = fs.statSync(lockFile);
+        const stat = await fs.promises.stat(lockFile);
         if (Date.now() - stat.mtimeMs > staleMs) {
-          fs.rmSync(lockFile, { force: true });
+          await fs.promises.rm(lockFile, { force: true });
           continue;
         }
       } catch { /* 锁刚好被释放 */ }
       if (Date.now() - started > timeoutMs) {
         throw new ContextError('CONTEXT_LOCKED', '同一会话的上下文状态正在被另一个进程修改，稍后再试');
       }
-      sleepSync(25);
+      await sleep(25);
     }
   }
   try {
-    return fn();
+    return await fn();
   } finally {
-    try { fs.closeSync(fd); } catch { /* ignore */ }
-    try { fs.rmSync(lockFile, { force: true }); } catch { /* ignore */ }
+    try { await handle?.close(); } catch { /* ignore */ }
+    try { await fs.promises.rm(lockFile, { force: true }); } catch { /* ignore */ }
   }
 }
 

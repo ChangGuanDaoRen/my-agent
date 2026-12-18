@@ -55,7 +55,7 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
         },
       },
       execute: async (args = {}, ctx = {}) => {
-        const goal = createGoal({ memberDir, sessionId: sessionOf(ctx), input: args });
+        const goal = await createGoal({ memberDir, sessionId: sessionOf(ctx), input: args });
         return json({ goal: goalSummary(goal), note: 'Goal 已创建为草案；需要用户通过 Host 确认目标后才能选 Strategy / 生成 Plan。' });
       },
     },
@@ -74,7 +74,7 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
       },
       execute: async (args = {}) => {
         const { goalId, reason, ...patch } = args ?? {};
-        const goal = updateGoal({ memberDir, goalId, patch, reason });
+        const goal = await updateGoal({ memberDir, goalId, patch, reason });
         return json(goalSummary(goal));
       },
     },
@@ -90,7 +90,7 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
         },
       },
       execute: async (args = {}) => {
-        const { goal, question } = askGoalQuestion({ memberDir, goalId: args?.goalId, question: args?.question, why: args?.why, options: args?.options });
+        const { goal, question } = await askGoalQuestion({ memberDir, goalId: args?.goalId, question: args?.question, why: args?.why, options: args?.options });
         return json({ question, goal: goalSummary(goal) });
       },
     },
@@ -102,7 +102,7 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
         properties: { goalId: { type: 'string' }, questionId: { type: 'string' }, answer: { type: 'string' } },
       },
       execute: async (args = {}) => {
-        const { goal, question } = answerGoalQuestion({ memberDir, goalId: args?.goalId, questionId: args?.questionId, answer: args?.answer });
+        const { goal, question } = await answerGoalQuestion({ memberDir, goalId: args?.goalId, questionId: args?.questionId, answer: args?.answer });
         return json({ question, goal: goalSummary(goal) });
       },
     },
@@ -120,7 +120,7 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
       },
       execute: async (args = {}) => {
         const { goalId, ...strategy } = args ?? {};
-        const result = proposeStrategy({ memberDir, goalId, strategy });
+        const result = await proposeStrategy({ memberDir, goalId, strategy });
         return json({ strategy: result.strategy, goal: goalSummary(result.goal) });
       },
     },
@@ -137,7 +137,7 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
       },
       execute: async (args = {}) => {
         const { goalId, ...plan } = args ?? {};
-        const result = createPlan({ memberDir, goalId, plan });
+        const result = await createPlan({ memberDir, goalId, plan });
         return json({ plan: result.plan, goal: goalSummary(result.goal), note: 'Plan 处于 proposed；需要用户通过 Host 批准执行后才可 checkpoint/执行。' });
       },
     },
@@ -156,7 +156,7 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
       },
       execute: async (args = {}) => {
         const { goalId, planId, reason, ...patch } = args ?? {};
-        const result = revisePlan({ memberDir, goalId, planId, patch, reason });
+        const result = await revisePlan({ memberDir, goalId, planId, patch, reason });
         return json({ plan: result.plan, goal: goalSummary(result.goal) });
       },
     },
@@ -174,7 +174,7 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
       },
       execute: async (args = {}) => {
         const { goalId, planId, ...rest } = args ?? {};
-        const result = recordCheckpoint({ memberDir, goalId, planId, ...rest });
+        const result = await recordCheckpoint({ memberDir, goalId, planId, ...rest });
         return json({ checkpoint: result.checkpoint, plan: result.plan, goal: goalSummary(result.goal) });
       },
     },
@@ -197,14 +197,14 @@ export function createGoalTools({ memberDir = '', getSessionId = () => '' } = {}
       name: 'goal_restore',
       description: '把 Goal 内容恢复到某个历史 Revision（作为新 Revision 写入，保留历史；会清空确认/策略并把旧计划标过期，不会批准任何执行）。',
       parameters: { type: 'object', required: ['goalId', 'revision'], properties: { goalId: { type: 'string' }, revision: { type: 'number' }, reason: { type: 'string' } } },
-      execute: async (args = {}) => json(goalSummary(restoreGoalRevision({ memberDir, goalId: args?.goalId, revision: args?.revision, reason: args?.reason }))),
+      execute: async (args = {}) => json(goalSummary(await restoreGoalRevision({ memberDir, goalId: args?.goalId, revision: args?.revision, reason: args?.reason }))),
     },
     {
       name: 'plan_restore',
       description: '把 Plan 内容恢复到某个历史 Revision（作为新 Revision，清空旧批准并重新等待用户批准；要求当前 Goal 已确认且策略已选定）。',
       parameters: { type: 'object', required: ['goalId', 'planId', 'revision'], properties: { goalId: { type: 'string' }, planId: { type: 'string' }, revision: { type: 'number' }, reason: { type: 'string' } } },
       execute: async (args = {}) => {
-        const result = restorePlanRevision({ memberDir, goalId: args?.goalId, planId: args?.planId, revision: args?.revision, reason: args?.reason });
+        const result = await restorePlanRevision({ memberDir, goalId: args?.goalId, planId: args?.planId, revision: args?.revision, reason: args?.reason });
         return json({ plan: result.plan, goal: goalSummary(result.goal) });
       },
     },

@@ -70,17 +70,17 @@ test('pin/undo/compact 在分支上互不串线（真实上下文状态）', asy
   let state = readContextState(dir, sessionId);
   assert.equal(state.branchId, 'main');
   // 先在 main 上 pin m-1，再 fork：子分支应继承 fork 时的 pin。
-  pinMessage({ memberDir: dir, sessionId, messageId: 'm-1' });
+  await pinMessage({ memberDir: dir, sessionId, messageId: 'm-1' });
   state = readContextState(dir, sessionId);
   addBranch(state, { branchId: 'b1', parentBranchId: 'main', forkIndex: 4, forkMessageId: 'm-5' });
   writeContextState(dir, sessionId, state);
 
   // b1 上 pin m-2（main 不受影响）
-  pinMessage({ memberDir: dir, sessionId, messageId: 'm-2', branchId: 'b1' });
+  await pinMessage({ memberDir: dir, sessionId, messageId: 'm-2', branchId: 'b1' });
   state = readContextState(dir, sessionId);
   assert.deepEqual(pinsForBranch(state, 'main'), ['m-1']);
   assert.deepEqual(pinsForBranch(state, 'b1'), ['m-1', 'm-2'], 'b1 fork 时继承 m-1，再加 m-2');
-  unpinMessage({ memberDir: dir, sessionId, messageId: 'm-1' });
+  await unpinMessage({ memberDir: dir, sessionId, messageId: 'm-1' });
   state = readContextState(dir, sessionId);
   assert.deepEqual(pinsForBranch(state, 'main'), []);
   assert.deepEqual(pinsForBranch(state, 'b1'), ['m-1', 'm-2'], 'main 取消 pin 不影响 b1');
@@ -108,8 +108,8 @@ test('pin/undo/compact 在分支上互不串线（真实上下文状态）', asy
   assert.equal(projectMessages(messages, state, 'b2').length, 8, '未定义/兄弟分支不受影响');
 
   // undo 只作用于指定分支：b1 有块，但 b1 没有版本记录 → nothing_to_undo；main 也没有
-  assert.equal(undoLast({ memberDir: dir, sessionId, branchId: 'b1' }).ok, false);
-  assert.equal(undoLast({ memberDir: dir, sessionId }).ok, false);
+  assert.equal((await undoLast({ memberDir: dir, sessionId, branchId: 'b1' })).ok, false);
+  assert.equal((await undoLast({ memberDir: dir, sessionId })).ok, false);
 });
 
 test('版本快照按分支化：recordVersion 带 branchId 与分支 pin 快照', () => {

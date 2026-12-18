@@ -161,7 +161,11 @@ export function loadActiveLine(memberDir, sessionId, { lineId = null } = {}) {
 }
 
 /** 把当前行截断到 fromMessageId 之前（该消息及其后的活动消息不再进入活动历史；原文保留）。 */
-export function truncateLine({ memberDir, sessionId, fromMessageId, reason = 'truncate' }) {
+export async function truncateLine({ memberDir, sessionId, fromMessageId, reason = 'truncate' }) {
+  return withConversationLock(memberDir, sessionId, () => truncateLineUnlocked({ memberDir, sessionId, fromMessageId, reason }));
+}
+
+function truncateLineUnlocked({ memberDir, sessionId, fromMessageId, reason = 'truncate' }) {
   const loaded = loadActiveLine(memberDir, sessionId);
   const { state, lineId, canonical, indexes, messages } = loaded;
   const targetId = String(fromMessageId ?? '').trim();
@@ -184,67 +188,113 @@ export function truncateLine({ memberDir, sessionId, fromMessageId, reason = 'tr
 }
 
 /** 删除最近一轮：找到当前行最后一条用户消息并截断到它之前。 */
-export function deleteLastTurn({ memberDir, sessionId }) {
-  const loaded = loadActiveLine(memberDir, sessionId);
-  const { messages } = loaded;
-  let position = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index]?.role === 'user') { position = index; break; }
-  }
-  if (position < 0) throw new ConversationError('NO_TURN_TO_DELETE', '当前会话没有可删除的一轮');
-  const target = messages[position];
-  const result = truncateLine({ memberDir, sessionId, fromMessageId: target._mid, reason: 'delete_last_turn' });
-  return { ...result, removedUserMessageId: target._mid, removedText: typeof target.content === 'string' ? target.content : '' };
+export async function deleteLastTurn({ memberDir, sessionId }) {
+  return withConversationLock(memberDir, sessionId, () => {
+    const loaded = loadActiveLine(memberDir, sessionId);
+    const { messages } = loaded;
+    let position = -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.role === 'user') { position = index; break; }
+    }
+    if (position < 0) throw new ConversationError('NO_TURN_TO_DELETE', '当前会话没有可删除的一轮');
+    const target = messages[position];
+    const result = truncateLineUnlocked({ memberDir, sessionId, fromMessageId: target._mid, reason: 'delete_last_turn' });
+    return { ...result, removedUserMessageId: target._mid, removedText: typeof target.content === 'string' ? target.content : '' };
+  });
 }
 
 /** 从某个历史位置创建分支：新行继承父行在 fork 点（含）之前的活动前缀，并切换为当前活动行。 */
-export function createBranch({ memberDir, sessionId, fromMessageId, title = '' }) {
-  const loaded = loadActiveLine(memberDir, sessionId);
-  const { state, lineId: parentLineId, canonical, indexes, messages } = loaded;
-  const targetId = String(fromMessageId ?? '').trim();
-  const position = messages.findIndex((message) => message._mid === targetId);
-  if (position < 0) throw new ConversationError('MESSAGE_NOT_IN_ACTIVE_LINE', `当前活动历史里没有这条消息：${targetId}`);
-  const lineId = `b-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
-  if (!LINE_ID_RE.test(lineId)) throw new ConversationError('BAD_LINE_ID', lineId);
-  const baseRefs = indexes.slice(0, position + 1);
-  state.lines[lineId] = {
-    id: lineId,
-    parentLineId,
-    forkMessageId: targetId,
-    forkIndex: position + 1,
-    title: String(title ?? '').slice(0, 80),
-    createdAt: new Date().toISOString(),
-    status: 'active',
-    baseRefs,
-    startIndex: canonical.length,
-  };
-  state.activeLineId = lineId;
-  const saved = saveConversation(memberDir, sessionId, state);
-  appendControl(memberDir, sessionId, { type: 'branch', lineId, parentLineId, fromMessageId: targetId, forkIndex: position + 1, baseRefCount: baseRefs.length });
-  return { ok: true, lineId, parentLineId, forkMessageId: targetId, forkIndex: position + 1, baseRefCount: baseRefs.length, state: saved };
+export async function createBranch({ memberDir, sessionId, fromMessageId, title = '' }) {
+  return withConversationLock(memberDir, sessionId, () => {
+    const loaded = loadActiveLine(memberDir, sessionId);
+    const { state, lineId: parentLineId, canonical, indexes, messages } = loaded;
+    const targetId = String(fromMessageId ?? '').trim();
+    const position = messages.findIndex((message) => message._mid === targetId);
+    if (position < 0) throw new ConversationError('MESSAGE_NOT_IN_ACTIVE_LINE', `当前活动历史里没有这条消息：${targetId}`);
+    const lineId = `b-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+    if (!LINE_ID_RE.test(lineId)) throw new ConversationError('BAD_LINE_ID', lineId);
+    const baseRefs = indexes.slice(0, position + 1);
+    state.lines[lineId] = {
+      id: lineId,
+      parentLineId,
+      forkMessageId: targetId,
+      forkIndex: position + 1,
+      title: String(title ?? '').slice(0, 80),
+      createdAt: new Date().toISOString(),
+      status: 'active',
+      baseRefs,
+      startIndex: canonical.length,
+    };
+    state.activeLineId = lineId;
+    const saved = saveConversation(memberDir, sessionId, state);
+    appendControl(memberDir, sessionId, { type: 'branch', lineId, parentLineId, fromMessageId: targetId, forkIndex: position + 1, baseRefCount: baseRefs.length });
+    return { ok: true, lineId, parentLineId, forkMessageId: targetId, forkIndex: position + 1, baseRefCount: baseRefs.length, state: saved };
+  });
 }
 
-export function switchLine({ memberDir, sessionId, lineId }) {
-  const state = loadConversation(memberDir, sessionId);
-  const target = state.lines[String(lineId ?? '')];
-  if (!target || target.status === 'deleted') throw new ConversationError('LINE_NOT_FOUND', `会话行不存在：${lineId}`);
-  state.activeLineId = target.id;
-  const saved = saveConversation(memberDir, sessionId, state);
-  appendControl(memberDir, sessionId, { type: 'switch', lineId: target.id });
-  return { ok: true, lineId: target.id, state: saved };
+export async function switchLine({ memberDir, sessionId, lineId }) {
+  return withConversationLock(memberDir, sessionId, () => {
+    const state = loadConversation(memberDir, sessionId);
+    const target = state.lines[String(lineId ?? '')];
+    if (!target || target.status === 'deleted') throw new ConversationError('LINE_NOT_FOUND', `会话行不存在：${lineId}`);
+    state.activeLineId = target.id;
+    const saved = saveConversation(memberDir, sessionId, state);
+    appendControl(memberDir, sessionId, { type: 'switch', lineId: target.id });
+    return { ok: true, lineId: target.id, state: saved };
+  });
 }
 
-export function deleteLine({ memberDir, sessionId, lineId }) {
-  const state = loadConversation(memberDir, sessionId);
-  const id = String(lineId ?? '');
-  if (id === 'main') throw new ConversationError('LINE_MAIN_PROTECTED', 'main 行不能删除');
-  const target = state.lines[id];
-  if (!target) throw new ConversationError('LINE_NOT_FOUND', `会话行不存在：${id}`);
-  target.status = 'deleted';
-  if (state.activeLineId === id) state.activeLineId = 'main';
-  const saved = saveConversation(memberDir, sessionId, state);
-  appendControl(memberDir, sessionId, { type: 'delete_line', lineId: id });
-  return { ok: true, lineId: id, activeLineId: saved.activeLineId, state: saved };
+export async function deleteLine({ memberDir, sessionId, lineId }) {
+  return withConversationLock(memberDir, sessionId, () => {
+    const state = loadConversation(memberDir, sessionId);
+    const id = String(lineId ?? '');
+    if (id === 'main') throw new ConversationError('LINE_MAIN_PROTECTED', 'main 行不能删除');
+    const target = state.lines[id];
+    if (!target) throw new ConversationError('LINE_NOT_FOUND', `会话行不存在：${id}`);
+    target.status = 'deleted';
+    if (state.activeLineId === id) state.activeLineId = 'main';
+    const saved = saveConversation(memberDir, sessionId, state);
+    appendControl(memberDir, sessionId, { type: 'delete_line', lineId: id });
+    return { ok: true, lineId: id, activeLineId: saved.activeLineId, state: saved };
+  });
+}
+
+/**
+ * 同一会话的 Conversation State 写入锁（跨进程：面板与内核进程可能同时改同一会话的行状态）。
+ * 与 Context State 的锁分开（不同文件），等待用 setTimeout 不阻塞事件循环。
+ */
+export async function withConversationLock(memberDir, sessionId, fn, { timeoutMs = 3000, staleMs = 20000 } = {}) {
+  const dir = path.join(memberDir, 'sessions');
+  await fs.promises.mkdir(dir, { recursive: true });
+  const lockFile = path.join(dir, `${assertSessionId(sessionId)}.conversation.lock`);
+  const started = Date.now();
+  let handle = null;
+  for (;;) {
+    try {
+      handle = await fs.promises.open(lockFile, 'wx');
+      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      try {
+        const stat = await fs.promises.stat(lockFile);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          await fs.promises.rm(lockFile, { force: true });
+          continue;
+        }
+      } catch { /* 锁刚好被释放 */ }
+      if (Date.now() - started > timeoutMs) {
+        throw new ConversationError('CONVERSATION_LOCKED', '同一会话的状态正在被另一个进程修改，稍后再试');
+      }
+      await new Promise((resolve) => { const timer = setTimeout(resolve, 25); timer.unref?.(); });
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try { await handle?.close(); } catch { /* ignore */ }
+    try { await fs.promises.rm(lockFile, { force: true }); } catch { /* ignore */ }
+  }
 }
 
 /** 会话行摘要（给 API / UI 列表用）。 */

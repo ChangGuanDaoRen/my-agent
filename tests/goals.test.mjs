@@ -26,23 +26,23 @@ function scratch() {
   return dir;
 }
 
-test('Goal 数据模型与逐步澄清：一次只允许一个未回答问题，回答/修订产生新 Revision', () => {
+test('Goal 数据模型与逐步澄清：一次只允许一个未回答问题，回答/修订产生新 Revision', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  let goal = createGoal({ memberDir, sessionId: 's-1', input: { title: '整理报告', desiredOutcome: '一份 2 页 PDF', unknowns: ['受众是谁'] } });
+  let goal = await createGoal({ memberDir, sessionId: 's-1', input: { title: '整理报告', desiredOutcome: '一份 2 页 PDF', unknowns: ['受众是谁'] } });
   assert.equal(goal.revision, 1);
   assert.equal(goal.status, 'clarifying');
   assert.equal(goal.goalConfirmed, false);
-  const asked = askGoalQuestion({ memberDir, goalId: goal.id, question: '这份报告给谁看？', why: '决定详略与术语' });
+  const asked = await askGoalQuestion({ memberDir, goalId: goal.id, question: '这份报告给谁看？', why: '决定详略与术语' });
   assert.equal(asked.question.answer, '');
   assert.equal(asked.goal.status, 'clarifying');
-  assert.throws(() => askGoalQuestion({ memberDir, goalId: goal.id, question: '第二个问题' }), /GOAL_OPEN_QUESTION_EXISTS/);
-  assert.throws(() => confirmGoal({ memberDir, goalId: goal.id }), /GOAL_HAS_OPEN_QUESTION/);
-  const answered = answerGoalQuestion({ memberDir, goalId: goal.id, answer: '给导师看' });
+  await assert.rejects(() => askGoalQuestion({ memberDir, goalId: goal.id, question: '第二个问题' }), /GOAL_OPEN_QUESTION_EXISTS/);
+  await assert.rejects(() => confirmGoal({ memberDir, goalId: goal.id }), /GOAL_HAS_OPEN_QUESTION/);
+  const answered = await answerGoalQuestion({ memberDir, goalId: goal.id, answer: '给导师看' });
   assert.equal(answered.question.answer, '给导师看');
   assert.equal(openQuestion(answered.goal), undefined);
-  assert.throws(() => answerGoalQuestion({ memberDir, goalId: goal.id, answer: '重复' }), /GOAL_QUESTION_NOT_FOUND/);
-  goal = updateGoal({ memberDir, goalId: goal.id, patch: { unknowns: [], title: '整理导师汇报报告' }, reason: '用户澄清受众' });
+  await assert.rejects(() => answerGoalQuestion({ memberDir, goalId: goal.id, answer: '重复' }), /GOAL_QUESTION_NOT_FOUND/);
+  goal = await updateGoal({ memberDir, goalId: goal.id, patch: { unknowns: [], title: '整理导师汇报报告' }, reason: '用户澄清受众' });
   assert.equal(goal.revision, answered.goal.revision + 1);
   assert.equal(goal.title, '整理导师汇报报告');
   assert.ok(goal.revisions.length >= 4);
@@ -51,36 +51,36 @@ test('Goal 数据模型与逐步澄清：一次只允许一个未回答问题，
   assert.equal(listGoals(memberDir, { sessionId: 's-other' }).length, 0);
 });
 
-test('权限与审批边界：模型不能确认/选策略/批准，Plan 需求 Goal 确认与 Strategy 选择，批准绑定版本', () => {
+test('权限与审批边界：模型不能确认/选策略/批准，Plan 需求 Goal 确认与 Strategy 选择，批准绑定版本', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  let goal = createGoal({ memberDir, sessionId: 's-1', input: { title: '实现功能', desiredOutcome: '可用 API' } });
+  let goal = await createGoal({ memberDir, sessionId: 's-1', input: { title: '实现功能', desiredOutcome: '可用 API' } });
   const planInput = { title: '直接开始', steps: [{ title: '写代码', acceptance: '测试通过' }] };
-  assert.throws(() => createPlan({ memberDir, goalId: goal.id, plan: planInput }), /GOAL_NOT_CONFIRMED/);
-  assert.throws(() => proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '', summary: 'x' } }), /STRATEGY_TITLE_REQUIRED/);
-  const s1 = proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '方案 A', summary: '自己实现', pros: ['可控'], cons: ['慢'] } }).strategy;
-  const s2 = proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '方案 B', summary: '复用现成服务', risks: ['外部依赖'] }, recommended: true }).strategy;
-  assert.throws(() => selectStrategy({ memberDir, goalId: goal.id, strategyId: s1.id }), /GOAL_NOT_CONFIRMED/);
-  goal = confirmGoal({ memberDir, goalId: goal.id, by: 'user' });
+  await assert.rejects(() => createPlan({ memberDir, goalId: goal.id, plan: planInput }), /GOAL_NOT_CONFIRMED/);
+  await assert.rejects(() => proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '', summary: 'x' } }), /STRATEGY_TITLE_REQUIRED/);
+  const s1 = (await proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '方案 A', summary: '自己实现', pros: ['可控'], cons: ['慢'] } })).strategy;
+  const s2 = (await proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '方案 B', summary: '复用现成服务', risks: ['外部依赖'] }, recommended: true })).strategy;
+  await assert.rejects(() => selectStrategy({ memberDir, goalId: goal.id, strategyId: s1.id }), /GOAL_NOT_CONFIRMED/);
+  goal = await confirmGoal({ memberDir, goalId: goal.id, by: 'user' });
   assert.equal(goal.goalConfirmed, true);
   assert.equal(goal.status, 'goal_confirmed');
-  assert.throws(() => createPlan({ memberDir, goalId: goal.id, plan: planInput }), /STRATEGY_NOT_SELECTED/);
-  goal = selectStrategy({ memberDir, goalId: goal.id, strategyId: s2.id });
+  await assert.rejects(() => createPlan({ memberDir, goalId: goal.id, plan: planInput }), /STRATEGY_NOT_SELECTED/);
+  goal = await selectStrategy({ memberDir, goalId: goal.id, strategyId: s2.id });
   assert.equal(goal.selectedStrategyId, s2.id);
   assert.equal(goal.status, 'strategy_selected');
   assert.equal(goal.strategies.find((s) => s.id === s2.id).status, 'selected');
-  const created = createPlan({ memberDir, goalId: goal.id, plan: planInput });
+  const created = await createPlan({ memberDir, goalId: goal.id, plan: planInput });
   goal = created.goal;
   let plan = created.plan;
   assert.equal(plan.goalRevision, goal.revision);
   assert.equal(plan.strategyId, s2.id);
   assert.equal(plan.status, 'proposed');
   assert.equal(isPlanApproved(goal, plan), false);
-  assert.throws(() => recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '偷偷开工' }), /PLAN_NOT_APPROVED/);
+  await assert.rejects(() => recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '偷偷开工' }), /PLAN_NOT_APPROVED/);
   // 模型不能通过 revise 直接改成批准/执行状态
-  assert.throws(() => revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { approved: true } }), /PLAN_FIELD_FORBIDDEN/);
-  assert.throws(() => revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { status: 'approved' } }), /PLAN_FIELD_FORBIDDEN/);
-  const approved = approvePlan({ memberDir, goalId: goal.id, planId: plan.id, by: 'user', note: '可以执行' });
+  await assert.rejects(() => revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { approved: true } }), /PLAN_FIELD_FORBIDDEN/);
+  await assert.rejects(() => revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { status: 'approved' } }), /PLAN_FIELD_FORBIDDEN/);
+  const approved = await approvePlan({ memberDir, goalId: goal.id, planId: plan.id, by: 'user', note: '可以执行' });
   goal = approved.goal; plan = approved.plan;
   assert.equal(plan.approved, true);
   assert.equal(plan.approval.scope, 'plan_execution');
@@ -88,63 +88,63 @@ test('权限与审批边界：模型不能确认/选策略/批准，Plan 需求 
   assert.equal(goal.status, 'approved');
 
   // 目标发生变化：确认/策略失效，旧计划标记过期但不能静默批准或继续 checkpoint
-  const revised = updateGoal({ memberDir, goalId: goal.id, patch: { constraints: ['只能在周末做'] }, reason: '用户改约束' });
+  const revised = await updateGoal({ memberDir, goalId: goal.id, patch: { constraints: ['只能在周末做'] }, reason: '用户改约束' });
   goal = revised;
   assert.equal(goal.goalConfirmed, false);
   assert.equal(goal.selectedStrategyId, null);
   const stalePlan = goal.plans.find((p) => p.id === plan.id);
   assert.equal(stalePlan.stale, true);
   assert.equal(isPlanApproved(goal, stalePlan), false);
-  assert.throws(() => approvePlan({ memberDir, goalId: goal.id, planId: plan.id }), /GOAL_NOT_CONFIRMED/);
-  assert.throws(() => recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '继续' }), /PLAN_NOT_APPROVED/);
+  await assert.rejects(() => approvePlan({ memberDir, goalId: goal.id, planId: plan.id }), /GOAL_NOT_CONFIRMED/);
+  await assert.rejects(() => recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '继续' }), /PLAN_NOT_APPROVED/);
   // 重新确认 + 选策略 + 修订计划后重新批准
-  goal = confirmGoal({ memberDir, goalId: goal.id });
-  goal = selectStrategy({ memberDir, goalId: goal.id, strategyId: s2.id });
-  const revisedPlan = revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { steps: [{ title: '周末实现', acceptance: '测试通过' }] }, reason: '适配新约束' });
+  goal = await confirmGoal({ memberDir, goalId: goal.id });
+  goal = await selectStrategy({ memberDir, goalId: goal.id, strategyId: s2.id });
+  const revisedPlan = await revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { steps: [{ title: '周末实现', acceptance: '测试通过' }] }, reason: '适配新约束' });
   goal = revisedPlan.goal; plan = revisedPlan.plan;
   assert.equal(plan.revision, 2);
   assert.equal(plan.status, 'proposed');
   assert.equal(plan.stale, false);
   assert.equal(plan.goalRevision, goal.revision);
-  assert.throws(() => recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '还没批' }), /PLAN_NOT_APPROVED/);
-  goal = approvePlan({ memberDir, goalId: goal.id, planId: plan.id }).goal;
-  const cp = recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '完成第一步', status: 'in_progress', execution: { tool: 'agent-toolkit', workspace: 'C:/work/a', runId: 'run-1' } });
+  await assert.rejects(() => recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '还没批' }), /PLAN_NOT_APPROVED/);
+  goal = (await approvePlan({ memberDir, goalId: goal.id, planId: plan.id })).goal;
+  const cp = await recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '完成第一步', status: 'in_progress', execution: { tool: 'agent-toolkit', workspace: 'C:/work/a', runId: 'run-1' } });
   assert.equal(cp.plan.executionStatus, 'in_progress');
   assert.equal(cp.checkpoint.execution.runId, 'run-1');
-  const done = recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '完成', status: 'succeeded', resultSummary: '测试通过' });
+  const done = await recordCheckpoint({ memberDir, goalId: goal.id, planId: plan.id, note: '完成', status: 'succeeded', resultSummary: '测试通过' });
   assert.equal(done.plan.executionStatus, 'succeeded');
   assert.equal(done.plan.status, 'done');
   assert.equal(done.goal.status, 'done');
 });
 
-test('Plan 拒绝、恢复与版本：restore 生成新 Revision 并重新等待批准，历史保留', () => {
+test('Plan 拒绝、恢复与版本：restore 生成新 Revision 并重新等待批准，历史保留', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  let goal = createGoal({ memberDir, sessionId: 's-1', input: { title: '恢复测试' } });
-  goal = updateGoal({ memberDir, goalId: goal.id, patch: { desiredOutcome: '版本 2 目标' } });
-  goal = confirmGoal({ memberDir, goalId: goal.id });
-  const strat = proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '路径', summary: '一条路径' } }).strategy;
-  goal = selectStrategy({ memberDir, goalId: goal.id, strategyId: strat.id });
-  const created = createPlan({ memberDir, goalId: goal.id, plan: { title: '计划一', steps: ['步骤一'] } });
+  let goal = await createGoal({ memberDir, sessionId: 's-1', input: { title: '恢复测试' } });
+  goal = await updateGoal({ memberDir, goalId: goal.id, patch: { desiredOutcome: '版本 2 目标' } });
+  goal = await confirmGoal({ memberDir, goalId: goal.id });
+  const strat = (await proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '路径', summary: '一条路径' } })).strategy;
+  goal = await selectStrategy({ memberDir, goalId: goal.id, strategyId: strat.id });
+  const created = await createPlan({ memberDir, goalId: goal.id, plan: { title: '计划一', steps: ['步骤一'] } });
   goal = created.goal;
   let plan = created.plan;
-  const revised = revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { steps: ['步骤一', '步骤二'] }, reason: '加一步' });
+  const revised = await revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { steps: ['步骤一', '步骤二'] }, reason: '加一步' });
   goal = revised.goal; plan = revised.plan;
   assert.equal(plan.revision, 2);
-  const rejected = rejectPlan({ memberDir, goalId: goal.id, planId: plan.id, reason: '先不做' });
+  const rejected = await rejectPlan({ memberDir, goalId: goal.id, planId: plan.id, reason: '先不做' });
   assert.equal(rejected.plan.status, 'rejected');
-  assert.throws(() => approvePlan({ memberDir, goalId: goal.id, planId: plan.id }), /PLAN_REJECTED/);
+  await assert.rejects(() => approvePlan({ memberDir, goalId: goal.id, planId: plan.id }), /PLAN_REJECTED/);
 
-  const restoredPlan = restorePlanRevision({ memberDir, goalId: goal.id, planId: plan.id, revision: 1 });
+  const restoredPlan = await restorePlanRevision({ memberDir, goalId: goal.id, planId: plan.id, revision: 1 });
   plan = restoredPlan.plan; goal = restoredPlan.goal;
   assert.equal(plan.revision, 3);
   assert.equal(plan.steps.length, 1);
   assert.equal(plan.status, 'proposed');
   assert.equal(plan.revisions.some((r) => r.revision === 1), true, '旧 Revision 历史不能丢');
-  goal = approvePlan({ memberDir, goalId: goal.id, planId: plan.id }).goal;
+  goal = (await approvePlan({ memberDir, goalId: goal.id, planId: plan.id })).goal;
 
   const oldRev = 2;
-  const restoredGoal = restoreGoalRevision({ memberDir, goalId: goal.id, revision: oldRev });
+  const restoredGoal = await restoreGoalRevision({ memberDir, goalId: goal.id, revision: oldRev });
   assert.equal(restoredGoal.desiredOutcome, '版本 2 目标');
   assert.equal(restoredGoal.goalConfirmed, false);
   assert.equal(restoredGoal.revision > oldRev, true);
@@ -181,13 +181,13 @@ test('Goal 工具与内置工具：所有 Goal/Plan 操作都可作为内置工�
 test('Prompt Composer：注入 Goal/Strategy/Plan 摘要与规划模式流程，确认/批准边界写进提示词', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  let goal = createGoal({ memberDir, sessionId: 's-p', input: { title: '写设计文档', desiredOutcome: '一份评审通过的设计' } });
-  goal = askGoalQuestion({ memberDir, goalId: goal.id, question: '面向谁？' }).goal;
-  goal = answerGoalQuestion({ memberDir, goalId: goal.id, answer: '团队内部' }).goal;
-  goal = confirmGoal({ memberDir, goalId: goal.id });
-  const strat = proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '快速版', summary: '先给骨架' } }).strategy;
-  goal = selectStrategy({ memberDir, goalId: goal.id, strategyId: strat.id });
-  const plan = createPlan({ memberDir, goalId: goal.id, plan: { title: '三步写文档', steps: ['列提纲', '写正文', '自检'] } }).plan;
+  let goal = await createGoal({ memberDir, sessionId: 's-p', input: { title: '写设计文档', desiredOutcome: '一份评审通过的设计' } });
+  goal = (await askGoalQuestion({ memberDir, goalId: goal.id, question: '面向谁？' })).goal;
+  goal = (await answerGoalQuestion({ memberDir, goalId: goal.id, answer: '团队内部' })).goal;
+  goal = await confirmGoal({ memberDir, goalId: goal.id });
+  const strat = (await proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: '快速版', summary: '先给骨架' } })).strategy;
+  goal = await selectStrategy({ memberDir, goalId: goal.id, strategyId: strat.id });
+  const plan = (await createPlan({ memberDir, goalId: goal.id, plan: { title: '三步写文档', steps: ['列提纲', '写正文', '自检'] } })).plan;
   const root = base;
   fs.mkdirSync(path.join(root, 'data', 'rules', 'global'), { recursive: true });
   fs.mkdirSync(path.join(root, 'data', 'rules', 'hosts'), { recursive: true });
@@ -204,17 +204,17 @@ test('Prompt Composer：注入 Goal/Strategy/Plan 摘要与规划模式流程，
   assert.ok(meta.goals.some((g) => g.id === goal.id));
 });
 
-test('Goal Revision：保存完整澄清问答并可恢复，恢复旧版本不丢问题与回答', () => {
+test('Goal Revision：保存完整澄清问答并可恢复，恢复旧版本不丢问题与回答', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  let goal = createGoal({ memberDir, sessionId: 's-1', input: { title: '澄清历史', unknowns: ['受众'] } });
-  const asked = askGoalQuestion({ memberDir, goalId: goal.id, question: '给谁看？', why: '决定详略' });
+  let goal = await createGoal({ memberDir, sessionId: 's-1', input: { title: '澄清历史', unknowns: ['受众'] } });
+  const asked = await askGoalQuestion({ memberDir, goalId: goal.id, question: '给谁看？', why: '决定详略' });
   const qid = asked.question.id;
-  const answered = answerGoalQuestion({ memberDir, goalId: goal.id, questionId: qid, answer: '给导师看' });
+  const answered = await answerGoalQuestion({ memberDir, goalId: goal.id, questionId: qid, answer: '给导师看' });
   goal = answerGoalQuestion ? answered.goal : answered;
   const beforeQuestionRev = asked.goal.revision;
   const answeredRev = answered.goal.revision;
-  goal = updateGoal({ memberDir, goalId: goal.id, patch: { unknowns: [], title: '最终标题' }, reason: '澄清完成' });
+  goal = await updateGoal({ memberDir, goalId: goal.id, patch: { unknowns: [], title: '最终标题' }, reason: '澄清完成' });
   const finalRev = goal.revision;
   // 每个 Revision 快照都保存了当时的澄清状态
   const revQuestion = goal.revisions.find((r) => r.revision === beforeQuestionRev);
@@ -225,7 +225,7 @@ test('Goal Revision：保存完整澄清问答并可恢复，恢复旧版本不�
   assert.equal(finalRev, answeredRev + 1);
 
   // 恢复到提问时的版本：问题还在、答案为空、历史 Revision 不被覆盖
-  const restored = restoreGoalRevision({ memberDir, goalId: goal.id, revision: beforeQuestionRev });
+  const restored = await restoreGoalRevision({ memberDir, goalId: goal.id, revision: beforeQuestionRev });
   assert.equal(restored.clarification.questions.length, 1);
   assert.equal(restored.clarification.questions[0].id, qid);
   assert.equal(restored.clarification.questions[0].answer, '');
@@ -233,60 +233,60 @@ test('Goal Revision：保存完整澄清问答并可恢复，恢复旧版本不�
   assert.ok(restored.revisions.some((r) => r.revision === answeredRev && r.snapshot.clarification.questions[0].answer === '给导师看'), '旧 Revision 快照不能被覆盖');
 
   // 再恢复到已回答版本：回答恢复
-  const restored2 = restoreGoalRevision({ memberDir, goalId: goal.id, revision: answeredRev });
+  const restored2 = await restoreGoalRevision({ memberDir, goalId: goal.id, revision: answeredRev });
   assert.equal(restored2.clarification.questions[0].answer, '给导师看');
   assert.equal(restored2.clarification.questions[0].id, qid);
 });
 
-test('Goal Revision：旧数据快照没有 clarification 时恢复不丢当前澄清记录', () => {
+test('Goal Revision：旧数据快照没有 clarification 时恢复不丢当前澄清记录', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  let goal = createGoal({ memberDir, input: { title: '旧数据兼容' } });
+  let goal = await createGoal({ memberDir, input: { title: '旧数据兼容' } });
   // 模拟旧版本快照：去掉 clarification 字段
   const file = path.join(memberDir, 'goals', `${goal.id}.json`);
   const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
   delete raw.revisions[0].snapshot.clarification;
   fs.writeFileSync(file, JSON.stringify(raw, null, 2));
-  const asked = askGoalQuestion({ memberDir, goalId: goal.id, question: '旧数据问题？' });
-  goal = answerGoalQuestion({ memberDir, goalId: goal.id, answer: '旧答案' }).goal;
-  const restored = restoreGoalRevision({ memberDir, goalId: goal.id, revision: 1 });
+  const asked = await askGoalQuestion({ memberDir, goalId: goal.id, question: '旧数据问题？' });
+  goal = (await answerGoalQuestion({ memberDir, goalId: goal.id, answer: '旧答案' })).goal;
+  const restored = await restoreGoalRevision({ memberDir, goalId: goal.id, revision: 1 });
   assert.equal(restored.clarification.questions.length, 1);
   assert.equal(restored.clarification.questions[0].answer, '旧答案');
 });
 
-test('Goal Revision：expectedRevision 拒绝过期确认/选策略/批准，Plan Revision 也要匹配', () => {
+test('Goal Revision：expectedRevision 拒绝过期确认/选策略/批准，Plan Revision 也要匹配', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  let goal = createGoal({ memberDir, input: { title: '并发确认' } });
-  const s1 = proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: 'A', summary: 'a' } }).strategy;
-  proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: 'B', summary: 'b' } });
+  let goal = await createGoal({ memberDir, input: { title: '并发确认' } });
+  const s1 = (await proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: 'A', summary: 'a' } })).strategy;
+  await proposeStrategy({ memberDir, goalId: goal.id, strategy: { title: 'B', summary: 'b' } });
   const seenRevision = goal.revision;
-  goal = updateGoal({ memberDir, goalId: goal.id, patch: { desiredOutcome: '新版目标' } });
-  assert.throws(() => confirmGoal({ memberDir, goalId: goal.id, expectedRevision: seenRevision }), /GOAL_REVISION_CONFLICT/);
-  goal = confirmGoal({ memberDir, goalId: goal.id, expectedRevision: goal.revision });
+  goal = await updateGoal({ memberDir, goalId: goal.id, patch: { desiredOutcome: '新版目标' } });
+  await assert.rejects(() => confirmGoal({ memberDir, goalId: goal.id, expectedRevision: seenRevision }), /GOAL_REVISION_CONFLICT/);
+  goal = await confirmGoal({ memberDir, goalId: goal.id, expectedRevision: goal.revision });
   const seenGoalRev = goal.revision;
-  assert.throws(() => selectStrategy({ memberDir, goalId: goal.id, strategyId: s1.id, expectedRevision: seenGoalRev - 1 }), /GOAL_REVISION_CONFLICT/);
-  goal = selectStrategy({ memberDir, goalId: goal.id, strategyId: s1.id, expectedRevision: seenGoalRev });
-  const created = createPlan({ memberDir, goalId: goal.id, plan: { title: '计划', steps: ['一'] } });
+  await assert.rejects(() => selectStrategy({ memberDir, goalId: goal.id, strategyId: s1.id, expectedRevision: seenGoalRev - 1 }), /GOAL_REVISION_CONFLICT/);
+  goal = await selectStrategy({ memberDir, goalId: goal.id, strategyId: s1.id, expectedRevision: seenGoalRev });
+  const created = await createPlan({ memberDir, goalId: goal.id, plan: { title: '计划', steps: ['一'] } });
   goal = created.goal;
   let plan = created.plan;
-  const revised = revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { steps: ['一', '二'] }, reason: '改计划' });
+  const revised = await revisePlan({ memberDir, goalId: goal.id, planId: plan.id, patch: { steps: ['一', '二'] }, reason: '改计划' });
   goal = revised.goal; plan = revised.plan;
-  assert.throws(
+  await assert.rejects(
     () => approvePlan({ memberDir, goalId: goal.id, planId: plan.id, expectedRevision: goal.revision, expectedPlanRevision: 1 }),
     /PLAN_REVISION_CONFLICT/,
   );
-  assert.throws(
+  await assert.rejects(
     () => approvePlan({ memberDir, goalId: goal.id, planId: plan.id, expectedRevision: goal.revision - 1, expectedPlanRevision: plan.revision }),
     /GOAL_REVISION_CONFLICT/,
   );
-  assert.equal(approvePlan({ memberDir, goalId: goal.id, planId: plan.id, expectedRevision: goal.revision, expectedPlanRevision: plan.revision }).plan.approved, true);
+  assert.equal((await approvePlan({ memberDir, goalId: goal.id, planId: plan.id, expectedRevision: goal.revision, expectedPlanRevision: plan.revision })).plan.approved, true);
 });
 
-test('Goal 文件原子写：rename 失败保留备份并安全替换；恢复失败不静默覆盖', () => {
+test('Goal 文件原子写：rename 失败保留备份并安全替换；恢复失败不静默覆盖', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  const goal = createGoal({ memberDir, input: { title: '原子写' } });
+  const goal = await createGoal({ memberDir, input: { title: '原子写' } });
   const file = path.join(memberDir, 'goals', `${goal.id}.json`);
   const firstContent = fs.readFileSync(file, 'utf8');
   let calls = 0;
@@ -334,21 +334,21 @@ test('Goal 文件原子写：rename 失败保留备份并安全替换；恢复�
   assert.ok(fs.existsSync(`${file}.bak`), '备份文件要保留供人工恢复');
 });
 
-test('Goal 锁：活跃锁超时拒绝，遗留死锁能回收；损坏目标文件不静默覆盖', () => {
+test('Goal 锁：活跃锁超时拒绝，遗留死锁能回收；损坏目标文件不静默覆盖', async () => {
   const base = scratch();
   const memberDir = path.join(base, 'member');
-  let goal = createGoal({ memberDir, input: { title: '锁测试' } });
+  let goal = await createGoal({ memberDir, input: { title: '锁测试' } });
   const lock = path.join(memberDir, 'goals', `${goal.id}.json.lock`);
   fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
-  assert.throws(() => updateGoal({ memberDir, goalId: goal.id, patch: { title: '锁住' } }), /GOAL_LOCK_TIMEOUT/);
+  await assert.rejects(() => updateGoal({ memberDir, goalId: goal.id, patch: { title: '锁住' } }), /GOAL_LOCK_TIMEOUT/);
   // 死进程 pid 的锁可回收
   fs.writeFileSync(lock, JSON.stringify({ pid: 999999, at: new Date().toISOString() }));
-  goal = updateGoal({ memberDir, goalId: goal.id, patch: { title: '回收后更新' } });
+  goal = await updateGoal({ memberDir, goalId: goal.id, patch: { title: '回收后更新' } });
   assert.equal(goal.title, '回收后更新');
   // 损坏的 JSON 拒绝读取/覆盖
   const file = path.join(memberDir, 'goals', `${goal.id}.json`);
   fs.writeFileSync(file, '{ broken');
   assert.throws(() => getGoal(memberDir, goal.id), /GOAL_INVALID/);
-  assert.throws(() => updateGoal({ memberDir, goalId: goal.id, patch: { title: '覆盖坏文件' } }), /GOAL_INVALID/);
+  await assert.rejects(() => updateGoal({ memberDir, goalId: goal.id, patch: { title: '覆盖坏文件' } }), /GOAL_INVALID/);
   assert.equal(fs.readFileSync(file, 'utf8'), '{ broken');
 });
