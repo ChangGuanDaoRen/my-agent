@@ -22,7 +22,7 @@ process.env.MY_KEY_DIR = home;
 
 const { createNarrator, takeNarration } = await import('../server/narrate.mjs');
 
-const MEMBER = { id: 'm-test', model: { provider: 'fake', model: 'fake-1' } };
+const MEMBER = { id: 'm-test', model: { provider: 'fake', model: 'fake-1' }, narration: true };
 const SESSION = { id: 's-test' };
 
 function sseResponse(frames) {
@@ -101,22 +101,22 @@ test('一个思考轮次里的多个工具只发一次请求，内容含结果',
   narrator.close();
 });
 
-test('Host 显式关闭旁白（member.narration=false）时不再发请求（区域仍由前端常驻）', async () => {
+test('旁白默认关闭：未显式开启（member.narration !== true）就不发请求；MY_AGENT_NARRATE=off 也关', async () => {
   const seen = [];
   installFetch(seen);
   const got = [];
   const narrator = createNarrator({
-    member: { ...MEMBER, id: 'm-off', narration: false },
+    member: { ...MEMBER, id: 'm-default', narration: undefined },
     session: { id: 's-off' }, text: '随便',
     emit: (event) => got.push(event),
   });
   narrator.observe({ type: 'tool_call', callId: 'c1', tool: 'read', input: { path: 'C:/x.mjs' } });
   narrator.observe({ type: 'status', phase: 'step_start', step: 2 });
   await new Promise((resolve) => setTimeout(resolve, 120));
-  assert.equal(seen.length, 0, '关了开关还在发旁白请求');
+  assert.equal(seen.length, 0, '默认关闭却还在发旁白请求');
   assert.equal(got.length, 0);
   assert.equal(takeNarration({ id: 'm-off' }, { id: 's-off' }), null);
-  // MY_AGENT_NARRATE=off 也能全局关闭（不依赖某个 MCP 是否存在）
+  // MY_AGENT_NARRATE=off 也能全局关闭
   process.env.MY_AGENT_NARRATE = 'off';
   const seen2 = [];
   installFetch(seen2);

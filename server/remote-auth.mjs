@@ -75,6 +75,15 @@ function normalizeTotp(value) {
   return typeof value === 'string' ? value.toUpperCase().replace(/[\s=]/g, '') : '';
 }
 
+function resolveCookieTtlMs(data) {
+  const envDays = Number(process.env.MY_AGENT_REMOTE_COOKIE_TTL_DAYS);
+  const vaultDays = Number(data?.cookieTtlDays);
+  const days = Number.isFinite(envDays) && envDays > 0 ? envDays
+    : (Number.isFinite(vaultDays) && vaultDays > 0 ? vaultDays : 30);
+  // 可配置有效期：1～90 天（越界夹回），避免误配成永久或瞬间过期。
+  return Math.round(Math.min(Math.max(days, 1), 90) * 24 * 60 * 60 * 1000);
+}
+
 function validateCreds(data, where) {
   if (!data || typeof data !== 'object') throw new Error(`${where} 不是对象`);
   const secret = typeof data.secret === 'string' ? data.secret.trim() : '';
@@ -85,7 +94,7 @@ function validateCreds(data, where) {
   if (!B32_KEY.test(totp)) throw new Error(`${where}.totp 不是合法 base32`);
   const cookieKey = typeof data.cookieKey === 'string' ? data.cookieKey.trim() : '';
   if (!HEX64.test(cookieKey)) throw new Error(`${where}.cookieKey 必须是 64 位 hex`);
-  return { secret, totp, cookieKey };
+  return { secret, totp, cookieKey, cookieTtlMs: resolveCookieTtlMs(data) };
 }
 
 export function loadCreds({ file = defaultVaultFile(), section = VAULT_SECTION } = {}) {
@@ -111,6 +120,17 @@ export function createRemoteAuth(options = {}) {
   const secretDigest = Buffer.from(sha256Hex(creds.secret), 'utf8');
   const now = options.now || (() => Date.now());
   const locks = new Map();
+  // 已签发 cookie 的会话表（sid → { exp, createdAt }）：
+  // 撤销当前会话 / 全部会话靠它；只在进程内存里，面板重启后需要重新登录（凭据轮换同理使旧签名失效）。
+  const sessions = new Map();
+  const cookieTtlMs = Math.max(60_000, Number(options.cookieTtlMs) > 0 ? Number(options.cookieTtlMs) : creds.cookieTtlMs);
+
+  function pruneSessions() {
+    const t = now();
+    for (const [sid, item] of sessions) {
+      if (item.exp <= t) sessions.delete(sid);
+    }
+  }
 
   function verifySecret(input) {
     const given = Buffer.from(sha256Hex(typeof input === 'string' ? input.trim() : ''), 'utf8');
@@ -174,10 +194,12 @@ export function createRemoteAuth(options = {}) {
     return crypto.createHmac('sha256', cookieKey).update(payload).digest();
   }
 
-  // 格式：v1.<expMs>.<nonceHex>.<sigB64url>
-  function makeCookie(ttlMs = COOKIE_TTL_MS) {
+  // 格式：v1.<expMs>.<sidHex>.<sigB64url>；sid 登记进 sessions，撤销后立即失效。
+  function makeCookie(ttlMs = cookieTtlMs) {
+    pruneSessions();
     const exp = now() + ttlMs;
-    const nonce = crypto.randomBytes(9).toString('hex');
+    const nonce = crypto.randomBytes(12).toString('hex');
+    sessions.set(nonce, { exp, createdAt: now() });
     const payload = `v1.${exp}.${nonce}`;
     return `${payload}.${b64url(hmac(payload))}`;
   }
@@ -199,7 +221,31 @@ export function createRemoteAuth(options = {}) {
     const exp = Number(expStr);
     if (!Number.isFinite(exp)) return { ok: false, reason: 'malformed' };
     if (exp <= now()) return { ok: false, reason: 'expired', exp };
-    return { ok: true, exp };
+    const session = sessions.get(nonce);
+    if (!session) return { ok: false, reason: 'revoked' };
+    if (session.exp <= now()) {
+      sessions.delete(nonce);
+      return { ok: false, reason: 'expired', exp: session.exp };
+    }
+    return { ok: true, exp, sid: nonce };
+  }
+
+  /** 撤销一个会话（当前会话退出/撤销用）。 */
+  function revokeSession(sid) {
+    if (!sid) return false;
+    return sessions.delete(String(sid));
+  }
+
+  /** 撤销全部会话。返回被撤销的数量。 */
+  function revokeAllSessions() {
+    const count = sessions.size;
+    sessions.clear();
+    return count;
+  }
+
+  function sessionCount() {
+    pruneSessions();
+    return sessions.size;
   }
 
   return {
@@ -212,8 +258,11 @@ export function createRemoteAuth(options = {}) {
     recordSuccess,
     makeCookie,
     checkCookie,
+    revokeSession,
+    revokeAllSessions,
+    sessionCount,
     currentCode: () => totpAt(totpSecret, now() / 1000),
-    constants: { TOTP_STEP_S, TOTP_DIGITS, TOTP_WINDOW, COOKIE_TTL_MS, LOCK_AFTER_FAILS, LOCK_MS },
+    constants: { TOTP_STEP_S, TOTP_DIGITS, TOTP_WINDOW, COOKIE_TTL_MS: cookieTtlMs, LOCK_AFTER_FAILS, LOCK_MS },
   };
 }
 

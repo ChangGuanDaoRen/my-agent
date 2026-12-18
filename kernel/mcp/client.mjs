@@ -12,7 +12,7 @@ import fs from 'node:fs/promises';
 import pathMod from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { safeChildEnv } from '../child-env.mjs';
+import { mcpChildEnv } from '../child-env.mjs';
 
 // 协议协商：先试 MCP 2026-07-28 无握手 server/discover；老服务不认这个方法时
 // 回退到旧版 initialize（支持 2025-11-25 及更早握手），不强制一端只支持一种。
@@ -99,9 +99,9 @@ export function connect(spec, options = {}) {
   function spawnChild() {
     child = spawn(spec.command, spec.args ?? [], {
       cwd: spec.cwd,
-      // 只给 MCP 子进程基础运行环境 + 该服务显式配置的 env / 任务 env，
+      // 只给 MCP 子进程基础运行环境 + 该服务显式配置的 env / 任务 env（env:/vault: 引用先解析），
       // 不把 Host 进程里的模型 Key、token 等无关敏感环境变量整份继承下去。
-      env: safeChildEnv(spec.env ?? {}),
+      env: mcpChildEnv(spec.env ?? {}),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });

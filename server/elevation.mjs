@@ -1,11 +1,12 @@
 // 管理员档位：独立提升运行环境的启动、状态、通信与关闭。
 // 主 Host 始终以普通用户运行；只有特派委员切到 admin 且用户确认后，才通过 Windows RunAs(UAC) 启动独立进程。
 //
-// 认证令牌只存在于两个进程内存里（Host 的 TOKENS 表 + 提升进程自己读走的 token）；
+// 认证令牌只存在于两个进程内存里（Host 的 TOKENS 表 + 提升进程自己取走的 token）；
 // 落盘的 discovery 文件只放运行状态（pid/端口/时间/委员 id），不含令牌。
-// 启动握手的临时令牌文件放系统临时目录，worker 读完立即删除，不放委员目录。
+// 启动握手是一次性、短时有效的本机 loopback HTTP：Host 只在内存里留令牌，
+// 提升进程启动后凭随机 nonce 的握手地址取一次令牌，取完即关闭；令牌不落盘。
 import fs from 'node:fs';
-import os from 'node:os';
+import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -123,6 +124,45 @@ async function waitForWorker(memberDir, token, timeoutMs) {
 }
 
 /**
+ * 一次性、短时有效的本机握手：提升进程启动后凭随机 nonce 的 URL 取一次令牌，取完即关。
+ * 令牌不写磁盘；只响应 127.0.0.1 上第一个拿到 nonce 的请求，过期或已领取都拒绝。
+ * 残余风险：握手 URL（nonce，不是令牌）会出现在提升进程命令行参数里，同一 Windows 用户身份下
+ * 其他进程可能通过进程列表看到它；所以 nonce 一次性、TTL 很短（与启动超时一致，上限 120s）。
+ */
+export async function createElevationHandshake(token, { ttlMs = 60_000 } = {}) {
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const expiresAt = Date.now() + ttlMs;
+  let claimed = false;
+  const server = http.createServer((req, res) => {
+    const json = (status, obj) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(obj));
+    };
+    if (req.method !== 'GET' || req.url !== `/handshake/${nonce}`) return json(404, { error: 'NOT_FOUND' });
+    if (claimed) return json(410, { error: 'ALREADY_CLAIMED' });
+    if (Date.now() > expiresAt) return json(410, { error: 'EXPIRED' });
+    claimed = true;
+    return json(200, { token });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const port = server.address().port;
+  return {
+    url: `http://127.0.0.1:${port}/handshake/${nonce}`,
+    claimed: () => claimed,
+    expired: () => Date.now() > expiresAt,
+    close: () => {
+      try {
+        server.close();
+        server.closeAllConnections?.();
+      } catch { /* 已关 */ }
+    },
+  };
+}
+
+/**
  * 启动独立提升运行进程。生产路径用 PowerShell Start-Process -Verb RunAs；
  * 测试可设 MY_AGENT_ELEVATION_TEST_DIRECT=1 直接 spawn（不经过 UAC，只用于验证协议与生命周期）。
  * 返回的句柄里没有令牌：令牌只留在本进程内存里，对外一律不外泄。
@@ -149,10 +189,9 @@ export async function startElevatedWorker({
   }
   try { fs.unlinkSync(discoveryPath(memberDir)); } catch { /* stale */ }
   const token = crypto.randomBytes(32).toString('hex');
-  // 握手文件放系统临时目录：委员目录对普通委员可读，凭据不许落在那儿。
-  const tokenFile = path.join(os.tmpdir(), `my-agent-elevation-${process.pid}-${crypto.randomBytes(6).toString('hex')}.token`);
-  fs.writeFileSync(tokenFile, token, { encoding: 'utf8', mode: 0o600 });
-  const args = [workerPath, '--elevated', '--member-dir', memberDir, '--home', root, '--token-file', tokenFile];
+  // 握手：一次性、短时有效的 loopback HTTP；令牌只在内存里，不落盘。
+  const handshake = await createElevationHandshake(token, { ttlMs: Math.min(Math.max(timeoutMs, 5_000), 120_000) });
+  const args = [workerPath, '--elevated', '--member-dir', memberDir, '--home', root, '--handshake', handshake.url];
   let launchedPid = null;
   try {
     if (direct) {
@@ -187,17 +226,16 @@ export async function startElevatedWorker({
     const found = await waitForWorker(memberDir, token, timeoutMs);
     if (!found) {
       if (launchedPid) await killProcessTree(launchedPid);
-      try { fs.unlinkSync(tokenFile); } catch { /* 已删 */ }
       try { fs.unlinkSync(discoveryPath(memberDir)); } catch { /* ignore */ }
       throw new Error('ELEVATION_START_TIMEOUT:提升进程未在时限内就绪（可能 UAC 被取消或启动失败）');
     }
     setElevationToken(memberDir, token);
-    fs.rmSync(tokenFile, { force: true });
     return { pid: found.pid, port: found.port, startedAt: found.startedAt, reused: false };
   } catch (error) {
     forgetElevationToken(memberDir);
-    fs.rmSync(tokenFile, { force: true });
     throw error;
+  } finally {
+    handshake.close();
   }
 }
 

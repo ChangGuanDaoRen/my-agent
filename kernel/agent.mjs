@@ -7,7 +7,9 @@ import { createRuntime } from './mcp/manager.mjs';
 import { isParallelReadOnly, isPlanAllowed, isToolAllowedForMember } from './mcp/policy.mjs';
 import { composeSystemPrompt } from './prompt/composer.mjs';
 import { sessionExecutionContext } from './execution-context.mjs';
-import { loadHistory, appendHistory, rewriteHistory, sessionFile, appendEvent } from './session.mjs';
+import { appendHistory, sessionFile, appendEvent } from './session.mjs';
+import { loadActiveLine } from './conversation.mjs';
+import { defaultHookRegistry } from './hooks.mjs';
 import { queueFileOf, takeQueue, appendQueueMany } from './queue.mjs';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -85,13 +87,21 @@ function withReasoning(message, reasoning, llm) {
  * 发给上游前按当前 provider 修剪历史：
  * DeepSeek 要 reasoning_content，别的提供方多数不认识这个字段（严格的会直接 400）。
  * 会话中途换模型时，历史里可能还留着上一个模型写下的字段，发之前统一摘掉。
+ * Host 内部字段（_mid / _line 等下划线开头）永远不发给上游。
  */
 function messagesForWire(messages, llm) {
-  if (llm?.reasoningContent) return messages;
   return messages.map((message) => {
-    if (!message || typeof message !== 'object' || !('reasoning_content' in message)) return message;
-    const { reasoning_content: _drop, ...rest } = message;
-    return rest;
+    if (!message || typeof message !== 'object') return message;
+    const hasInternal = Object.keys(message).some((key) => key.startsWith('_'));
+    const dropReasoning = !llm?.reasoningContent && 'reasoning_content' in message;
+    if (!hasInternal && !dropReasoning) return message;
+    const clean = {};
+    for (const [key, value] of Object.entries(message)) {
+      if (key.startsWith('_')) continue;
+      if (key === 'reasoning_content' && dropReasoning) continue;
+      clean[key] = value;
+    }
+    return clean;
   });
 }
 
@@ -251,182 +261,11 @@ function withVision(text, model, attachmentList, declared) {
   };
 }
 
-// ---------------- 上下文自动压缩 ----------------
-// 为什么需要：这一版把整轮消息（含工具调用结果）都落盘了，会话一长就会把上下文撑爆。
-// 规则：按模型真实 contextWindow 算预算，超过比例就压较老的一段，只留最近一段；原文先备份，不丢。
-// 以前写死 12K token：1M 上下文的模型还没用上一成就在压，每压一次多花一次模型调用。
-const COMPACT_FALLBACK_TRIGGER_TOKENS = 12000;
-const COMPACT_FALLBACK_TRIGGER_BYTES = 80 * 1024;
-const COMPACT_FALLBACK_KEEP_BYTES = 24 * 1024;
-
-function clampRatio(value, fallback) {
-  const num = Number(value);
-  if (!Number.isFinite(num) || num <= 0 || num >= 1) return fallback;
-  return num;
-}
-
-/**
- * 压缩预算：触发阈值、保留量都从模型声明来。
- *   contextWindow  模型声明的上下文（tokens）
- *   maxTokens      输出预留（tokens）
- *   compactAtTokens 绝对阈值（可选，按模型或 provider 配）
- *   compactRatio   触发比例（默认 0.75，直接作用在 contextWindow 上：到 75% 就压）
- *   keepRecentRatio 保留最近一段的比例（默认 0.15）
- * 没有 contextWindow 时退回老的字节、token 阈值（手机上的小模型、未声明的自定义端点）。
- */
-export function compactBudget(llm = {}) {
-  const context = Number(llm.contextWindow);
-  const maxOut = Number(llm.maxTokens);
-  const reserve = Number.isFinite(maxOut) && maxOut > 0 ? maxOut : 0;
-  const usable = Number.isFinite(context) && context > 0 ? Math.max(0, Math.floor(context - reserve)) : 0;
-  // 委员长要求：到上下文 75% 再压。输出预留仍然守（不能压到一半把窗口顶爆），
-  // 所以取「75% 上下文」与「窗口减输出预留」里更小的那个。
-  const ratio = clampRatio(llm.compactRatio, 0.75);
-  const keepRatio = clampRatio(llm.keepRecentRatio, 0.15);
-  const absolute = Number(llm.compactAtTokens);
-  const byRatio = context > 0 ? Math.floor(context * ratio) : 0;
-  const triggerTokens = Number.isFinite(absolute) && absolute > 0
-    ? Math.floor(absolute)
-    : (context > 0 ? Math.max(1, Math.min(byRatio, usable > 0 ? usable : byRatio)) : COMPACT_FALLBACK_TRIGGER_TOKENS);
-  const keepTokens = Math.max(6000, Math.floor(triggerTokens * keepRatio));
-  return {
-    contextWindow: Number.isFinite(context) && context > 0 ? context : null,
-    usable,
-    triggerTokens,
-    keepTokens,
-    // 没有 contextWindow 的模型仍用字节兜底：字节比 token 估得准一点
-    triggerBytes: usable > 0 ? null : COMPACT_FALLBACK_TRIGGER_BYTES,
-    keepBytes: usable > 0 ? null : COMPACT_FALLBACK_KEEP_BYTES,
-  };
-}
-
-/** 粗估 token：中文约 2 字/token，英文约 4 字符/token，混排取 2.5 作除数。 */
-function estimateTokens(messages) {
-  try {
-    return Math.ceil(JSON.stringify(messages).length / 2.5);
-  } catch {
-    return 0;
-  }
-}
-
-function sizeOf(value) {
-  try {
-    return Buffer.byteLength(JSON.stringify(value), 'utf8');
-  } catch {
-    return 0;
-  }
-}
-
-export function flattenForSummary(messages) {
-  const parts = [];
-  for (const item of messages) {
-    if (item.role === 'tool') {
-      // 先裁再摘：工具结果只留 300 字，但把里面的绝对路径捞出来——摘要里丢了路径，
-      // 压缩后委员就再也找不到那份成品或日志了。
-      const raw = String(item.content ?? '');
-      const paths = [...new Set((raw.match(/[A-Za-z]:[\\/][^\s"'，；）]+/g) ?? []).slice(0, 3))];
-      const hint = paths.length ? `；路径：${paths.join('、')}` : '';
-      parts.push(`工具结果：${raw.slice(0, 300)}${hint}`);
-      continue;
-    }
-    const content = typeof item.content === 'string' ? item.content : '';
-    const calls = Array.isArray(item.tool_calls) ? item.tool_calls.map((c) => c.function?.name).filter(Boolean) : [];
-    parts.push(`${item.role}: ${content.slice(0, 1200)}${calls.length ? ` [调用 ${calls.join('、')}]` : ''}`);
-  }
-  return parts.join(String.fromCharCode(10));
-}
-
-async function summarizeOlder(messages, llm, signal, emit, onUsage) {
-  let out = '';
-  try {
-    for await (const chunk of streamChat({
-      baseUrl: llm.baseUrl,
-      apiKey: llm.apiKey,
-      model: llm.model,
-      thinking: llm.thinking,
-      messages: [
-        {
-          role: 'system',
-          content: [
-            '你在压缩一段正在进行的对话。只输出摘要，不要客套。',
-            '必须保留：用户明确的要求与决定、已确认的事实（路径、读数、结论）、未完成的事、失败的原因。',
-            '可以删掉：寒暄、重复、工具输出的细节、已经作废的方案。',
-            '用中文，尽量短，不超过 1500 字。',
-          ].join(String.fromCharCode(10)),
-        },
-        { role: 'user', content: flattenForSummary(messages) },
-      ],
-      temperature: 0,
-      maxTokens: 2000,
-      signal,
-    })) {
-      if (chunk.type === 'text') out += chunk.text;
-      else if (chunk.type === 'usage' && onUsage) onUsage(chunk.usage);
-    }
-  } catch (error) {
-    if (error?.name === 'AbortError') throw error; // 停止时不要再往下走「总结失败、保持原样」
-    emit?.({ type: 'status', phase: 'compact_error', error: String(error?.message ?? error) });
-    return '';
-  }
-  return out.trim();
-}
-
-async function compactHistory({ memberDir, sessionId, history, llm, emit, signal, onUsage }) {
-  if (history.length < 8) return history;
-  // 小上下文模型（手机上的 8K 级服务）压不了：压缩请求本身就会超过 ctx，白跑一轮。
-  if (Number.isFinite(llm?.contextWindow) && llm.contextWindow <= 16384) {
-    emit?.({ type: 'status', phase: 'compact_skipped', reason: 'model_context_too_small', contextWindow: llm.contextWindow });
-    return history;
-  }
-  const bytes = sizeOf(history);
-  const tokens = estimateTokens(history);
-  const budget = compactBudget(llm);
-  if (tokens < budget.triggerTokens) return history;
-  if (budget.triggerBytes !== null && bytes < budget.triggerBytes) return history;
-
-  // 从尾部往前保留最近的一段；切分点不要落在一半的工具调用上
-  let keep = [];
-  let keepTokens = 0;
-  let keepBytes = 0;
-  for (let index = history.length - 1; index >= 0; index -= 1) {
-    const messageTokens = estimateTokens([history[index]]);
-    const size = sizeOf(history[index]);
-    const tooBig = budget.keepBytes === null
-      ? (keep.length >= 4 && keepTokens + messageTokens > budget.keepTokens)
-      : (keep.length >= 4 && keepBytes + size > budget.keepBytes);
-    if (tooBig) break;
-    keep.unshift(history[index]);
-    keepTokens += messageTokens;
-    keepBytes += size;
-  }
-  // 切分点后面紧跟 tool 结果时，把它连同前面的 assistant(tool_calls) 一起交给摘要那一段，
-  // 否则保留区会以一条孤立的 tool 消息开头，下一轮请求直接被上游拒。
-  while (keep.length > 0 && keep[0].role === 'tool') keep.shift();
-  const older = history.slice(0, history.length - keep.length);
-  if (older.length < 4 || keep.length === 0) return history;
-
-  emit?.({ type: 'status', phase: 'compacting', olderMessages: older.length, bytesBefore: bytes, tokensBefore: tokens, triggerTokens: budget.triggerTokens, keepTokens: budget.keepTokens });
-  const summary = await summarizeOlder(older, llm, signal, emit, onUsage);
-  if (summary === '') {
-    // 总结失败（或返回空）：保持原样，并把原因明确报出来，不静默丢历史
-    emit?.({ type: 'status', phase: 'compact_failed', reason: 'empty_summary' });
-    return history;
-  }
-
-  const merged = [
-    { role: 'user', content: `## 之前对话的摘要（自动压缩，原文已备份）${String.fromCharCode(10, 10)}${summary}` },
-    { role: 'assistant', content: '好，我接着这个摘要往下做。' },
-    ...keep,
-  ];
-
-  const file = sessionFile(memberDir, sessionId);
-  try {
-    fs.copyFileSync(file, `${file}.before-compact-${Date.now()}.bak`);
-  } catch {}
-  rewriteHistory(memberDir, sessionId, merged);
-  emit?.({ type: 'status', phase: 'compacted', bytesAfter: sizeOf(merged), bytesBefore: bytes });
-  return merged;
-}
+// ---------------- 上下文管理（内嵌 Context Manager） ----------------
+// 自动压缩、手动压缩、恢复与活动投影都归 kernel/context/；原文（kernel/<sid>.jsonl）不再被压缩改写。
+// 这里保留旧导出（compactBudget / flattenForSummary）给既有调用与测试。
+export { compactBudget, flattenForSummary } from './context/index.mjs';
+import { prepareActiveContext, buildContextBreakdown, estimateMessagesTokens, buildContextPlan, partsFromPromptSections } from './context/index.mjs';
 
 /**
  * 本轮用量累加器：一步一次请求，每次都要把这一步的 usage 加进来。
@@ -434,17 +273,22 @@ async function compactHistory({ memberDir, sessionId, history, llm, emit, signal
  * （2026-12-13 实测：19 个有读数的轮次里 6 个是多步，少记 1.8～124 倍）。
  */
 function newUsageTotal() {
-  return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, steps: 0 };
+  // known 区分「真实 0」与「提供方没给这个字段」：缺失字段不能当成 0 展示。
+  return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, steps: 0, known: { cached: false, reasoning: false } };
 }
 
 function addUsage(total, usage) {
   if (!usage || typeof usage !== 'object') return;
+  if (!total.known) total.known = { cached: false, reasoning: false };
+  const given = (value) => value !== undefined && value !== null && Number.isFinite(Number(value));
   const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
   total.prompt_tokens += num(usage.prompt_tokens);
   total.completion_tokens += num(usage.completion_tokens);
   total.total_tokens += num(usage.total_tokens);
-  total.cached_tokens += num(usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens);
-  total.reasoning_tokens += num(usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens);
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens;
+  if (given(cached)) { total.cached_tokens += num(cached); total.known.cached = true; }
+  const reasoning = usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens;
+  if (given(reasoning)) { total.reasoning_tokens += num(reasoning); total.known.reasoning = true; }
   total.steps += 1;
 }
 
@@ -471,15 +315,59 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   const roleAllowed = tools.filter((tool) => isToolAllowedForMember(tool, turnMember));
   const availableTools = planMode ? roleAllowed.filter((tool) => isPlanAllowed(tool, { stage: planStage })) : roleAllowed;
 
-  const historyTask = compactHistory({ memberDir, sessionId, history: loadHistory(memberDir, sessionId), llm, emit, signal, onUsage: (usage) => addUsage(turnUsage, usage) });
-  const [history, composed] = await Promise.all([
+  // 上下文管理：先算活动投影；到阈值时由 Context Manager 自动压缩较早历史（原文保留、摘要失败不改上下文）。
+  // 会话行（conversation line）：只把当前活动行的消息交给模型；编辑/截断/分支后这里自动看到新投影。
+  const activeLine = loadActiveLine(memberDir, sessionId);
+  const lineId = activeLine.lineId;
+  // Hooks：生命周期扩展点（默认注册表为空；失败/超时不破坏主流程，不能修改权限）。
+  await defaultHookRegistry.run('turn.started', { memberId: member?.id ?? '', sessionId, lineId, mode: planMode ? 'research_plan' : 'normal' });
+  const historyTask = prepareActiveContext({
+    memberDir, sessionId, llm, emit, signal, branchId: lineId, activeMessages: activeLine.messages,
+    onUsage: (usage) => addUsage(turnUsage, usage),
+  });
+  const [contextResult, composed] = await Promise.all([
     historyTask,
     composeSystemPrompt({ member: turnMember, memberDir, sessionId, runtime: active, text, emit, planMode, researchStage: planStage }),
   ]);
+  const history = contextResult.messages;
+  if (contextResult.info?.compacted) {
+    await defaultHookRegistry.run('context.compacted', { sessionId, blockId: contextResult.info.blockId ?? null, lineId });
+  }
+  // 给面板/用量详情的上下文读数（估算；真实占用仍以模型返回的 usage.prompt_tokens 为准）。
+  const contextEstimate = {
+    activeTokens: contextResult.info?.activeTokens ?? null,
+    activeMessages: history.length,
+    source: 'estimate',
+    compacted: Boolean(contextResult.info?.compacted),
+    compactReason: contextResult.info?.reason ?? '',
+    blockId: contextResult.info?.blockId ?? null,
+    branchId: contextResult.info?.branchId ?? lineId,
+    lineId,
+    compressedTokens: contextResult.info?.compressedTokens ?? null,
+    recentTokens: contextResult.info?.recentTokens ?? null,
+  };
   let system = composed.text;
+  // Prompt 结构摘要（只记 section 名/来源/长度/估算 token 与指纹，不落正文，不含密钥；见 /prompt-diagnostics）
+  try {
+    appendEvent(memberDir, sessionId, {
+      type: 'prompt/structure',
+      sections: composed.meta.sections ?? [],
+      totalChars: composed.meta.totalChars ?? system.length,
+      totalTokens: composed.meta.totalTokens ?? null,
+      tokenSource: composed.meta.tokenSource ?? 'estimate',
+      fingerprint: composed.meta.fingerprint ?? null,
+      rulesFiles: composed.meta.rulesFiles ?? [],
+      rulesErrors: (composed.meta.rulesErrors ?? []).map((item) => ({ scope: item.scope, code: item.code })),
+      skills: composed.meta.skills ?? [],
+      mcpServices: composed.meta.mcpServices ?? [],
+      memoryPrefetched: Boolean(composed.meta.memoryPrefetched),
+      handoffLoaded: Boolean(composed.meta.handoffLoaded),
+      goals: (composed.meta.goals ?? []).length,
+      researchPlan: composed.meta.researchPlan ?? null,
+    });
+  } catch { /* 诊断记录失败不影响本轮 */ }
   if (planMode) emit({ type: 'status', phase: 'plan_mode', mode: 'research_plan', stage: planStage, blockedTools: tools.length - availableTools.length });
   else if (roleAllowed.length < tools.length) emit({ type: 'status', phase: 'permission_policy', permissionLevel: turnMember.kind === 'central' ? 'central' : (turnMember.profile?.permissionLevel ?? 'restricted'), blockedTools: tools.length - roleAllowed.length });
-  system += `${String.fromCharCode(10, 10)}长任务（跨多轮、会换模型、中途要停）在阶段完成时用 handoff_update 记一笔：目标、验收、已核实事实（带来源）、已完成、产物路径、失败、未决、下一步；只记结论与指针，推断标 verified:false。`;
 
   const messages = [
     // 系统提示词为空时不要塞一条空 system 消息：多数服务会把它当真，白白占一个位置的解析成本。
@@ -498,11 +386,53 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
     messages[turnStart] = { role: 'user', content: '（用户附了附件，但没有可以读取的内容）' };
   }
   // 用户原话产生即落盘（pi 的做法：每条消息 append 一次，不等整轮结束）
-  appendHistory(memberDir, sessionId, [messages[turnStart]]);
+  appendHistory(memberDir, sessionId, [messages[turnStart]], { lineId });
   // memory_context 在记忆已注入时隐藏，避免模型重复调用；人格/规则/技能索引不是模型工具，由 Host 直接组装。
   const hiddenTools = new Set();
   if (composed.meta?.memoryPrefetched) hiddenTools.add('mcp__memory__memory_context');
   const chatTools = availableTools.filter((tool) => !hiddenTools.has(tool.name));
+  // 上下文预算拆分（本地估算）：System Prompt、历史消息、当前输入、附件、工具 Schema、输出预留分开记，供诊断与详情展示。
+  let budgetBreakdown = null;
+  try {
+    budgetBreakdown = buildContextBreakdown({
+      llm,
+      systemChars: typeof system === 'string' ? system.length : 0,
+      historyTokens: estimateMessagesTokens(history),
+      inputChars: text.length,
+      attachmentChars: (Array.isArray(attachments) ? attachments : []).reduce((sum, item) => sum + (Number.isFinite(Number(item?.size)) ? Number(item.size) : 0), 0),
+      tools: chatTools,
+    });
+  } catch { /* 预算拆分失败不影响本轮 */ }
+  // 上下文编排分区计划（本地估算）：把 Prompt 各段、历史、压缩块、记忆、工具 Schema、附件分到 14 个分区；
+  // mandatory 分区（system/persona/rules/output_reserve）不会被预算裁剪；超预算时只给建议并记事件。
+  let contextPlan = null;
+  try {
+    const parts = partsFromPromptSections(composed.meta?.sections ?? []);
+    parts.recent_history = contextResult.info?.recentTokens ?? estimateMessagesTokens(history);
+    parts.compressed_history = contextResult.info?.compressedTokens ?? 0;
+    parts.tool_schema = (parts.tool_schema ?? 0) + (budgetBreakdown?.sections?.tools?.tokens ?? 0);
+    parts.attachments = (parts.attachments ?? 0) + (budgetBreakdown?.sections?.attachments?.tokens ?? 0);
+    parts.task = (parts.task ?? 0) + (budgetBreakdown?.sections?.input?.tokens ?? 0);
+    contextPlan = buildContextPlan({
+      llm,
+      parts,
+      extra: {
+        sources: {
+          persona: 'member/persona.md + memory/core.md',
+          rules: 'agent-rules + 项目 AGENTS.md',
+          recent_history: 'kernel/<sid>.jsonl（活动投影）',
+          compressed_history: 'Context Manager 压缩块',
+          memory: 'memory MCP 预取（参考资料）',
+          skills: 'agent-skills 索引（按需 skill_load）',
+          tool_schema: 'MCP 工具 Schema + 服务自述',
+          attachments: 'data/uploads',
+        },
+      },
+    });
+    if (contextPlan.overWindow) {
+      emit({ type: 'status', phase: 'context_over_budget', window: contextPlan.window, totalUsed: contextPlan.totalUsed, suggestions: contextPlan.suggestions, source: 'estimate' });
+    }
+  } catch { /* 分区计划失败不影响本轮 */ }
 
   let answer = '';
   let lastUsage = null;
@@ -534,7 +464,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const vision = withVision(label, llm.model, item.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
       const message = { role: 'user', content: vision?.parts ?? vision?.text ?? label };
       messages.push(message);
-      appendHistory(memberDir, sessionId, [message]);
+      appendHistory(memberDir, sessionId, [message], { lineId });
     }
     emit({ type: 'steer_applied', count: items.length, ids: items.map((item) => item.id), text: items.map((item) => item.text).join(String.fromCharCode(10)) });
     appendEvent(memberDir, sessionId, { type: 'steer/applied', count: items.length, ids: items.map((item) => item.id) });
@@ -557,6 +487,8 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       // 推理内容单独累积：DeepSeek 思考模式要求下一轮把 assistant 的 reasoning_content
       // 原样带回去（带 tools 时缺了直接 400）。只进模型历史，不进界面 transcript。
       let stepReasoning = '';
+      let stepSummary = '';
+      await defaultHookRegistry.run('beforeModelCall', { step, model: llm.model, messageCount: messages.length, toolCount: chatTools.length });
 
       for await (const chunk of streamChat({
         baseUrl: llm.baseUrl,
@@ -583,6 +515,12 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           emit({ type: 'thinking', text: chunk.text });
           continue;
         }
+        if (chunk.type === 'thinking_summary') {
+          // 模型显式给出的用户可读摘要：界面优先展示它，不拿原始 reasoning_content 当解释文本。
+          stepSummary += chunk.text;
+          emit({ type: 'thinking_summary', text: chunk.text });
+          continue;
+        }
         if (chunk.type === 'usage') {
           lastUsage = chunk.usage;
           stepUsage = chunk.usage;
@@ -596,16 +534,22 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         }
         if (chunk.type === 'tool_call') {
           const key = chunk.index ?? 0;
-          const current = calls.get(key) ?? { id: '', name: '', args: '' };
+          const current = calls.get(key) ?? { id: '', name: '', args: '', announcedId: '' };
           if (chunk.id) current.id = chunk.id;
           if (chunk.name) current.name = chunk.name;
           current.args += chunk.args ?? '';
+          // 真正的工具生命周期：模型还在吐参数阶段就先发一条 tool_pending，界面立刻出现「准备参数」行。
+          if (!current.announcedId && (current.id || current.name)) {
+            current.announcedId = current.id || `call_${step}_${key}`;
+            emit({ type: 'tool_pending', callId: current.announcedId, tool: current.name || '', step, at: Date.now() });
+          }
           calls.set(key, current);
         }
       }
 
       if (stepUsage) { addUsage(turnUsage, stepUsage); stepUsage = null; }
       emit({ type: 'status', phase: 'step_end', turn: 1, step, usage: lastUsage ?? undefined });
+      await defaultHookRegistry.run('afterModelResponse', { step, textChars: stepText.length, hasToolCalls: calls.size > 0, usage: lastUsage ?? null });
       appendEvent(memberDir, sessionId, { type: 'step/end', step, usage: lastUsage ?? null, ms: Date.now() - stepStartedAt });
       // 每一步的正文也落盘，别等整轮结束（面板重启会打断 finally）。
       if (stepText !== '') appendEvent(memberDir, sessionId, { type: 'step/text', step, text: stepText });
@@ -615,7 +559,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         if (stepText !== '') {
           const reply = withReasoning({ role: 'assistant', content: stepText }, stepReasoning, llm);
           messages.push(reply);
-          appendHistory(memberDir, sessionId, [reply]);
+          appendHistory(memberDir, sessionId, [reply], { lineId });
         }
         // 模型刚交回正文时，队列里可能还压着指令（用户在最后一步发的）：
         // 先补指令/后续任务再收尾，不然这句话要等到下一轮才被看见。
@@ -634,7 +578,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           const vision = withVision(next.text, llm.model, next.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
           const message = { role: 'user', content: vision?.parts ?? vision?.text ?? next.text };
           messages.push(message);
-          appendHistory(memberDir, sessionId, [message]);
+          appendHistory(memberDir, sessionId, [message], { lineId });
           emit({ type: 'followup_started', id: next.id, text: next.text });
           appendEvent(memberDir, sessionId, { type: 'followup/start', id: next.id });
           answer = '';
@@ -648,7 +592,8 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const assistantCalls = [];
       for (const [index, call] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
         assistantCalls.push({
-          id: call.id || `call_${step}_${index}`,
+          // 用 tool_pending 时宣告过的 id 保持一致（上游 id 缺失时是我们自己生成的占位）。
+          id: call.announcedId || call.id || `call_${step}_${index}`,
           type: 'function',
           function: { name: call.name, arguments: call.args || '{}' },
         });
@@ -659,7 +604,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         tool_calls: assistantCalls,
       }, stepReasoning, llm);
       messages.push(assistantMessage);
-      appendHistory(memberDir, sessionId, [assistantMessage]);
+      appendHistory(memberDir, sessionId, [assistantMessage], { lineId });
       pendingToolCalls = new Set(assistantCalls.map((call) => call.id));
 
       if (!signatureCount) signatureCount = new Map();
@@ -705,6 +650,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           status = 'error';
           resultText = `没有这个工具：${call.function.name}`;
         } else {
+          await defaultHookRegistry.run('beforeToolCall', { callId: call.id, tool: call.function.name });
           try {
             if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
             // remember 由委员级 MCP 提供，它自己不知道当前会话；这里补给来源会话。
@@ -722,18 +668,19 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         return { call, status, resultText, ms: Date.now() - toolStartedAt };
       };
 
-      const finishToolCall = (outcome) => {
+      const finishToolCall = async (outcome) => {
         const { call, status, resultText, ms } = outcome;
         const clipped = clipResult(resultText);
         emit({ type: 'tool_result', callId: call.id, status, result: clipped, ms, bytes: Buffer.byteLength(resultText, 'utf8'), at: Date.now() });
         const toolMessage = { role: 'tool', tool_call_id: call.id, content: clipped };
         messages.push(toolMessage);
-        appendHistory(memberDir, sessionId, [toolMessage]);
+        appendHistory(memberDir, sessionId, [toolMessage], { lineId });
         pendingToolCalls.delete(call.id);
         appendEvent(memberDir, sessionId, {
           type: 'tool/result', callId: call.id, tool: call.function.name, status,
           ms, bytes: Buffer.byteLength(resultText, 'utf8'),
         });
+        await defaultHookRegistry.run('afterToolResult', { callId: call.id, tool: call.function.name, status, ms });
         // 交接写入发生在 MCP 进程里；内核只按工具名补一条事件，面板与后续排查能看到
         if (status === 'completed' && /(?:^|__)handoff_update$/.test(call.function.name)) {
           emit({ type: 'handoff_updated', at: new Date().toISOString() });
@@ -747,12 +694,12 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         const outcomes = await Promise.allSettled(toolCalls.map((item) => executeToolCall(item)));
         let abortError = null;
         for (const outcome of outcomes) {
-          if (outcome.status === 'fulfilled') finishToolCall(outcome.value);
+          if (outcome.status === 'fulfilled') await finishToolCall(outcome.value);
           else if (abortError === null) abortError = outcome.reason;
         }
         if (abortError !== null) throw abortError;
       } else {
-        for (const item of toolCalls) finishToolCall(await executeToolCall(item));
+        for (const item of toolCalls) await finishToolCall(await executeToolCall(item));
       }
     }
     if (!completed) {
@@ -766,12 +713,13 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const note = '本轮中止：工具没有执行';
       const toolMessage = { role: 'tool', tool_call_id: callId, content: note };
       messages.push(toolMessage);
-      appendHistory(memberDir, sessionId, [toolMessage]);
+      appendHistory(memberDir, sessionId, [toolMessage], { lineId });
       emit({ type: 'tool_result', callId, status: 'error', result: note, at: Date.now() });
       appendEvent(memberDir, sessionId, { type: 'tool/result', callId, status: 'error', skipped: true });
     }
     pendingToolCalls.clear();
     turnError = String(error?.message ?? error);
+    await defaultHookRegistry.run('turn.failed', { sessionId, lineId, error: turnError });
     throw error;
   } finally {
     if (ownRuntime) active.close();
@@ -786,10 +734,31 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       turnUsage: { ...turnUsage },
       answerChars: answer.length,
       model: llm.model,
+      provider: member?.model?.provider ?? null,
+      contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null,
       role: llm.role ?? null,
     });
   }
 
-  emit({ type: 'final', sessionId, reason: { kind: 'completed' }, model: llm.model, role: llm.role ?? null, text: answer, usage: lastUsage ?? undefined, turnUsage: { ...turnUsage }, durationMs: Date.now() - startedAt, firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null, mcpMs: active.stats?.mcpMs ?? null });
+  const contextInfo = {
+    ...contextEstimate,
+    promptTokens: lastUsage?.prompt_tokens ?? null,
+    contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null,
+    // 真实占用以本轮模型返回的 usage.prompt_tokens 为准；估算值只作参考（activeTokens/source=estimate 在 contextEstimate 里）。
+    usageSource: lastUsage?.prompt_tokens !== undefined ? 'usage' : null,
+    source: lastUsage?.prompt_tokens !== undefined ? 'usage' : 'estimate',
+    budget: budgetBreakdown ? {
+      sections: budgetBreakdown.sections,
+      estimatedInput: budgetBreakdown.estimatedInput,
+      estimatedWindowRatio: budgetBreakdown.estimatedWindowRatio,
+      source: budgetBreakdown.source,
+    } : null,
+    // 上下文分区计划（14 个分区，含优先级/信任级别/预算/是否可压缩/可丢弃/可恢复/适用范围）。
+    sections: contextPlan ? contextPlan.sections : null,
+    overBudget: contextPlan ? contextPlan.overWindow : null,
+    budgetSuggestions: contextPlan ? contextPlan.suggestions : null,
+  };
+  await defaultHookRegistry.run('turn.completed', { sessionId, lineId, answerChars: answer.length, usage: lastUsage ?? null, durationMs: Date.now() - startedAt });
+  emit({ type: 'final', sessionId, reason: { kind: 'completed' }, model: llm.model, provider: member?.model?.provider ?? null, contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null, role: llm.role ?? null, text: answer, usage: lastUsage ?? undefined, turnUsage: { ...turnUsage }, durationMs: Date.now() - startedAt, firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null, mcpMs: active.stats?.mcpMs ?? null, context: contextInfo });
   return answer;
 }

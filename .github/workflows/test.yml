@@ -1,6 +1,7 @@
 name: test
 
-# 本轮 Windows 专属：只跑 Windows 测试与真浏览器界面检查；不安排 Linux/macOS。
+# 本轮 Windows 专属：只跑 Windows 测试；界面验收（npm run ui:check）只连接本机 agent-browser 的共享 Chrome
+# （CDP 127.0.0.1:9235，同一 profile），CI runner 上没有这份 Chrome，所以不在 CI 里跑界面检查。
 on:
   push:
   pull_request:
@@ -15,4 +16,3 @@ jobs:
         with:
           node-version: '26'
       - run: npm test
-      - run: npm run ui:check

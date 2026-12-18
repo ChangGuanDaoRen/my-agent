@@ -24,6 +24,22 @@ import { listGoals, getGoal, createGoal, confirmGoal, selectStrategy, approvePla
 import { normalizeResearchPlan, applyResearchPlanAction, finalizeResearchPlanAfterTurn, RESEARCH_PLAN_STATE_LABELS } from '../kernel/research-plan.mjs';
 import { PERMISSION_LEVELS, permissionLevelOf } from '../kernel/permissions.mjs';
 import { redactExecutionContext, redactMemberExecutionContexts } from '../kernel/execution-context.mjs';
+import { reconcileJournal } from './turn-journal.mjs';
+import { replayTurnEvents } from './turn-events.mjs';
+import { regenerateTitle } from './session-title.mjs';
+import { appendEvent, loadEvents } from '../kernel/session.mjs';
+import { loadModel } from '../kernel/model.mjs';
+import {
+  ContextError, inspectContext, previewCompact, compactNow, restoreBlock, undoLast,
+  pinMessage, unpinMessage, searchContext, blockSourceMessages, loadCanonicalMessages,
+  messageIdAt, estimateMessagesTokens, evaluateBlockCompression, reconcileContextForLine, ensureContextBranch, idOfMessage,
+} from '../kernel/context/index.mjs';
+import {
+  loadConversation, loadActiveLine, truncateLine, deleteLastTurn, createBranch, switchLine, deleteLine,
+  describeLines, readControls,
+} from '../kernel/conversation.mjs';
+import { buildTrace, readPersistedTurnEvents, lastTurnEvents } from './trace.mjs';
+import { readJournal } from './turn-journal.mjs';
 
 const execFileP = promisify(execFile);
 
@@ -31,7 +47,8 @@ let todayCache = { at: 0, day: '', value: null };
 const TODAY_CACHE_MS = 15000;
 const todayFileCache = new Map();
 
-// 内核自己的会话历史在 kernel/<sid>.jsonl，压缩前的备份是 <sid>.jsonl.before-compact-*.bak。
+// 内核自己的会话历史在 kernel/<sid>.jsonl（原文，只追加），上下文压缩状态在 kernel/context/<sid>.json；
+// 旧版本留下的 <sid>.jsonl.before-compact-*.bak 也一并随会话清掉，不碰别的会话文件。
 // 面板的 sessions/<sid>.jsonl 只是 transcript；清空/删除会话必须两边一起动，
 // 否则模型下一轮还会记得“已经清空”的对话。
 function removeKernelHistory(memberId, sessionId) {
@@ -43,6 +60,68 @@ function removeKernelHistory(memberId, sessionId) {
       }
     }
   } catch { /* 没有历史文件就不用删 */ }
+  const ctxDir = path.join(dir, 'context');
+  try {
+    for (const name of fs.readdirSync(ctxDir)) {
+      if (name === `${sessionId}.json` || name === `${sessionId}.json.lock` || name.startsWith(`${sessionId}.json.`)) {
+        fs.rmSync(path.join(ctxDir, name), { force: true });
+      }
+    }
+  } catch { /* 没有上下文状态就不用删 */ }
+  // 会话行状态与控制日志随会话清空一起清掉（原文在 kernel/<sid>.jsonl，已由上面处理）。
+  for (const suffix of ['.conversation.json', '.controls.jsonl']) {
+    try { fs.rmSync(path.join(memberDir(memberId), 'sessions', `${sessionId}${suffix}`), { force: true }); } catch { /* ignore */ }
+  }
+}
+
+/** 面板 transcript 是视图：编辑/截断时按 canonical 消息 id 截掉目标之后的行（改前先备份到 sessions/.backups/）。 */
+function truncateTranscriptView(memberId, sessionId, targetCanonicalIndex) {
+  const file = sessionFile(memberId, sessionId);
+  let entries = [];
+  try { entries = readTranscript(memberId, sessionId, Number.MAX_SAFE_INTEGER); } catch { entries = []; }
+  if (!entries.length) return { kept: 0, dropped: 0, backup: '' };
+  let backup = '';
+  try {
+    const dir = path.join(memberDir(memberId), 'sessions', '.backups');
+    fs.mkdirSync(dir, { recursive: true });
+    backup = path.join(dir, `${sessionId}.jsonl.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+    fs.copyFileSync(file, backup);
+  } catch { backup = ''; }
+  let canonicalUsers = [];
+  try {
+    canonicalUsers = loadCanonicalMessages(memberDir(memberId), sessionId)
+      .filter((message) => message.role === 'user')
+      .map((message) => ({ mid: message._mid, text: typeof message.content === 'string' ? message.content : '' }));
+  } catch { canonicalUsers = []; }
+  let userCursor = 0;
+  let lastTurnIndex = null;
+  const resolved = entries.map((entry) => {
+    let index = null;
+    if (typeof entry.messageId === 'string' && /^m-\d+$/.test(entry.messageId)) index = Number(entry.messageId.slice(2)) - 1;
+    else if (entry.role === 'user') {
+      const text = String(entry.text ?? '').trim();
+      for (let i = userCursor; i < canonicalUsers.length; i += 1) {
+        if (String(canonicalUsers[i].text).trim() === text) {
+          index = Number(String(canonicalUsers[i].mid).slice(2)) - 1;
+          userCursor = i + 1;
+          break;
+        }
+      }
+    } else if (entry.role === 'assistant') {
+      index = lastTurnIndex;
+    }
+    if (entry.role === 'user' && index !== null) lastTurnIndex = index;
+    return { entry, index };
+  });
+  const kept = [];
+  let dropping = false;
+  for (const item of resolved) {
+    if (dropping) continue;
+    if (item.index !== null && item.index >= targetCanonicalIndex) { dropping = true; continue; }
+    kept.push(item.entry);
+  }
+  try { writeText(file, kept.length ? `${kept.map((entry) => JSON.stringify(entry)).join(String.fromCharCode(10))}${String.fromCharCode(10)}` : ''); } catch { /* 视图写失败不破坏原文 */ }
+  return { kept: kept.length, dropped: entries.length - kept.length, backup: backup ? path.basename(backup) : '' };
 }
 
 /** 给浏览器看的 MCP 目录：命令与参数照给（要能看清跑的是什么），env 的值一律不出。 */
@@ -1016,13 +1095,218 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
+      if (req.method === 'GET' && parts[3] === 'sessions' && parts[4] && parts[5] === 'events') {
+        // 已完成/进行中的事件记录（带 seq）：刷新或断线后可从这里按 afterSeq 续传。
+        const session = member.sessions.find((s) => s.id === parts[4]) ?? null;
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        const afterSeqNum = Number(url.searchParams.get('afterSeq') ?? '0');
+        const afterSeq = Number.isFinite(afterSeqNum) && afterSeqNum > 0 ? Math.trunc(afterSeqNum) : 0;
+        const journal = reconcileJournal({ memberDir: memberDir(member.id), sessionId: session.id, running: isRunning(member.id, session.id) });
+        const events = replayTurnEvents({ memberId: member.id, memberDir: memberDir(member.id), sessionId: session.id, afterSeq });
+        sendJson(res, 200, { sessionId: session.id, afterSeq, events, journal });
+        return true;
+      }
+
+      // Prompt 诊断：只返回结构摘要（section 名/来源/长度/估算 token/指纹），不返回正文、不含密钥。
+      if (req.method === 'GET' && parts[3] === 'sessions' && parts[4] && parts[5] === 'prompt-diagnostics') {
+        const session = member.sessions.find((s) => s.id === parts[4]) ?? null;
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        const events = loadEvents(memberDir(member.id), session.id).filter((event) => event.type === 'prompt/structure');
+        const last = events.length ? events[events.length - 1] : null;
+        sendJson(res, 200, {
+          sessionId: session.id,
+          count: events.length,
+          structure: last ? {
+            at: last.at ?? null,
+            sections: last.sections ?? [],
+            totalChars: last.totalChars ?? null,
+            totalTokens: last.totalTokens ?? null,
+            tokenSource: last.tokenSource ?? 'estimate',
+            fingerprint: last.fingerprint ?? null,
+            rulesFiles: last.rulesFiles ?? [],
+            rulesErrors: last.rulesErrors ?? [],
+            skills: last.skills ?? [],
+            mcpServices: last.mcpServices ?? [],
+            memoryPrefetched: Boolean(last.memoryPrefetched),
+            handoffLoaded: Boolean(last.handoffLoaded),
+            goals: last.goals ?? 0,
+            researchPlan: last.researchPlan ?? null,
+          } : null,
+        });
+        return true;
+      }
+
+      /* ---------------- 上下文管理（内嵌 Context Manager） ---------------- */
+      // 原文（kernel/<sid>.jsonl）只读不改写；压缩块/保护/版本在 kernel/context/<sid>.json。
+      // 写操作一律在会话运行中拒绝（不在模型请求进行中改写活动上下文）。
+      if (parts[3] === 'sessions' && parts[4] && parts[5] === 'context') {
+        const session = member.sessions.find((s) => s.id === parts[4]) ?? null;
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        const dir = memberDir(member.id);
+        const action = parts[6] ?? '';
+        const running = isRunning(member.id, session.id);
+        // 会话行：上下文操作针对当前活动行（编辑/截断/分支后活动历史变了）。
+        let activeLine = null;
+        try { activeLine = loadActiveLine(dir, session.id); } catch { activeLine = null; }
+        const contextLineId = activeLine?.lineId ?? 'main';
+        const contextMessages = activeLine?.messages ?? null;
+        const llmOf = () => { try { return loadModel(member); } catch { return {}; } };
+        const translateError = (error) => {
+          const code = error instanceof ContextError ? error.code : 'CONTEXT_ERROR';
+          const text = String(error?.message ?? error);
+          const message = error instanceof ContextError ? (text.slice(text.indexOf(': ') + 2) || text) : text;
+          return { error: message, code, ...(error?.details ? { details: error.details } : {}) };
+        };
+
+        if (req.method === 'GET' && action === '') {
+          let model = null;
+          let modelError = '';
+          try { model = loadModel(member); } catch (error) { modelError = String(error?.message ?? error); }
+          const branchId = url.searchParams.get('branchId') || contextLineId;
+          const data = inspectContext({ memberDir: dir, sessionId: session.id, llm: model ?? {}, branchId, messages: contextMessages });
+          sendJson(res, 200, { ...data, running, model: model ? { model: model.model, provider: member.model?.provider ?? null, contextWindow: model.contextWindow ?? null } : null, modelError: modelError || undefined });
+          return true;
+        }
+
+        if (req.method === 'GET' && action === 'messages') {
+          const messages = contextMessages ?? loadCanonicalMessages(dir, session.id);
+          const state = inspectContext({ memberDir: dir, sessionId: session.id, llm: llmOf(), branchId: contextLineId, messages });
+          const pins = new Set(state.pins ?? []);
+          const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') ?? 200)));
+          const list = messages.slice(-limit).map((message, offset) => {
+            const index = Math.max(0, messages.length - Math.min(limit, messages.length)) + offset;
+            let text = typeof message.content === 'string' ? message.content
+              : (Array.isArray(message.tool_calls) ? message.tool_calls.map((call) => call?.function?.name ?? '').filter(Boolean).join('、') : JSON.stringify(message.content ?? ''));
+            text = String(text ?? '').replace(/\s+/g, ' ').trim();
+            const id = idOfMessage(messages, index);
+            return {
+              id,
+              index,
+              role: message.role,
+              pinned: pins.has(id),
+              tokens: estimateMessagesTokens([message]),
+              preview: text.slice(0, 120),
+            };
+          });
+          sendJson(res, 200, { sessionId: session.id, total: messages.length, messages: list, running });
+          return true;
+        }
+
+        if (req.method !== 'POST') { sendJson(res, 405, { error: '不支持这个请求方式' }); return true; }
+        const body = await readBody(req);
+
+        if (action === 'preview') {
+          try {
+            const result = previewCompact({
+              memberDir: dir, sessionId: session.id, llm: llmOf(),
+              options: {
+                fromId: body.fromId ? String(body.fromId) : undefined,
+                toId: body.toId ? String(body.toId) : undefined,
+                force: body.force === true,
+                branchId: body.branchId ? String(body.branchId) : contextLineId,
+                messages: contextMessages,
+              },
+            });
+            sendJson(res, 200, { ...result, running });
+          } catch (error) {
+            sendJson(res, error instanceof ContextError ? 400 : 500, translateError(error));
+          }
+          return true;
+        }
+
+        if (action === 'compact') {
+          if (running) {
+            sendJson(res, 409, { error: '会话正在运行：等这一轮结束再压缩，不会在模型请求进行中改写活动上下文', code: 'SESSION_RUNNING' });
+            return true;
+          }
+          let llm;
+          try { llm = loadModel(member); } catch (error) { sendJson(res, 400, { error: `压缩需要当前模型配置：${error?.message ?? error}`, code: 'MODEL_UNAVAILABLE' }); return true; }
+          const previewOnly = body.previewOnly === true;
+          const hasRange = Boolean((body.fromId && body.toId));
+          try {
+            const result = await compactNow({
+              memberDir: dir, sessionId: session.id, llm,
+              options: {
+                fromId: hasRange ? String(body.fromId) : undefined,
+                toId: hasRange ? String(body.toId) : undefined,
+                force: hasRange ? true : body.force === true,
+                previewOnly,
+                trigger: previewOnly ? 'preview' : (hasRange ? 'range' : 'manual'),
+                branchId: body.branchId ? String(body.branchId) : contextLineId,
+                messages: contextMessages,
+              },
+            });
+            if (result.ok && !previewOnly && result.block) {
+              appendEvent(dir, session.id, {
+                type: 'context/compacted', blockId: result.block.blockId,
+                fromId: result.block.fromId, toId: result.block.toId,
+                messageCount: result.block.messageCount,
+                tokensBefore: result.block.tokensBefore, tokensAfter: result.block.tokensAfter,
+                trigger: hasRange ? 'range' : 'manual', model: llm.model,
+              });
+              result.inspect = inspectContext({ memberDir: dir, sessionId: session.id, llm });
+            }
+            sendJson(res, result.ok ? 200 : 400, result);
+          } catch (error) {
+            sendJson(res, error instanceof ContextError ? 409 : 500, translateError(error));
+          }
+          return true;
+        }
+
+        if (['restore', 'undo', 'pin', 'unpin', 'source', 'search', 'quality'].includes(action)) {
+          try {
+            if (action === 'source' || action === 'search' || action === 'quality') {
+              if (action === 'source') {
+                sendJson(res, 200, blockSourceMessages({ memberDir: dir, sessionId: session.id, blockId: String(body.blockId ?? '') }));
+              } else if (action === 'quality') {
+                sendJson(res, 200, evaluateBlockCompression({ memberDir: dir, sessionId: session.id, blockId: String(body.blockId ?? '') }));
+              } else {
+                sendJson(res, 200, { ...searchContext({ memberDir: dir, sessionId: session.id, query: String(body.query ?? ''), limit: 30 }), sessionId: session.id });
+              }
+              return true;
+            }
+            if (running) {
+              sendJson(res, 409, { error: '会话正在运行：等这一轮结束再修改活动上下文', code: 'SESSION_RUNNING' });
+              return true;
+            }
+            const branchId = body.branchId ? String(body.branchId) : contextLineId;
+            let result;
+            if (action === 'restore') {
+              result = restoreBlock({ memberDir: dir, sessionId: session.id, blockId: String(body.blockId ?? ''), branchId });
+              if (result.ok) appendEvent(dir, session.id, { type: 'context/restored', blockId: result.block.blockId, restored: result.restored, branchId: result.block.branchId ?? 'main' });
+            } else if (action === 'undo') {
+              result = undoLast({ memberDir: dir, sessionId: session.id, branchId });
+              if (result.ok) appendEvent(dir, session.id, { type: 'context/undone', undoneAction: result.undoneAction ?? null, undoneBlockId: result.undoneBlockId ?? null, branchId: result.branchId ?? 'main' });
+            } else if (action === 'pin') {
+              result = pinMessage({ memberDir: dir, sessionId: session.id, messageId: String(body.messageId ?? ''), branchId });
+              if (result.ok) appendEvent(dir, session.id, { type: 'context/pinned', messageId: String(body.messageId ?? ''), branchId: result.branchId ?? 'main' });
+            } else {
+              result = unpinMessage({ memberDir: dir, sessionId: session.id, messageId: String(body.messageId ?? ''), branchId });
+              if (result.ok) appendEvent(dir, session.id, { type: 'context/unpinned', messageId: String(body.messageId ?? ''), branchId: result.branchId ?? 'main' });
+            }
+            result.ok = result.ok !== false;
+            if (result.ok) result.inspect = inspectContext({ memberDir: dir, sessionId: session.id, llm: llmOf(), branchId, messages: contextMessages });
+            sendJson(res, result.ok ? 200 : 400, result);
+          } catch (error) {
+            sendJson(res, error instanceof ContextError ? 400 : 500, translateError(error));
+          }
+          return true;
+        }
+
+        sendJson(res, 404, { error: `未知的上下文操作：${action}` });
+        return true;
+      }
+
       if (req.method === 'GET' && parts[3] === 'sessions' && parts[4] && parts.length === 5) {
         const session = member.sessions.find((s) => s.id === parts[4]) ?? null;
         // 打开会话就等于读过：不能再让「未读」点一直挂着。
         if (session?.unread) { session.unread = false; saveMember(member); }
+        // Turn Journal：日志还写着 running 但这里已经没有进程在跑（Host 被重启/强杀）→ 判 interrupted。
+        const journal = reconcileJournal({ memberDir: memberDir(member.id), sessionId: parts[4], running: isRunning(member.id, parts[4]) });
         sendJson(res, 200, {
           transcript: readTranscript(member.id, parts[4]),
           session: session?.executionContext ? { ...session, executionContext: redactExecutionContext(session.executionContext) } : session,
+          journal,
         });
         return true;
       }
@@ -1039,7 +1323,19 @@ export async function handleApi(req, res, url) {
         const session = member.sessions.find((item) => item.id === parts[4]);
         if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
         const body = await readBody(req);
-        if (body.title !== undefined) session.title = String(body.title).slice(0, 80);
+        if (body.title !== undefined) {
+          const title = String(body.title).trim().slice(0, 80);
+          if (title === '') { sendJson(res, 400, { error: '标题不能为空' }); return true; }
+          // 用户手动改名：锁定，自动命名不再覆盖（除非用户显式解锁或点「重新生成标题」）。
+          session.title = title;
+          session.titleSource = 'manual';
+          session.titleStatus = 'locked';
+          session.titleLocked = true;
+        }
+        if (body.titleLocked === false) {
+          session.titleLocked = false;
+          if (session.titleStatus === 'locked') session.titleStatus = 'none';
+        }
         if (body.archived !== undefined) {
           const { running } = await import('./runtime.mjs');
           if (body.archived && running.has(`${member.id}/${parts[4]}`)) { sendJson(res, 409, { error: '这个会话正在跑，先停止或等它结束' }); return true; }
@@ -1050,6 +1346,34 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
+      // 用户主动「重新生成标题」：用当前模型从首条用户消息 + 首条回答重新生成；不受锁定限制。
+      if (req.method === 'POST' && parts[3] === 'sessions' && parts[4] && parts[5] === 'title' && parts[6] === 'regenerate') {
+        const session = member.sessions.find((item) => item.id === parts[4]);
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        const transcript = readTranscript(member.id, session.id, Number.MAX_SAFE_INTEGER);
+        const firstUser = transcript.find((item) => item?.role === 'user') ?? null;
+        const firstAnswer = transcript.find((item) => item?.role === 'assistant' && String(item?.text ?? '').trim() !== '') ?? null;
+        const userText = String(firstUser?.text ?? '').trim();
+        const answer = String(firstAnswer?.text ?? '').trim();
+        if (userText === '' && answer === '') { sendJson(res, 400, { error: '会话还没有内容，无法生成标题' }); return true; }
+        try {
+          const result = await regenerateTitle({
+            member, sessionId: session.id, userText, answer,
+            attachments: Array.isArray(firstUser?.attachments) ? firstUser.attachments : [],
+          });
+          if (!result.ok) {
+            sendJson(res, 400, { error: `标题生成失败：${result.reason ?? 'failed'}`, code: 'TITLE_GENERATE_FAILED' });
+            return true;
+          }
+          const fresh = loadMember(member.id);
+          const saved = (fresh.sessions ?? []).find((item) => item.id === session.id) ?? result.session;
+          sendJson(res, 200, { ok: true, title: result.title, session: saved });
+        } catch (error) {
+          sendJson(res, 400, { error: String(error?.message ?? error), code: 'TITLE_GENERATE_FAILED' });
+        }
+        return true;
+      }
+
       if (req.method === 'DELETE' && parts[3] === 'sessions' && parts[4]) {
         const { running } = await import('./runtime.mjs');
         if (running.has(`${member.id}/${parts[4]}`)) { sendJson(res, 409, { error: '这个会话正在跑' }); return true; }
@@ -1057,6 +1381,8 @@ export async function handleApi(req, res, url) {
         saveMember(member);
         try { fs.rmSync(sessionFile(member.id, parts[4]), { force: true }); } catch {}
         removeKernelHistory(member.id, parts[4]);
+        try { fs.rmSync(path.join(memberDir(member.id), 'turns', `${parts[4]}.journal.json`), { force: true }); } catch {}
+        try { fs.rmSync(path.join(memberDir(member.id), 'events', `${parts[4]}.jsonl`), { force: true }); } catch {}
         sendJson(res, 200, { ok: true });
         return true;
       }
@@ -1068,7 +1394,128 @@ export async function handleApi(req, res, url) {
         if (session?.unread) { session.unread = false; saveMember(member); }
         writeText(sessionFile(member.id, parts[4]), '');
         removeKernelHistory(member.id, parts[4]);
+        try { fs.rmSync(path.join(memberDir(member.id), 'turns', `${parts[4]}.journal.json`), { force: true }); } catch {}
+        try { fs.rmSync(path.join(memberDir(member.id), 'events', `${parts[4]}.jsonl`), { force: true }); } catch {}
         sendJson(res, 200, { ok: true });
+        return true;
+      }
+
+      /* ---------------- 单轮 Trace 摘要（只读；来自事件日志 + Turn Journal） ---------------- */
+      if (req.method === 'GET' && parts[3] === 'sessions' && parts[4] && parts[5] === 'trace') {
+        const session = member.sessions.find((item) => item.id === parts[4]);
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        const dir = memberDir(member.id);
+        const events = lastTurnEvents(readPersistedTurnEvents(dir, session.id, 2000));
+        let journal = null;
+        try { journal = readJournal(dir, session.id); } catch { journal = null; }
+        sendJson(res, 200, { sessionId: session.id, running: isRunning(member.id, session.id), ...buildTrace({ events, journal }) });
+        return true;
+      }
+
+      /* ---------------- 会话行：编辑重发 / 删除最近一轮 / 重新生成 / 截断 / 分支 ---------------- */
+      if (parts[3] === 'sessions' && parts[4] && parts[5] === 'conversation') {
+        const session = member.sessions.find((item) => item.id === parts[4]);
+        if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+        const dir = memberDir(member.id);
+        const action = parts[6] ?? '';
+        if (req.method === 'GET' && action === '') {
+          const state = loadConversation(dir, session.id);
+          const canonical = loadCanonicalMessages(dir, session.id);
+          sendJson(res, 200, {
+            sessionId: session.id,
+            activeLineId: state.activeLineId,
+            lines: describeLines(state, canonical),
+            controls: readControls(dir, session.id, 50),
+          });
+          return true;
+        }
+        if (req.method !== 'POST') { sendJson(res, 405, { error: '不支持这个请求方式' }); return true; }
+        if (isRunning(member.id, session.id)) { sendJson(res, 409, { error: '会话正在运行：等这一轮结束再做编辑/删除/分支', code: 'SESSION_RUNNING' }); return true; }
+        const body = await readBody(req);
+        const resolveTarget = () => {
+          if (body.fromMessageId) return String(body.fromMessageId);
+          if (Number.isInteger(body.transcriptIndex)) {
+            const transcript = readTranscript(member.id, session.id, Number.MAX_SAFE_INTEGER);
+            let ordinal = 0;
+            for (let i = 0; i <= body.transcriptIndex && i < transcript.length; i += 1) if (transcript[i]?.role === 'user') ordinal += 1;
+            const active = loadActiveLine(dir, session.id);
+            const users = active.messages.filter((message) => message.role === 'user');
+            if (ordinal >= 1 && ordinal <= users.length) return users[ordinal - 1]._mid;
+          }
+          return '';
+        };
+        const afterLineChange = (lineId, parentLineId = 'main', forkIndex = null) => {
+          try {
+            ensureContextBranch({ memberDir: dir, sessionId: session.id, lineId, parentLineId, forkIndex });
+            const active = loadActiveLine(dir, session.id, { lineId });
+            reconcileContextForLine({ memberDir: dir, sessionId: session.id, lineId, messages: active.messages });
+          } catch { /* 上下文对齐失败不影响会话操作 */ }
+        };
+        const indexOfId = (mid) => Number(String(mid).replace(/^m-/, '')) - 1;
+        try {
+          if (action === 'truncate') {
+            const fromMessageId = resolveTarget();
+            if (!fromMessageId) { sendJson(res, 400, { error: '缺少要截断到的消息（fromMessageId 或 transcriptIndex）' }); return true; }
+            const result = truncateLine({ memberDir: dir, sessionId: session.id, fromMessageId, reason: String(body.reason ?? 'truncate') });
+            const view = truncateTranscriptView(member.id, session.id, indexOfId(fromMessageId));
+            afterLineChange(result.lineId);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, fromMessageId, removedActive: result.removedActive, remainingActive: result.remainingActive, transcript: view });
+            return true;
+          }
+          if (action === 'delete-last-turn') {
+            const result = deleteLastTurn({ memberDir: dir, sessionId: session.id });
+            const view = truncateTranscriptView(member.id, session.id, indexOfId(result.removedUserMessageId));
+            afterLineChange(result.lineId);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, removedMessageId: result.removedUserMessageId, transcript: view });
+            return true;
+          }
+          if (action === 'regenerate') {
+            const active = loadActiveLine(dir, session.id);
+            let target = null;
+            if (body.fromMessageId) target = active.messages.find((message) => message._mid === String(body.fromMessageId) && message.role === 'user') ?? null;
+            if (!target) {
+              for (let i = active.messages.length - 1; i >= 0; i -= 1) {
+                if (active.messages[i]?.role === 'user') { target = active.messages[i]; break; }
+              }
+            }
+            if (!target) { sendJson(res, 400, { error: '没有可重新生成的用户消息' }); return true; }
+            const transcript = readTranscript(member.id, session.id, Number.MAX_SAFE_INTEGER);
+            const source = transcript.find((entry) => entry?.role === 'user' && entry.messageId === target._mid) ?? null;
+            const text = typeof target.content === 'string' ? target.content : String(source?.text ?? '');
+            const attachments = Array.isArray(source?.attachments) ? source.attachments : [];
+            const result = truncateLine({ memberDir: dir, sessionId: session.id, fromMessageId: target._mid, reason: 'regenerate' });
+            const view = truncateTranscriptView(member.id, session.id, indexOfId(target._mid));
+            afterLineChange(result.lineId);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, text, attachments, fromMessageId: target._mid, transcript: view });
+            return true;
+          }
+          if (action === 'branch') {
+            const fromMessageId = resolveTarget();
+            if (!fromMessageId) { sendJson(res, 400, { error: '缺少分支起点消息（fromMessageId 或 transcriptIndex）' }); return true; }
+            const result = createBranch({ memberDir: dir, sessionId: session.id, fromMessageId, title: String(body.title ?? '') });
+            afterLineChange(result.lineId, result.parentLineId, result.forkIndex);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, parentLineId: result.parentLineId, forkMessageId: result.forkMessageId, forkIndex: result.forkIndex, activeLineId: result.lineId });
+            return true;
+          }
+          if (action === 'switch') {
+            const result = switchLine({ memberDir: dir, sessionId: session.id, lineId: String(body.lineId ?? '') });
+            const line = loadConversation(dir, session.id).lines[result.lineId];
+            afterLineChange(result.lineId, line?.parentLineId ?? 'main', line?.forkIndex ?? null);
+            sendJson(res, 200, { ok: true, lineId: result.lineId });
+            return true;
+          }
+          if (action === 'delete-line') {
+            const result = deleteLine({ memberDir: dir, sessionId: session.id, lineId: String(body.lineId ?? '') });
+            afterLineChange(result.activeLineId);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, activeLineId: result.activeLineId });
+            return true;
+          }
+          sendJson(res, 404, { error: `未知的会话操作：${action}` });
+        } catch (error) {
+          const code = error?.code ?? 'CONVERSATION_ERROR';
+          const status = ['MESSAGE_NOT_IN_ACTIVE_LINE', 'LINE_NOT_FOUND', 'NO_TURN_TO_DELETE', 'LINE_MAIN_PROTECTED'].includes(code) ? 400 : 500;
+          sendJson(res, status, { error: String(error?.message ?? error), code });
+        }
         return true;
       }
 

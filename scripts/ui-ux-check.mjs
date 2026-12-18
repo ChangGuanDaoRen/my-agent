@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // 交互体验回归（my-agent）：发送失败/断流的草稿恢复、键盘可达、回答与过程的层级、
-// 窄屏可用性。全部用真面板 + 真浏览器，模型用本地假端点，不碰真实网络与用户数据。
+// 用量与上下文管理、空正文修复、窄屏可用性。
+// 全部用真面板 + 共享 Chrome（agent-browser 的 CDP 9235，同一 profile）；模型用本地假端点，不碰真实网络与用户数据。
+// 测试数据放独立临时 MY_AGENT_HOME；只创建/关闭自己的测试标签页；连不上共享 Chrome 时报告「浏览器验收未完成」并以退出码 2 结束。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -8,16 +10,15 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { freePort, launchBrowser, openPage } from './cdp.mjs';
+import { freePort, connectBrowser, openPage } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.dirname(HERE);
-// 注意：server/store.mjs 的 ROOT 由它自己所在位置决定（不读 MY_AGENT_HOME），
-// 所以这里和 ui-smoke 一样，数据和 models.json 都落在仓库里（均已 gitignore）；
-// 结束时把本次建的委员、附件与 models.json 复原，绝不覆盖用户真实的 models.json。
-const REPO_ROOT = REPO;
-const modelsFile = path.join(REPO_ROOT, 'models.json');
-const modelsBackup = await fsp.readFile(modelsFile, 'utf8').catch(() => null);
+// 隔离测试数据：MY_AGENT_HOME 指向临时目录（store.mjs 尊重 MY_AGENT_HOME），绝不改写仓库根 models.json / 用户真实委员。
+const home = await fsp.mkdtemp(path.join(os.tmpdir(), 'my-agent-ux-'));
+process.env.MY_AGENT_HOME = home;
+const REPO_ROOT = home;
+const modelsFile = path.join(home, 'models.json');
 
 let failed = 0;
 const check = (ok, label, detail = '') => {
@@ -30,8 +31,30 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const model = http.createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
+  let body = null;
+  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  const hasToolResult = msgs.some((m) => m.role === 'tool');
+  const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+  const lastUserText = typeof lastUser?.content === 'string' ? lastUser.content : '';
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  // 流式工具占位用例（P1-5）：先吐工具名，参数隔 1.2s 才补完——期间 UI 应已出现「准备参数」行
+  if (!hasToolResult && lastUserText.includes('SLOWTOOL')) {
+    send({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_slow', type: 'function', function: { name: 'ls', arguments: '' } }] } }] });
+    await sleep(1200);
+    send({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"dir_path":"C:/tools/my-agent"}' } }] } }] });
+    res.write('data: [DONE]\n\n');
+    res.end();
+    return;
+  }
+  if (hasToolResult) {
+    send({ choices: [{ delta: { content: '工具跑完了。' } }] });
+    send({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 } });
+    res.write('data: [DONE]\n\n');
+    res.end();
+    return;
+  }
   send({ choices: [{ delta: { content: '收到，' } }] });
   await sleep(30);
   send({ choices: [{ delta: { content: '这是一段回答。' } }] });
@@ -44,7 +67,7 @@ const modelBase = `http://127.0.0.1:${model.address().port}/v1`;
 fs.writeFileSync(modelsFile, JSON.stringify({
   default: { provider: 'ux-p', model: 'ux-m' },
   // 假 provider 也要带 apiKey：内核在启动模型前会检查（MODEL_KEY_MISSING）
-  providers: { 'ux-p': { baseURL: modelBase, apiKey: 'ux-test-key', models: [{ id: 'ux-m' }] } },
+  providers: { 'ux-p': { baseURL: modelBase, apiKey: 'ux-test-key', models: [{ id: 'ux-m', contextWindow: 20000, maxTokens: 1000 }] } },
 }, null, 2), 'utf8');
 
 const store = await import('../server/store.mjs');
@@ -54,6 +77,26 @@ const session = store.createSession(member, '体验会话');
 const fixtureSession = store.createSession(member, '层级样本');
 const cardSession = store.createSession(member, '任务卡样本');
 const otherSession = store.createSession(member, '另一个会话');
+const contextSession = store.createSession(member, '上下文管理样本');
+
+// 上下文管理样本：原文在 kernel/<sid>.jsonl（压缩块与活动投影由 Context Manager 管理）。
+{
+  const kernelDir = path.join(store.memberDir(member.id), 'kernel');
+  fs.mkdirSync(kernelDir, { recursive: true });
+  const rows = [];
+  for (let i = 0; i < 24; i += 1) {
+    rows.push({ role: 'user', content: `第 ${i} 轮问题：${'材料'.repeat(400)}` });
+    rows.push({ role: 'assistant', content: `第 ${i} 轮回答：${'结论'.repeat(200)}` });
+  }
+  fs.writeFileSync(path.join(kernelDir, `${contextSession.id}.jsonl`), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`, 'utf8');
+  const sessionPath = store.sessionFile(member.id, contextSession.id);
+  fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
+  const transcriptRows = [
+    { at: new Date(Date.now() - 60000).toISOString(), role: 'user', text: '上下文样本：先看这一段历史' },
+    { at: new Date(Date.now() - 30000).toISOString(), role: 'assistant', text: '好，这段历史已经在上下文里。', usage: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200 }, usageTotal: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200, steps: 1 } },
+  ];
+  fs.writeFileSync(sessionPath, `${transcriptRows.map((row) => JSON.stringify(row)).join('\n')}\n`, 'utf8');
+}
 
 // 长会话：40 条 + 一条带很多工具和思考的回答，用来看层级
 {
@@ -69,6 +112,8 @@ const otherSession = store.createSession(member, '另一个会话');
   steps.push({ kind: 'thinking', text: '先确认需求；再核对数据；最后给出结论。'.repeat(6) });
   steps.push({ kind: 'call', callId: 'w1', tool: 'write', input: { path: 'C:/agent/out/report.md' } });
   steps.push({ kind: 'result', callId: 'w1', status: 'completed', durationMs: 90, result: JSON.stringify({ path: 'C:/agent/out/report.md', bytes: 2048 }) });
+  lines.push(JSON.stringify({ at: new Date().toISOString(), role: 'user', text: '这条回答是空的' }));
+  lines.push(JSON.stringify({ at: new Date().toISOString(), role: 'assistant', text: '   ' }));
   lines.push(JSON.stringify({
     at: new Date().toISOString(),
     role: 'assistant',
@@ -129,7 +174,7 @@ const otherSession = store.createSession(member, '另一个会话');
 /* ---------------- 面板 + 前置代理（模拟断网/断流） ---------------- */
 const panelPort = await freePort();
 const panel = spawn(process.execPath, [path.join(REPO, 'server.mjs')], {
-  env: { ...process.env, MY_AGENT_PANEL_PORT: String(panelPort), MY_AGENT_NO_REMOTE: '1', MY_AGENT_NO_BROWSER: '1' },
+  env: { ...process.env, MY_AGENT_HOME: home, MY_AGENT_PANEL_PORT: String(panelPort), MY_AGENT_NO_REMOTE: '1', MY_AGENT_NO_BROWSER: '1' },
   stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
 });
 let panelErr = '';
@@ -199,6 +244,7 @@ await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
 const proxyBase = `http://127.0.0.1:${proxy.address().port}`;
 
 let browser = null;
+let browserUnavailable = null;
 try {
   let ready = false;
   for (let i = 0; i < 120; i += 1) {
@@ -206,7 +252,7 @@ try {
     await sleep(100);
   }
   if (!ready) throw new Error(`面板没起来：${panelErr.slice(-400)}`);
-  browser = await launchBrowser({ timeoutMs: 15000 });
+  try { browser = await connectBrowser({ timeoutMs: 4000 }); } catch (error) { browserUnavailable = error; throw error; }
 
   /* ---------- 1) 请求没到服务端：正文与附件都恢复，且不重复发送 ---------- */
   {
@@ -701,6 +747,10 @@ try {
     check(/结论/.test(out.bodyText), '最终回答不展开就能看到', out.bodyText);
     check(out.thinkOpen === false && out.thinks === 1, '思考默认收起', `open=${out.thinkOpen}`);
     check(out.files.length >= 1 && /report\.md/.test(out.files.join(' ')), '产物入口在正文下方直接可见', JSON.stringify(out.files));
+    // 空 Assistant 记录不生成空白正文/气泡，也不画省略号
+    const blankBodies = await page.evaluate(`JSON.stringify({ empty: [...document.querySelectorAll('#transcript .a-body')].filter((n) => n.textContent.trim() === '').length, total: document.querySelectorAll('#transcript .a-body').length })`);
+    const blankData = JSON.parse(blankBodies);
+    check(blankData.empty === 0 && blankData.total >= 1, '空 Assistant 记录不生成空白 .a-body / 省略号', JSON.stringify(blankData));
     // 展开过程后能看到工具名与输出
     const expanded = await page.evaluate(`(() => {
       const turn = [...document.querySelectorAll('#transcript .turn')].pop();
@@ -710,6 +760,75 @@ try {
       return { names, errorVisible: !!proc.querySelector('.step pre') };
     })()`);
     check(expanded.names.includes('tool_0') && expanded.names.includes('write'), '展开后工具名都在', JSON.stringify(expanded.names.slice(0, 4)));
+    await page.close();
+  }
+
+  /* ---------- 5.5) 流式工具占位：模型还在吐参数时工具行已出现（P1-5）；完成后可展开看参数/结果 ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${session.id}`, { timeoutMs: 15000 });
+    await page.evaluate(`(async () => { for (let i = 0; i < 120; i += 1) { if (document.querySelector('#input')) return; await new Promise((r) => setTimeout(r, 120)); } })()`);
+    const out = await page.evaluate(`(async () => {
+      const input = document.querySelector('#input');
+      input.value = 'SLOWTOOL 占位测试';
+      input.dispatchEvent(new Event('input'));
+      document.querySelector('#sendBtn, .send')?.click();
+      let seenPreparing = '';
+      let seenDone = '';
+      for (let i = 0; i < 160; i += 1) {
+        const tags = [...document.querySelectorAll('#transcript details.step .tag')].map((n) => n.textContent);
+        if (!seenPreparing && tags.some((t) => t === '准备参数')) seenPreparing = '准备参数';
+        if (!seenDone && tags.some((t) => t === '执行中' || t === '完成')) seenDone = tags.join(',');
+        if (seenPreparing && seenDone) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return { preparing: seenPreparing, done: seenDone };
+    })()`);
+    check(out.preparing === '准备参数', '模型流未结束时工具行已出现「准备参数」占位', JSON.stringify(out));
+    check(/执行中|完成/.test(out.done), '参数到齐后同一工具行转为执行中/完成', JSON.stringify(out.done));
+    // 等工具真正跑完（状态到「完成」/「失败」）再看折叠态，避免把「执行中」当成最终状态
+    const folded = await page.evaluate(`(async () => {
+      for (let i = 0; i < 120; i += 1) {
+        const step = [...document.querySelectorAll('#transcript details.step')].reverse().find((n) => /ls|看目录/.test(n.querySelector('summary .name')?.textContent ?? ''));
+        const tag = step?.querySelector('summary .tag')?.textContent ?? '';
+        if (step && (tag === '完成' || tag === '失败')) return { found: true, open: step.open, tag };
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return { found: false, open: null, tag: '' };
+    })()`);
+    check(folded.found === true && folded.open === false, '正常完成的工具行默认折叠（详细参数点开才看）', JSON.stringify(folded));
+    check(folded.tag === '完成', '工具结果成功后同一行显示「完成」', JSON.stringify(folded));
+    // 用量摘要：单行关键指标（1440 宽）+ 整条可点击/键盘操作展开分类详情；没有「详情」文字或独立按钮
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    const usageSummary = await page.evaluate(`(async () => {
+      for (let i = 0; i < 160; i += 1) {
+        if (document.querySelector('#cusage .cusage-summary .u-in')) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const summary = document.querySelector('#cusage .cusage-summary');
+      const items = [...(summary?.querySelectorAll('.u') ?? [])].map((n) => n.textContent);
+      const tops = [...(summary?.querySelectorAll('.u') ?? [])].map((n) => n.getBoundingClientRect());
+      const centers = tops.map((r) => r.top + r.height / 2);
+      const toggle = document.querySelector('#cusage .cusage-toggle');
+      const toggleRect = toggle?.getBoundingClientRect();
+      const toggleCenter = toggleRect ? toggleRect.top + toggleRect.height / 2 : null;
+      const singleLine = tops.length > 0 && Math.max(...centers) - Math.min(...centers) <= 2;
+      const centered = toggleCenter !== null && centers.every((c) => Math.abs(c - toggleCenter) <= 2);
+      const hasDetailWord = /详情|收起/.test(toggle?.textContent ?? '');
+      const extraButton = !!document.querySelector('#cusage .u-more, #cusage .ctx-manage-btn');
+      const keyboard = toggle ? { tag: toggle.tagName, type: toggle.type, tabIndex: toggle.tabIndex } : null;
+      toggle?.click();
+      const detail = document.querySelector('#cusage .cusage-detail');
+      const titles = [...(detail?.querySelectorAll('.ud-title') ?? [])].map((n) => n.textContent);
+      const text = detail?.textContent ?? '';
+      return JSON.stringify({ items, singleLine, centered, hasDetailWord, extraButton, keyboard, titles, text, expanded: document.querySelector('#cusage .cusage-toggle')?.getAttribute('aria-expanded') });
+    })()`);
+    const usageData = JSON.parse(usageSummary);
+    check(usageData.items.some((t) => /输入/.test(t)) && usageData.items.some((t) => /输出/.test(t)) && usageData.items.some((t) => /上下文/.test(t)) && usageData.items.some((t) => /本会话/.test(t)) && usageData.items.some((t) => /耗时/.test(t)), '用量摘要单行显示输入/输出/上下文/本会话/耗时', JSON.stringify(usageData.items));
+    check(usageData.singleLine && usageData.centered, '1440 宽下用量项目单行且垂直居中', JSON.stringify({ singleLine: usageData.singleLine, centered: usageData.centered }));
+    check(usageData.hasDetailWord === false && usageData.extraButton === false, '不再有「详情」文字或独立详情/上下文按钮（整条可点）', JSON.stringify({ word: usageData.hasDetailWord, extra: usageData.extraButton }));
+    check(usageData.keyboard?.tag === 'BUTTON' && usageData.keyboard?.type === 'button' && usageData.keyboard?.tabIndex === 0, '整条用量是可用键盘聚焦/操作的 button', JSON.stringify(usageData.keyboard));
+    check(usageData.expanded === 'true' && ['本轮用量', '会话累计', '上下文与压缩', '响应性能', '费用'].every((t) => usageData.titles.includes(t)) && /输入 Token/.test(usageData.text) && /费用/.test(usageData.text), '点击整条用量可展开五类数据（含 Token 与费用口径）', JSON.stringify(usageData.titles));
+    await page.send('Emulation.clearDeviceMetricsOverride');
     await page.close();
   }
 
@@ -767,8 +886,80 @@ try {
     await page.close();
   }
 
-  /* ---------- 7) 窄屏：主要操作可达 ---------- */
-  for (const [width, height, label] of [[320, 640, '320px'], [375, 700, '375px'], [768, 900, '768px']]) {
+  /* ---------- 6.5) 上下文管理：预览 → 确认压缩 → 展开原文 → 恢复 → 撤销 ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${contextSession.id}`, { timeoutMs: 15000 });
+    await page.evaluate(`(async () => { for (let i = 0; i < 120; i += 1) { if (document.querySelector('.ctx-manage-btn')) return; await new Promise((r) => setTimeout(r, 120)); } })()`);
+    const ctxPlacement = await page.evaluate(`(() => {
+      const btn = document.querySelector('.ctx-manage-btn');
+      const right = document.querySelector('#cbarRight');
+      return JSON.stringify({ inComposer: Boolean(btn && right && right.contains(btn)), inUsage: Boolean(document.querySelector('#cusage .ctx-manage-btn')), text: btn?.textContent ?? '' });
+    })()`);
+    const ctxPlacementData = JSON.parse(ctxPlacement);
+    check(ctxPlacementData.inComposer && !ctxPlacementData.inUsage && /上下文/.test(ctxPlacementData.text), '上下文按钮在输入卡右侧（不在用量区里）', ctxPlacement);
+    const flow = await page.evaluate(`(async () => {
+      const wait = async (fn, ms = 8000) => { const start = Date.now(); while (Date.now() - start < ms) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 100)); } return null; };
+      document.querySelector('.ctx-manage-btn')?.click();
+      const modal = await wait(() => (document.querySelector('.ctx-modal .ctx-summary') ? document.querySelector('.ctx-modal') : null));
+      if (!modal) return { ok: false, stage: 'open' };
+      const summaryText = modal.querySelector('.ctx-summary')?.textContent ?? '';
+      // 保护（pin）：区间起始消息选 m-3 → 保护 → 选项标已保护 → 取消保护
+      const fromSel = modal.querySelector('.ctx-range select[aria-label="区间起始消息"]');
+      if (fromSel) { fromSel.value = 'm-3'; fromSel.dispatchEvent(new Event('change')); }
+      const pinBtn = [...modal.querySelectorAll('.ctx-range button')].find((b) => b.textContent.includes('保护起始消息'));
+      pinBtn?.click();
+      const pinned = await wait(() => [...modal.querySelectorAll('.ctx-range select[aria-label="区间起始消息"] option')].some((o) => o.value === 'm-3' && o.textContent.includes('已保护')));
+      const unpinBtn = [...modal.querySelectorAll('.ctx-range button')].find((b) => b.textContent.includes('取消保护'));
+      unpinBtn?.click();
+      const unpinned = await wait(() => [...modal.querySelectorAll('.ctx-range select[aria-label="区间起始消息"] option')].some((o) => o.value === 'm-3' && !o.textContent.includes('已保护')));
+      const previewBtn = [...modal.querySelectorAll('.ctx-actions button')].find((b) => b.textContent.includes('预览压缩'));
+      previewBtn?.click();
+      const preview = await wait(() => modal.querySelector('.ctx-preview'));
+      if (!preview) return { ok: false, stage: 'preview', feedback: modal.querySelector('.ctx-feedback')?.textContent ?? '' };
+      const previewText = preview.textContent;
+      const confirm = [...preview.querySelectorAll('button')].find((b) => b.textContent.includes('确认压缩'));
+      confirm?.click();
+      const block = await wait(() => modal.querySelector('.ctx-block'));
+      if (!block) return { ok: false, stage: 'confirm', feedback: modal.querySelector('.ctx-feedback')?.textContent ?? '' };
+      const blockText = block.textContent;
+      const qualityBtn = [...modal.querySelectorAll('.ctx-block button')].find((b) => b.textContent.includes('质量检查'));
+      qualityBtn?.click();
+      const qualityNode = await wait(() => modal.querySelector('.ctx-quality'));
+      const qualityText = qualityNode?.textContent ?? '';
+      const timelineText = modal.querySelector('.ctx-timeline')?.textContent ?? '';
+      const toolsText = modal.querySelector('.ctx-tools')?.textContent ?? '';
+      const sourceBtn = [...modal.querySelectorAll('.ctx-block button')].find((b) => b.textContent.includes('展开查看原文'));
+      sourceBtn?.click();
+      const source = await wait(() => modal.querySelector('.ctx-source-pre'));
+      const sourceText = source?.textContent ?? '';
+      const restoreBtn = [...modal.querySelectorAll('.ctx-block button')].find((b) => b.textContent.includes('恢复到活动上下文'));
+      restoreBtn?.click();
+      const restored = await wait(() => /已恢复/.test(modal.querySelector('.ctx-feedback')?.textContent ?? ''));
+      const restoredText = modal.querySelector('.ctx-block')?.textContent ?? '';
+      const undoBtn = [...modal.querySelectorAll('.ctx-actions button')].find((b) => b.textContent.includes('撤销上一次'));
+      undoBtn?.click();
+      const undone = await wait(() => /已撤销/.test(modal.querySelector('.ctx-feedback')?.textContent ?? ''));
+      const feedback = modal.querySelector('.ctx-feedback')?.textContent ?? '';
+      modal.querySelector('.ctx-modal-close')?.click();
+      await new Promise((r) => setTimeout(r, 100));
+      return { ok: true, summaryText, previewText, blockText, sourceText, qualityText, timelineText, toolsText, restored: Boolean(restored), restoredText, undone: Boolean(undone), pinned: Boolean(pinned), unpinned: Boolean(unpinned), feedback, closed: !document.querySelector('.ctx-modal') };
+    })()`);
+    check(flow.ok === true, '上下文管理弹窗能完成预览→压缩→展开→恢复→撤销流程', JSON.stringify({ ok: flow.ok, stage: flow.stage, feedback: flow.feedback }));
+    check(flow.pinned === true && flow.unpinned === true, '上下文弹窗可以保护与取消保护指定消息', JSON.stringify({ pinned: flow.pinned, unpinned: flow.unpinned }));
+    check(/保留的原文/.test(flow.summaryText ?? '') && /自动压缩/.test(flow.summaryText ?? ''), '上下文弹窗显示原文规模/压缩块/自动压缩状态', String(flow.summaryText ?? '').slice(0, 80));
+    check(/压缩预览/.test(flow.previewText ?? '') && /预计节省/.test(flow.previewText ?? ''), '预览给出区间与预计节省量（估算）', String(flow.previewText ?? '').slice(0, 80));
+    check(/已折叠/.test(flow.blockText ?? '') && /token/.test(flow.blockText ?? ''), '压缩后出现折叠块（含 token 估算）', String(flow.blockText ?? '').slice(0, 80));
+    check(/质量检查/.test(flow.qualityText ?? ''), '压缩块可做程序化质量检查', String(flow.qualityText ?? '').slice(0, 80));
+    check(/上下文时间线/.test(flow.timelineText ?? '') && /摘要/.test(flow.timelineText ?? '') && /原文/.test(flow.timelineText ?? ''), '上下文时间线显示原因/摘要/原文来源', String(flow.timelineText ?? '').slice(0, 100));
+    check(/工具输出治理/.test(flow.toolsText ?? ''), '上下文弹窗显示工具输出治理分类', String(flow.toolsText ?? '').slice(0, 60));
+    check(/第 0 轮问题/.test(flow.sourceText ?? ''), '展开查看原文能看到原文（只读）', String(flow.sourceText ?? '').slice(0, 60));
+    check(flow.restored === true && /已恢复/.test(flow.restoredText ?? ''), '恢复到活动上下文后块状态变为已恢复', String(flow.restoredText ?? '').slice(0, 60));
+    check(flow.undone === true && flow.closed === true, '撤销上一次压缩可用，弹窗可关闭', String(flow.feedback ?? ''));
+    await page.close();
+  }
+
+  /* ---------- 7) 窄屏：主要操作可达（360/390/430/768/1024/1280/1440，P1-10） ---------- */
+  for (const [width, height, label] of [[360, 640, '360px'], [390, 760, '390px'], [430, 800, '430px'], [768, 900, '768px'], [1024, 768, '1024px'], [1280, 900, '1280px'], [1440, 900, '1440px']]) {
     const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${session.id}`, { timeoutMs: 15000 });
     await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
     const metrics = await page.evaluate(`(async () => {
@@ -776,16 +967,28 @@ try {
       const doc = document.documentElement;
       const send = document.querySelector('#sendBtn, .send')?.getBoundingClientRect();
       const box = document.querySelector('#input')?.getBoundingClientRect();
+      const usage = document.querySelector('#cusage')?.getBoundingClientRect();
+      // 用量详情在窄屏也要可点开、不横向溢出
+      document.querySelector('#cusage .cusage-toggle')?.click();
+      const detail = document.querySelector('#cusage .cusage-detail');
+      const detailVisible = detail ? !detail.hidden : false;
+      const detailOverflow = detail ? detail.scrollWidth - detail.clientWidth : 0;
+      document.querySelector('#cusage .cusage-toggle')?.click();
       return {
         overflow: doc.scrollWidth - doc.clientWidth,
         sendIn: send ? send.right <= innerWidth + 1 && send.bottom <= innerHeight + 2 && send.left >= -1 : false,
         inputIn: box ? box.right <= innerWidth + 1 : false,
+        usageRight: usage ? usage.right <= innerWidth + 1 : true,
+        detailVisible,
+        detailOverflow,
       };
     })()`);
     check(metrics.overflow <= 1, `${label} 委员页没有横向溢出`, `溢出 ${metrics.overflow}px`);
     check(metrics.sendIn, `${label} 发送键在屏幕内`, JSON.stringify(metrics));
     check(metrics.inputIn, `${label} 输入框在屏幕内`, JSON.stringify(metrics));
-    if (width <= 375) {
+    check(metrics.usageRight, `${label} 用量行不溢出屏幕`, JSON.stringify(metrics));
+    check(metrics.detailVisible && metrics.detailOverflow <= 1, `${label} 用量详情可点开且不横向溢出`, JSON.stringify({ visible: metrics.detailVisible, overflow: metrics.detailOverflow }));
+    if (width <= 430) {
       // 侧栏抽屉与模态窗口
       const drawer = await page.evaluate(`(async () => {
         document.querySelector('.menu-btn, #menuBtn, [title="会话列表"]')?.click();
@@ -817,21 +1020,69 @@ try {
         return out;
       } catch (error) { return { scrollable: false, error: String(error && error.message) }; } })()`);
       check(modal.scrollable === true, `${label} 模态窗口内容过长时可滚动`, JSON.stringify(modal));
+      // 上下文管理弹窗在手机宽度下不出屏、可关闭
+      const ctxModal = await page.evaluate(`(async () => {
+        document.querySelector('.ctx-manage-btn')?.click();
+        await new Promise((r) => setTimeout(r, 500));
+        const modal = document.querySelector('.ctx-modal');
+        const rect = modal?.getBoundingClientRect();
+        const close = modal?.querySelector('.ctx-modal-close');
+        const closeRect = close?.getBoundingClientRect();
+        const fits = rect ? rect.left >= -1 && rect.right <= innerWidth + 1 && rect.height <= innerHeight + 1 : false;
+        const closeIn = closeRect ? closeRect.right <= innerWidth + 1 && closeRect.bottom <= innerHeight + 1 : false;
+        close?.click();
+        await new Promise((r) => setTimeout(r, 100));
+        return { fits, closeIn, closed: !document.querySelector('.ctx-modal') };
+      })()`);
+      check(ctxModal.fits && ctxModal.closeIn && ctxModal.closed, `${label} 上下文管理弹窗在屏幕内且可关闭`, JSON.stringify(ctxModal));
     }
     await page.send('Emulation.clearDeviceMetricsOverride');
     await page.close();
   }
+
+  /* ---------- 8) 性能基线读数（只记录，不做硬断言；给「是否要虚拟列表」留数据） ---------- */
+  {
+    const page = await openPage(browser, `${proxyBase}/member/${member.id}?session=${session.id}`, { timeoutMs: 15000 });
+    await page.evaluate(`(async () => { for (let i = 0; i < 120; i += 1) { if (document.querySelector('#transcript')) return; await new Promise((r) => setTimeout(r, 100)); } })()`);
+    const perf = await page.evaluate(`(async () => {
+      const tick = String.fromCharCode(96);
+      const sample = ('## 标题' + String.fromCharCode(10, 10) + '- 列表项 **粗体** 与 ' + tick + 'code' + tick + String.fromCharCode(10)).repeat(200)
+        + String.fromCharCode(10) + tick.repeat(3) + 'js' + String.fromCharCode(10) + ('const x = 1;' + String.fromCharCode(10)).repeat(200) + tick.repeat(3);
+      const t0 = performance.now();
+      const mod = await import('/assets/markdown.js');
+      const t1 = performance.now();
+      const html = mod.renderMarkdown(sample);
+      const t2 = performance.now();
+      const apiT0 = performance.now();
+      await fetch('/api/members/${member.id}/sessions/${session.id}').then((r) => r.json());
+      const apiT1 = performance.now();
+      return JSON.stringify({
+        domNodes: document.querySelectorAll('*').length,
+        transcriptNodes: document.querySelector('#transcript')?.querySelectorAll('*').length ?? 0,
+        markdownSampleChars: sample.length,
+        markdownHtmlChars: html.length,
+        markdownImportMs: Math.round(t1 - t0),
+        markdownRenderMs: Math.round(t2 - t1),
+        sessionFetchMs: Math.round(apiT1 - apiT0),
+      });
+    })()`);
+    console.log(`性能基线读数：${perf}`);
+    await page.close();
+  }
 } catch (error) {
-  console.error(`交互回归失败：${error.message}`);
-  failed += 1;
+  if (browserUnavailable) {
+    console.log(`浏览器验收未完成：${browserUnavailable.message}`);
+    process.exitCode = 2;
+  } else {
+    console.error(`交互回归失败：${error.message}`);
+    failed += 1;
+  }
 } finally {
   if (browser) await browser.close().catch(() => {});
   panel.kill();
   proxy.close();
   model.close();
-  // 复原：删掉本次建的委员（含它的会话与工作区）与上传的附件
-  await fsp.rm(path.join(REPO_ROOT, 'data', 'members', member.id), { recursive: true, force: true }).catch(() => {});
-  if (modelsBackup === null) await fsp.rm(modelsFile, { force: true }).catch(() => {});
-  else await fsp.writeFile(modelsFile, modelsBackup, 'utf8').catch(() => {});
+  // 清理隔离的临时测试根（数据、models.json、上传附件都在里面）；用户真实数据从未被触碰。
+  await fsp.rm(home, { recursive: true, force: true }).catch(() => {});
 }
 if (failed) process.exitCode = 1;

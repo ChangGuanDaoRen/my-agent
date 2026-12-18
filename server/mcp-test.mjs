@@ -1,14 +1,24 @@
 // 测试一个 stdio MCP：启动一次、initialize、tools/list，然后杀掉。
+// 子进程环境走统一的安全构建（白名单 + 显式 env 引用解析），绝不继承 Host 全量 process.env。
 import { spawn } from 'node:child_process';
 import { mcpCatalog, ROOT } from './store.mjs';
+import { mcpChildEnv } from '../kernel/child-env.mjs';
+import { killProcessTree } from './elevation.mjs';
 
-export function testMcp(name) {
+export function testMcp(name, options = {}) {
   const config = mcpCatalog()[name];
   if (!config) throw new Error('MCP 不存在: ' + name);
   if (config.transport !== 'stdio') throw new Error('目前只测试 stdio');
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 12_000;
+  let childEnv;
+  try {
+    childEnv = mcpChildEnv(config.env ?? {});
+  } catch (error) {
+    return Promise.resolve({ ok: false, error: `MCP 环境变量解析失败：${String(error?.message ?? error)}` });
+  }
   return new Promise((resolve) => {
     const child = spawn(config.command, config.args ?? [], {
-      env: { ...process.env, ...(config.env ?? {}) },
+      env: childEnv,
       cwd: config.cwd ?? ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -19,19 +29,24 @@ export function testMcp(name) {
     let done = false;
     let timer = null;
     const tail = () => stderr.split(String.fromCharCode(10)).filter((line) => line.trim()).slice(-2).join(' ');
+    // 无论正常完成、出错还是超时，都要结束整棵进程树并等它真的退出，确认不了也要报告。
     const finish = (value) => {
       if (done) return;
       done = true;
       if (timer) clearTimeout(timer);
-      try { child.kill(); } catch {}
-      resolve(value);
+      killProcessTree(child.pid)
+        .catch((error) => ({ ok: false, error: String(error?.message ?? error) }))
+        .then((killed) => {
+          try { child.kill(); } catch { /* 已经退出 */ }
+          resolve(killed?.ok === false ? { ...value, ok: false, error: `${value?.error ?? '测试结束'}；进程树未能确认退出` } : value);
+        });
     };
     const write = (message) => {
       if (done) return;
       try { child.stdin.write(`${JSON.stringify(message)}${String.fromCharCode(10)}`); }
       catch (error) { finish({ ok: false, error: `写 stdin 失败：${error.message}` }); }
     };
-    timer = setTimeout(() => finish({ ok: false, error: `测试超时（12s）${tail() ? `：${tail()}` : ''}` }), 12_000);
+    timer = setTimeout(() => finish({ ok: false, error: `测试超时（${Math.round(timeoutMs / 1000)}s）${tail() ? `：${tail()}` : ''}` }), timeoutMs);
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-1200); });
     child.stdout.setEncoding('utf8');

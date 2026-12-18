@@ -28,12 +28,40 @@ export function loadHistory(memberDir, sessionId) {
   return messages;
 }
 
-export function appendHistory(memberDir, sessionId, items) {
+export function appendHistory(memberDir, sessionId, items, options = {}) {
   const file = sessionFile(memberDir, sessionId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const lines = items.map((item) => JSON.stringify(item)).join(String.fromCharCode(10));
-  if (lines === '') return;
+  const list = Array.isArray(items) ? items : [items];
+  if (list.length === 0) return;
+  // 追加时给每条消息一个稳定 id（m-<序号>，按文件里有 role 的消息从 1 开始）与所属会话行（_line）。
+  // 这两个字段是 Host 内部字段：发给模型前由 messagesForWire 摘掉；旧消息没有它们时按位置/ main 兼容。
+  let count = countRoleMessages(file);
+  const lineId = typeof options.lineId === 'string' && options.lineId !== '' ? options.lineId : '';
+  const rows = list.map((item) => {
+    const next = { ...item };
+    if (!next._mid) { count += 1; next._mid = `m-${count}`; }
+    if (!next._line && lineId) next._line = lineId;
+    return next;
+  });
+  const lines = rows.map((item) => JSON.stringify(item)).join(String.fromCharCode(10));
   fs.appendFileSync(file, `${lines}${String.fromCharCode(10)}`, 'utf8');
+}
+
+function countRoleMessages(file) {
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return 0; }
+  let count = 0;
+  for (const line of text.split(String.fromCharCode(10))) {
+    if (!line.trim()) continue;
+    try { const item = JSON.parse(line); if (item && typeof item.role === 'string') count += 1; } catch { /* 跳过坏行 */ }
+  }
+  return count;
+}
+
+/** 读取原始历史里第 N 条（1 起）有 role 的消息的 id 与总数（给 runner 写 transcript 元数据用）。 */
+export function historyCounts(memberDir, sessionId) {
+  const file = sessionFile(memberDir, sessionId);
+  return countRoleMessages(file);
 }
 
 /** 覆盖整份历史（压缩后用）。调用方负责先备份。 */

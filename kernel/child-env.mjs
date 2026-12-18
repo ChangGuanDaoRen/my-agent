@@ -1,6 +1,6 @@
 // 给子进程的环境变量白名单：Host 的模型密钥、GitHub token 等不应泄漏给 MCP/Worker 子进程。
 // 子进程真正需要的值由 spec.env / taskEnv 显式传入，或用 env:/vault: 引用在启动前解析。
-import { isSensitiveEnvKey } from './execution-context.mjs';
+import { isSensitiveEnvKey, resolveEnvReference } from './execution-context.mjs';
 
 const SAFE_EXACT = new Set([
   'PATH', 'Path', 'PATHEXT', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USER',
@@ -27,4 +27,26 @@ export function safeChildEnv(extra = {}, base = process.env) {
     out[key] = String(value);
   }
   return out;
+}
+
+/**
+ * 解析 MCP 配置 env 里的 env:NAME / ${NAME} / vault:KEY 引用。
+ * 引用解析不到就直接报错（resolveEnvReference 抛出），绝不把「env:NAME」这种未解析的字面量交给子进程。
+ */
+export function resolveMcpEnv(specEnv = {}, { env = process.env, vault = null } = {}) {
+  const out = {};
+  if (!specEnv || typeof specEnv !== 'object' || Array.isArray(specEnv)) return out;
+  for (const [key, value] of Object.entries(specEnv)) {
+    if (value === undefined || value === null) continue;
+    out[key] = resolveEnvReference(key, String(value), { env, vault });
+  }
+  return out;
+}
+
+/**
+ * MCP 子进程的统一环境：先解析显式 env 的引用，再走 safeChildEnv（白名单基础变量 + 显式 env）。
+ * 正常启动与面板上的「测试/估算」入口都必须走这里，不允许任何路径再继承整份 process.env。
+ */
+export function mcpChildEnv(specEnv = {}, options = {}) {
+  return safeChildEnv(resolveMcpEnv(specEnv, options));
 }

@@ -280,7 +280,7 @@ function viewMcp(box) {
     for (const [name, node] of costNodes) {
       const cost = data.costs?.[name];
       node.textContent = cost?.ok
-        ? ` · 约 ${cost.tokens} tokens（${cost.tools} 个工具）`
+        ? ` · 约 ${cost.tokens} tokens（按工具定义字符数估算，${cost.tools} 个工具）`
         : ` · 算不出（${cost?.error ?? '未知'}）`;
     }
   }).catch(() => {

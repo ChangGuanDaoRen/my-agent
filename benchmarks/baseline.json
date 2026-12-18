@@ -1,0 +1,93 @@
+{
+  "at": "2026-12-13T08:09:35.534Z",
+  "results": [
+    {
+      "id": "answer",
+      "title": "单轮回答",
+      "ok": true,
+      "error": "",
+      "ms": 98,
+      "requests": 1,
+      "tools": 0,
+      "tokens": 120,
+      "text": "结论先行。"
+    },
+    {
+      "id": "tool",
+      "title": "工具调用后回答",
+      "ok": true,
+      "error": "",
+      "ms": 73,
+      "requests": 2,
+      "tools": 1,
+      "tokens": 135,
+      "text": "读完。"
+    },
+    {
+      "id": "parallel",
+      "title": "两条只读并行",
+      "ok": true,
+      "error": "",
+      "ms": 80,
+      "requests": 2,
+      "tools": 2,
+      "tokens": 0,
+      "text": "并行读完。"
+    },
+    {
+      "id": "steer",
+      "title": "运行中追加指令",
+      "ok": true,
+      "error": "",
+      "ms": 57,
+      "requests": 2,
+      "tools": 1,
+      "tokens": 0,
+      "text": "按新方向。"
+    },
+    {
+      "id": "followup",
+      "title": "后续任务队列",
+      "ok": true,
+      "error": "",
+      "ms": 46,
+      "requests": 2,
+      "tools": 0,
+      "tokens": 0,
+      "text": "第二份。"
+    },
+    {
+      "id": "handoff",
+      "title": "交接记录更新",
+      "ok": true,
+      "error": "",
+      "ms": 44,
+      "requests": 2,
+      "tools": 1,
+      "tokens": 0,
+      "text": "记下了。"
+    },
+    {
+      "id": "tool_error",
+      "title": "工具失败后继续",
+      "ok": true,
+      "error": "",
+      "ms": 59,
+      "requests": 2,
+      "tools": 1,
+      "tokens": 0,
+      "text": "工具失败，已换做法。"
+    },
+    {
+      "id": "multi_turn",
+      "title": "多轮会话",
+      "ok": true,
+      "error": "",
+      "ms": 45,
+      "requests": 2,
+      "tools": 0,
+      "tokens": 0,
+      "text": "第二轮。"
+    }
+  ]
+}

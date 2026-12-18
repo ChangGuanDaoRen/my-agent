@@ -21,15 +21,27 @@ function readJson(file, fallback = null) {
 
 const memberDir = path.resolve(argValue('--member-dir'));
 const root = path.resolve(argValue('--home', process.env.MY_AGENT_HOME || path.dirname(memberDir)));
-const tokenFile = argValue('--token-file');
+const handshakeUrl = argValue('--handshake');
 process.env.MY_AGENT_HOME = root;
 process.env.MY_AGENT_MEMBER_DIR = memberDir;
-const token = tokenFile && fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, 'utf8').trim() : '';
+// 启动握手：凭一次性、短时有效的 loopback 握手地址取令牌（令牌不落盘）。
+// 旧版本用 --token-file 把令牌写进系统临时目录；新 Host 不再发这个参数。
+async function claimHandshakeToken() {
+  if (!handshakeUrl || !/^http:\/\/127\.0\.0\.1:\d+\/handshake\/[0-9a-f]+$/.test(handshakeUrl)) return '';
+  try {
+    const res = await fetch(handshakeUrl, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) return '';
+    const data = await res.json().catch(() => null);
+    return typeof data?.token === 'string' ? data.token.trim() : '';
+  } catch {
+    return '';
+  }
+}
+const token = await claimHandshakeToken();
 if (!token) {
-  process.stderr.write('elevated-worker: missing token file\n');
+  process.stderr.write('elevated-worker: missing handshake token\n');
   process.exit(2);
 }
-try { fs.unlinkSync(tokenFile); } catch { /* 已删 */ }
 const discoveryFile = path.join(memberDir, 'elevation-runtime.json');
 
 function writeDiscovery(port) {

@@ -55,7 +55,7 @@
 
 - `npm test`（= `node --test`）必须全绿；失败如实报告，不许写「应该通过」。
 - 新增行为配回归测试，优先临时目录/本地假服务器/假 MCP，不打真实 API、不依赖在线 MCP。
-- 改动涉及用户界面时跑 `npm run ui:check`（需要本机 Edge）；没跑要写「界面未验证」，不许拿单测替代。
+- 改动涉及用户界面时跑 `npm run ui:check`（只连接 agent-browser 的共享 Chrome：CDP 127.0.0.1:9235、同一 profile；连不上就报「浏览器验收未完成」，不许改用 Edge/其他浏览器或临时 profile）；没跑要写「界面未验证」，不许拿单测替代。
 - 任何起临时面板的脚本必须设 `MY_AGENT_NO_BROWSER=1` 与 `MY_AGENT_NO_REMOTE=1`，用随机空闲端口与系统临时目录；禁止在真实 `data/` 里建测试委员。若测试需要启用远程入口，必须同时设 `MY_AGENT_NO_CLOUDFLARED=1`（或使用临时 supervisor/管道），不得触发真实 cloudflared。
 
 ## 改法

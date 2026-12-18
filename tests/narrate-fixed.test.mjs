@@ -24,7 +24,7 @@ process.env.MY_KEY_DIR = home;
 
 const { createNarrator, takeNarration } = await import('../server/narrate.mjs');
 
-const MEMBER = { id: 'm-fixed', model: { provider: 'fake', model: 'fake-1' } };
+const MEMBER = { id: 'm-fixed', model: { provider: 'fake', model: 'fake-1' }, narration: true };
 const SESSION = { id: 's-fixed' };
 
 function sseResponse(frames) {

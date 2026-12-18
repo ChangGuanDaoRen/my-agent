@@ -344,9 +344,15 @@ export function suggestTitle(text) {
 }
 
 export function createSession(member, title = '', options = {}) {
+  const hasTitle = typeof title === 'string' && title.trim() !== '';
   const session = {
     id: id('s'),
-    title: title || '新会话',
+    title: hasTitle ? String(title).trim().slice(0, 80) : '新会话',
+    // 标题元数据：用户创建时给了标题就算手动（锁定，不被自动命名覆盖）；否则等首轮有效交互后自动命名。
+    titleSource: hasTitle ? 'manual' : 'default',
+    titleStatus: hasTitle ? 'locked' : 'none',
+    titleLocked: hasTitle,
+    titleGeneratedAt: null,
     createdAt: now(),
     updatedAt: now(),
     unread: false,
@@ -705,6 +711,12 @@ export function modelCatalog() {
       models: models.map((item) => item.id),
       modelInfo: Object.fromEntries(models.map((item) => {
         const live = liveInfo?.[name]?.[item.id];
+        // 价格（每百万 token）：input/output 必填；缓存单价可选（cacheRead），没配就标未知、不按普通输入价冒充。
+        const rawPricing = item.pricing && typeof item.pricing === 'object' ? item.pricing : null;
+        const priceNum = (value) => (Number.isFinite(Number(value)) ? Number(value) : null);
+        const pricing = rawPricing && priceNum(rawPricing.input) !== null && priceNum(rawPricing.output) !== null
+          ? { input: priceNum(rawPricing.input), output: priceNum(rawPricing.output), cacheRead: priceNum(rawPricing.cacheRead ?? rawPricing.cachedInput) }
+          : null;
         return [item.id, {
           reasoning: live?.reasoning ?? item.reasoning === true,
           thinkingLevelMap: live?.thinkingLevelMap ?? item.thinkingLevelMap ?? null,
@@ -712,6 +724,7 @@ export function modelCatalog() {
           contextWindow: Number(item.contextWindow) > 0 ? Number(item.contextWindow) : (Number(provider.contextWindow) > 0 ? Number(provider.contextWindow) : 128000),
           maxTokens: Number(item.maxTokens) > 0 ? Number(item.maxTokens) : (Number(provider.maxTokens) > 0 ? Number(provider.maxTokens) : 16384),
           image: Array.isArray(item.input) ? item.input.includes('image') : false,
+          pricing,
         }];
       })),
     };

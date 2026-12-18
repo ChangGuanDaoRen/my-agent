@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// 界面冒烟：临时 MY_AGENT_HOME + 一个空委员 + 无头 Edge（CDP），检查委员页与 /stats 能渲染。
-// 不需要真实模型、不碰用户数据；改面板后先跑这个再谈「完成」。
+// 界面冒烟：临时 MY_AGENT_HOME + 一个空委员 + 共享 Chrome（agent-browser 的 CDP 9235，同一 profile），
+// 检查委员页与 /stats 能渲染。不启动任何浏览器、不用临时 profile、不改用户数据；
+// 连不上共享 Chrome 时报告「浏览器验收未完成」并以退出码 2 结束（不切换 Edge/其他浏览器）。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { freePort, launchBrowser, openPage } from './cdp.mjs';
+import { freePort, connectBrowser, openPage } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.dirname(HERE);
@@ -39,6 +40,9 @@ const longSession = store.createSession(member, '滚动冒烟');
     steps: [{ kind: 'thinking', text: '先确认用户要的是三行高度；再核对字号与行高，最后把默认展开状态写进 details。' }],
   }));
   lines.push(JSON.stringify({ at: new Date().toISOString(), role: 'user', text: '这一条故意没有回答' }));
+  // 空 Assistant 记录：旧数据/中断留下的空壳，不应生成空白气泡或省略号。
+  lines.push(JSON.stringify({ at: new Date().toISOString(), role: 'user', text: '这条的回答是空的' }));
+  lines.push(JSON.stringify({ at: new Date().toISOString(), role: 'assistant', text: '   ' }));
   fs.writeFileSync(longFile, `${lines.join('\n')}\n`, 'utf8');
 }
 
@@ -53,6 +57,7 @@ server.stderr.on('data', (chunk) => { serverErr += chunk; });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let browser = null;
 let failed = false;
+let browserUnavailable = null;
 try {
   let ready = false;
   for (let i = 0; i < 120; i += 1) {
@@ -64,7 +69,7 @@ try {
   }
   if (!ready) throw new Error(`面板没起来：${serverErr.slice(-400)}`);
 
-  browser = await launchBrowser({ timeoutMs: 15000 });
+  try { browser = await connectBrowser({ timeoutMs: 4000 }); } catch (error) { browserUnavailable = error; throw error; }
 
   // 委员页
   const memberUrl = `http://127.0.0.1:${port}/member/${member.id}?session=${longSession.id}`;
@@ -73,53 +78,98 @@ try {
     if (!document.querySelector('#head')?.innerText.includes('冒烟委员')) {
       try { await import('/assets/member.js'); } catch (e) { return 'import failed: ' + e.message; }
     }
-    for (let i = 0; i < 100; i += 1) {
-      if (document.querySelector('#head')?.innerText.includes('冒烟委员')) return 'ready';
+    for (let i = 0; i < 120; i += 1) {
+      // 等 head 与 transcript 都渲染完（renderTranscript 是异步的，只等 head 会抢在对话渲染前断言）
+      const head = document.querySelector('#head')?.innerText ?? '';
+      const turns = document.querySelectorAll('#transcript .turn').length;
+      const gaps = document.querySelectorAll('#transcript .gap-note').length;
+      if (head.includes('冒烟委员') && turns >= 10 && gaps >= 1) return 'ready';
       await new Promise((r) => setTimeout(r, 120));
     }
     return 'still blank: ' + (document.querySelector('#head')?.innerText ?? '');
-  })()`, { timeoutMs: 15000 });
+  })()`, { timeoutMs: 20000 });
   console.log(`${booted === 'ready' ? '通过' : '失败'}  委员页渲染：${booted}`);
   if (booted !== 'ready') failed = true;
-  const shell = await memberPage.evaluate(`JSON.stringify({queueRow: !!document.querySelector('#queueRow'), input: !!document.querySelector('#input'), liveSay: !!document.querySelector('#liveSay'), liveTools: !!document.querySelector('#liveTools'), liveNote: !!document.querySelector('#liveNote'), primary: document.querySelector('#primary')?.title ?? ''})`);
+  const shell = await memberPage.evaluate(`JSON.stringify({queueRow: !!document.querySelector('#queueRow'), input: !!document.querySelector('#input'), topLive: !!document.querySelector('#live, #liveSay, #liveTools, #liveNote'), primary: document.querySelector('#primary')?.title ?? ''})`);
   const shellData = JSON.parse(shell);
   console.log(`${shellData.queueRow ? '通过' : '失败'}  输入区与队列行`);
   if (!shellData.queueRow || !shellData.input) failed = true;
-  console.log(`${shellData.liveSay ? '通过' : '失败'}  顶部三行旁白区存在`);
-  if (!shellData.liveSay) failed = true;
-  console.log(`${shellData.liveTools || shellData.liveNote ? '失败' : '通过'}  顶部只留旁白（没有工具流水与提示行）`);
-  if (shellData.liveTools || shellData.liveNote) failed = true;
-  const liveStyle = JSON.parse(await memberPage.evaluate(`(() => { const box = document.querySelector('#liveSay'); const css = getComputedStyle(box); return JSON.stringify({ font: css.fontSize, height: box.getBoundingClientRect().height, blank: /\\n\\s*\\n/.test(box.textContent ?? '') }); })()`));
-  console.log(`${liveStyle.font === '17px' && liveStyle.height >= 80 ? '通过' : '失败'}  旁白与正文同字号、三行区变高（${liveStyle.font} / ${Math.round(liveStyle.height)}px）`);
-  if (!(liveStyle.font === '17px' && liveStyle.height >= 80)) failed = true;
-  console.log(`${liveStyle.blank ? '失败' : '通过'}  旁白没有空行分段`);
-  if (liveStyle.blank) failed = true;
-  const leftovers = JSON.parse(await memberPage.evaluate(`(() => { const body = document.querySelector('.think-body'); const think = document.querySelector('.think'); return JSON.stringify({ metaButtons: document.querySelectorAll('#transcript .a-meta .a-copy').length, thinkArg: document.querySelectorAll('.think > summary .arg').length, thinkOpen: think ? think.open : null, thinkMax: body ? getComputedStyle(body).maxHeight : 'none' }); })()`));
+  console.log(`${!shellData.topLive ? '通过' : '失败'}  顶部常驻三行区已移除（P1-4）`);
+  if (shellData.topLive) failed = true;
+  const leftovers = JSON.parse(await memberPage.evaluate(`(() => { const think = document.querySelector('.think'); const preview = think?.querySelector('.think-preview'); const pstyle = preview ? getComputedStyle(preview) : null; return JSON.stringify({ metaButtons: document.querySelectorAll('#transcript .a-meta .a-copy').length, thinkArg: document.querySelectorAll('.think > summary .arg').length, thinkOpen: think ? think.open : null, previewHeight: preview ? preview.getBoundingClientRect().height : -1, previewLine: pstyle ? parseFloat(pstyle.lineHeight) : 0, clamp: pstyle?.webkitLineClamp ?? '' }); })()`));
   console.log(`${leftovers.metaButtons === 0 ? '通过' : '失败'}  消息底部不再有复制/路径/重跑按钮（${leftovers.metaButtons}）`);
   if (leftovers.metaButtons !== 0) failed = true;
-  // 思考标题现在带「N 字」（不是原来的第一行省略预览），且默认收起
+  // 思考标题现在带「N 字」，默认收起；折叠时只露三行预览（P1-6）
   console.log(`${leftovers.thinkArg >= 1 ? '通过' : '失败'}  思考标题带字数（${leftovers.thinkArg} 处）`);
   if (leftovers.thinkArg < 1) failed = true;
   console.log(`${leftovers.thinkOpen === false ? '通过' : '失败'}  思考默认收起（open=${leftovers.thinkOpen}）`);
   if (leftovers.thinkOpen !== false) failed = true;
+  const previewOk = leftovers.previewHeight >= 0 && leftovers.previewHeight <= leftovers.previewLine * 3 + 1 && String(leftovers.clamp) === '3';
+  console.log(`${previewOk ? '通过' : '失败'}  思考折叠预览不超过三行（${Math.round(leftovers.previewHeight)}px / 行高 ${leftovers.previewLine}px / clamp ${leftovers.clamp}）`);
+  if (!previewOk) failed = true;
   const thinkExpand = JSON.parse(await memberPage.evaluate(`(() => {
     const think = document.querySelector('.think');
     if (!think) return JSON.stringify({ ok: false });
     think.open = true;
     const body = think.querySelector('.think-body');
-    return JSON.stringify({ ok: true, text: (body?.textContent ?? '').length, max: getComputedStyle(body).maxHeight });
+    const preview = think.querySelector('.think-preview');
+    return JSON.stringify({ ok: true, text: (body?.textContent ?? '').length, previewHidden: preview ? getComputedStyle(preview).display === 'none' : false });
   })()`));
-  console.log(`${thinkExpand.ok && thinkExpand.text > 20 ? '通过' : '失败'}  展开后能看到完整思考（${thinkExpand.text} 字）`);
-  if (!(thinkExpand.ok && thinkExpand.text > 20)) failed = true;
-  // 用量行改成「只留 1–3 个读数」，其余细节收进 title（悬停可见）
-  const usage = await memberPage.evaluate(`JSON.stringify({ parts: document.querySelectorAll('#cusage .u').length, hasAll: !!document.querySelector('#cusage .u-all'), title: document.querySelector('#cusage')?.title ?? '' })`);
+  console.log(`${thinkExpand.ok && thinkExpand.text > 20 && thinkExpand.previewHidden ? '通过' : '失败'}  展开后能看到完整思考且预览不重复显示（${thinkExpand.text} 字）`);
+  if (!(thinkExpand.ok && thinkExpand.text > 20 && thinkExpand.previewHidden)) failed = true;
+  // 用量区（2026-12-18）：单行摘要（输入/输出/缓存/上下文/本会话/耗时…）+ 整条可点击分类详情；
+  // 没有「详情」文字或独立按钮；没有数据时只留一行「还没有用量读数」；上下文入口在输入卡右侧。
+  const usage = await memberPage.evaluate(`JSON.stringify({
+    toggle: !!document.querySelector('#cusage .cusage-toggle'),
+    expanded: document.querySelector('#cusage .cusage-toggle')?.getAttribute('aria-expanded'),
+    empty: !!document.querySelector('#cusage .u-empty'),
+    ctxBtn: !!document.querySelector('.ctx-manage-btn'),
+    ctxInComposer: !!document.querySelector('#cbarRight .ctx-manage-btn'),
+    detailWord: /详情|收起/.test(document.querySelector('#cusage .cusage-toggle')?.textContent ?? ''),
+    extraInUsage: !!document.querySelector('#cusage .u-more, #cusage .ctx-manage-btn'),
+    fixedHeight: Math.round(document.querySelector('#cusage')?.getBoundingClientRect().height ?? 0),
+  })`);
   const usageData = JSON.parse(usage);
-  console.log(`${usageData.hasAll && usageData.parts >= 1 && usageData.parts <= 3 ? '通过' : '失败'}  用量行只留关键读数（${usageData.parts} 段）`);
-  if (!(usageData.hasAll && usageData.parts >= 1 && usageData.parts <= 3)) failed = true;
-  // 没有用量读数时 title 只会有「还没有用量读数」+ 压缩说明两项，两行即可
-  const detailInTitle = /自动压缩/.test(usageData.title) && (usageData.title.split('\n').length >= 2);
-  console.log(`${detailInTitle ? '通过' : '失败'}  用量细节收进悬停说明（${usageData.title.split('\n').length} 行）`);
-  if (!detailInTitle) failed = true;
+  console.log(`${usageData.toggle && usageData.expanded === 'false' && usageData.empty && usageData.ctxBtn && usageData.ctxInComposer ? '通过' : '失败'}  用量区默认一行提示（无固定空白），上下文入口在输入卡`);
+  if (!(usageData.toggle && usageData.expanded === 'false' && usageData.empty && usageData.ctxBtn && usageData.ctxInComposer)) failed = true;
+  console.log(`${!usageData.detailWord && !usageData.extraInUsage ? '通过' : '失败'}  用量行没有「详情」文字或独立按钮（整条可点）`);
+  if (usageData.detailWord || usageData.extraInUsage) failed = true;
+  const usageDetail = JSON.parse(await memberPage.evaluate(`(() => {
+    const node = document.querySelector('#cusage');
+    node.querySelector('.cusage-toggle')?.click();
+    const detail = node.querySelector('.cusage-detail');
+    const titles = [...detail.querySelectorAll('.ud-title')].map((n) => n.textContent);
+    return JSON.stringify({ hidden: detail?.hidden, titles, text: detail?.textContent ?? '', expanded: node.querySelector('.cusage-toggle')?.getAttribute('aria-expanded') });
+  })()`));
+  const detailOk = usageDetail.hidden === false && usageDetail.expanded === 'true'
+    && ['本轮用量', '会话累计', '上下文与压缩', '响应性能', '费用'].every((title) => usageDetail.titles.includes(title))
+    && /会话/.test(usageDetail.text) && /费用/.test(usageDetail.text);
+  console.log(`${detailOk ? '通过' : '失败'}  用量详情可点击展开并按五类组织（${usageDetail.titles.join('、')}）`);
+  if (!detailOk) failed = true;
+  await memberPage.evaluate(`document.querySelector('#cusage .cusage-toggle')?.click()`);
+  // 空正文与省略号修复：空 Assistant 记录不生成空白正文/气泡，正文容器都有真实内容
+  const blank = JSON.parse(await memberPage.evaluate(`JSON.stringify({
+    emptyBodies: [...document.querySelectorAll('#transcript .a-body')].filter((n) => n.textContent.trim() === '').length,
+    bodies: document.querySelectorAll('#transcript .a-body').length,
+    gapNotes: document.querySelectorAll('#transcript .gap-note').length,
+  })`));
+  console.log(`${blank.emptyBodies === 0 && blank.bodies >= 1 ? '通过' : '失败'}  空正文不生成 .a-body（${blank.bodies} 个正文容器，0 空）`);
+  if (!(blank.emptyBodies === 0 && blank.bodies >= 1)) failed = true;
+  console.log(`${blank.gapNotes >= 1 ? '通过' : '失败'}  没有有效回答的轮次有说明（${blank.gapNotes} 处）`);
+  if (blank.gapNotes < 1) failed = true;
+  // 上下文管理弹窗：打开 → 显示状态 → Esc 关闭
+  const ctxModal = JSON.parse(await memberPage.evaluate(`(async () => {
+    document.querySelector('.ctx-manage-btn')?.click();
+    await new Promise((r) => setTimeout(r, 500));
+    const modal = document.querySelector('.ctx-modal');
+    const text = modal?.textContent ?? '';
+    const open = !!modal && /上下文管理/.test(text) && /保留的原文/.test(text) && /自动压缩/.test(text);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise((r) => setTimeout(r, 150));
+    return JSON.stringify({ open, closed: !document.querySelector('.ctx-modal') });
+  })()`));
+  console.log(`${ctxModal.open && ctxModal.closed ? '通过' : '失败'}  上下文管理弹窗可打开（状态可读）且 Esc 可关闭`);
+  if (!(ctxModal.open && ctxModal.closed)) failed = true;
   const scroll = await memberPage.evaluate(`(async () => { await new Promise((r) => setTimeout(r, 800)); const box = document.querySelector('#scroll'); return JSON.stringify({ top: box?.scrollTop ?? -1, arrow: document.querySelector('#tobottom')?.classList.contains('on') ?? false }); })()`);
   const scrollData = JSON.parse(scroll);
   console.log(`${scrollData.top < 20 ? '通过' : '失败'}  打开长会话不自动滚到底（scrollTop=${scrollData.top}）`);
@@ -146,21 +196,28 @@ try {
       await new Promise((r) => setTimeout(r, 120));
     }
     const toggle = document.querySelector('#planToggle');
+    const ctxBtn = document.querySelector('.ctx-manage-btn');
     const side = document.querySelector('.side-top .m')?.textContent ?? '';
     if (!toggle) return JSON.stringify({ ok: false, hasToggle: false, side });
+    // 上下文按钮在「研究规划」左侧（同一行，不遮挡）
+    const ctxRect = ctxBtn?.getBoundingClientRect();
+    const planRect = toggle.getBoundingClientRect();
+    const ctxLeftOfPlan = ctxRect ? ctxRect.right <= planRect.left + 1 : false;
     toggle.click();
     await new Promise((r) => setTimeout(r, 250));
     const stage = document.querySelector('#researchStageToggle');
     const label = document.querySelector('#planToggle')?.textContent ?? '';
-    if (!stage) return JSON.stringify({ ok: false, hasToggle: true, hasStage: false, side, label });
+    if (!stage) return JSON.stringify({ ok: false, hasToggle: true, hasStage: false, side, label, ctxLeftOfPlan });
     stage.click();
     await new Promise((r) => setTimeout(r, 300));
     const stageAfter = document.querySelector('#researchStageToggle')?.textContent ?? '';
-    return JSON.stringify({ ok: true, hasToggle: true, hasStage: true, side, label, stageBefore: stage.textContent, stageAfter });
+    return JSON.stringify({ ok: true, hasToggle: true, hasStage: true, side, label, stageBefore: stage.textContent, stageAfter, ctxLeftOfPlan });
   })()`, { timeoutMs: 15000 });
   const dInfo = JSON.parse(dispatchedBoot);
   console.log(`${dInfo.hasToggle && dInfo.hasStage && /研究规划/.test(dInfo.label ?? '') ? '通过' : '失败'}  特派委员显示研究规划并区分研究/规划阶段（${dInfo.label ?? ''} / ${dInfo.stageBefore ?? ''} → ${dInfo.stageAfter ?? ''}）`);
   if (!(dInfo.hasToggle && dInfo.hasStage)) failed = true;
+  console.log(`${dInfo.ctxLeftOfPlan ? '通过' : '失败'}  「上下文」按钮在「研究规划」按钮左侧`);
+  if (!dInfo.ctxLeftOfPlan) failed = true;
   console.log(`${/特派委员/.test(dInfo.side ?? '') && /受限/.test(dInfo.side ?? '') ? '通过' : '失败'}  特派委员显示类型与权限档位（${dInfo.side ?? ''}）`);
   if (!(/特派委员/.test(dInfo.side ?? '') && /受限/.test(dInfo.side ?? ''))) failed = true;
   const planState = await (await fetch(`http://127.0.0.1:${port}/api/members/${dispatched.id}/sessions/${dispatchedSession.id}/research-plan`)).json();
@@ -220,8 +277,13 @@ try {
   if (!statsOk) failed = true;
   await statsPage.close();
 } catch (error) {
-  console.error(`冒烟失败：${error.message}`);
-  failed = true;
+  if (browserUnavailable) {
+    console.log(`浏览器验收未完成：${browserUnavailable.message}`);
+    process.exitCode = 2;
+  } else {
+    console.error(`冒烟失败：${error.message}`);
+    failed = true;
+  }
 } finally {
   if (browser) await browser.close().catch(() => {});
   server.kill();

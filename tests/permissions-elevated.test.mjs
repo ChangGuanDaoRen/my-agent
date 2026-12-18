@@ -31,7 +31,7 @@ const { permissionPolicyOf, permissionLevelOf } = await import('../kernel/permis
 const { isToolAllowedForMember, isPlanAllowed } = await import('../kernel/mcp/policy.mjs');
 const { isSecretPath } = await import('../kernel/path-policy.mjs');
 const { normalizeResearchPlan, applyResearchPlanAction, finalizeResearchPlanAfterTurn, isResearchPlanToolAllowed } = await import('../kernel/research-plan.mjs');
-const { startElevatedWorker, callElevatedTurn, shutdownElevated, elevationStatus, switchMemberPermission, discoveryPath, killProcessTree, forgetElevationToken } = await import('../server/elevation.mjs');
+const { startElevatedWorker, callElevatedTurn, shutdownElevated, elevationStatus, switchMemberPermission, discoveryPath, killProcessTree, forgetElevationToken, elevationToken, createElevationHandshake } = await import('../server/elevation.mjs');
 const { runTurn } = await import('../kernel/agent.mjs');
 const { normalizeMember } = await import('../server/store.mjs');
 
@@ -118,6 +118,8 @@ test('MCP 路由：受限与中央默认拒绝可修改/控制外部系统的工
   const restricted = { kind: 'dispatched', profile: { permissionLevel: 'restricted' } };
   const user = { kind: 'dispatched', profile: { permissionLevel: 'user' } };
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__doctor' }, restricted), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, restricted), true, '2026-12-18：任务需要时可自主启动浏览器');
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, { kind: 'central' }), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__eval' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_search_code' }, restricted), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_create_issue' }, restricted), false);
@@ -181,6 +183,14 @@ test('管理员档位：独立提升进程启动、执行真实模型轮次、�
     for (const name of fs.readdirSync(memberDir)) {
       assert.equal(/token/i.test(name), false, `委员目录里不许留令牌文件：${name}`);
     }
+    // 令牌只在内存里：磁盘上任何地方都不该有它，也不再打系统临时目录的令牌文件
+    const memoryToken = elevationToken(memberDir);
+    assert.ok(typeof memoryToken === 'string' && memoryToken.length >= 32, '令牌只在 Host 内存里');
+    for (const name of fs.readdirSync(memberDir)) {
+      const full = path.join(memberDir, name);
+      if (fs.statSync(full).isFile()) assert.equal(fs.readFileSync(full, 'utf8').includes(memoryToken), false, `${name} 不许出现明文令牌`);
+    }
+    assert.equal(fs.readdirSync(os.tmpdir()).filter((name) => /^my-agent-elevation-.*\.token$/i.test(name)).length, 0, '不应再生成临时令牌文件');
     const events = [];
     const result = await callElevatedTurn({
       memberDir,
@@ -320,4 +330,55 @@ test('秘密目录单一权威：Host 把同一套目录显式传给 Toolkit 子
     if (prev === undefined) delete process.env.MY_AGENT_SECRET_DIRS;
     else process.env.MY_AGENT_SECRET_DIRS = prev;
   }
+});
+
+test('管理员握手：一次性、并发只发一次、过期拒绝、路径不对拒绝', async () => {
+  const token = 'elevation-handshake-token-0123456789';
+  const handshake = await createElevationHandshake(token, { ttlMs: 5000 });
+  try {
+    const results = await Promise.all(Array.from({ length: 5 }, async () => {
+      const res = await fetch(handshake.url);
+      return { status: res.status, body: await res.json().catch(() => null) };
+    }));
+    const ok = results.filter((item) => item.status === 200);
+    assert.equal(ok.length, 1, '并发请求里只能有一个领到令牌');
+    assert.equal(ok[0].body.token, token);
+    assert.equal(results.filter((item) => item.status === 410).length, 4, '其余都是已领取');
+    assert.equal(handshake.claimed(), true);
+    const wrongPath = await fetch(handshake.url.replace('/handshake/', '/other/'));
+    assert.equal(wrongPath.status, 404);
+  } finally {
+    handshake.close();
+  }
+  const shortLived = await createElevationHandshake('expire-token', { ttlMs: 30 });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const res = await fetch(shortLived.url);
+    assert.equal(res.status, 410);
+    assert.equal((await res.json()).error, 'EXPIRED');
+  } finally {
+    shortLived.close();
+  }
+});
+
+test('管理员 Worker 没有有效握手就退出（旧的 --token-file 不再被接受）', async () => {
+  const root = await scratch('elevated-nohandshake-');
+  const memberDir = path.join(root, 'data', 'members', 'm-nh');
+  fs.mkdirSync(memberDir, { recursive: true });
+  // 1) 旧的 --token-file 已不再识别：给了令牌文件也拿不到令牌
+  const oldTokenFile = path.join(root, 'old.token');
+  fs.writeFileSync(oldTokenFile, 'legacy-token-value', 'utf8');
+  const childA = spawn(process.execPath, [
+    path.join(REPO, 'kernel', 'elevated-worker.mjs'), '--elevated', '--member-dir', memberDir, '--home', root, '--token-file', oldTokenFile,
+  ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const codeA = await new Promise((resolve) => childA.on('close', resolve));
+  assert.equal(codeA, 2, '没有握手令牌必须以 2 退出');
+  // 2) 握手地址连不上同样退出，不写 discovery
+  const childB = spawn(process.execPath, [
+    path.join(REPO, 'kernel', 'elevated-worker.mjs'), '--elevated', '--member-dir', memberDir, '--home', root,
+    '--handshake', 'http://127.0.0.1:1/handshake/0123456789abcdef0123456789abcdef',
+  ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const codeB = await new Promise((resolve) => childB.on('close', resolve));
+  assert.equal(codeB, 2);
+  assert.equal(fs.existsSync(discoveryPath(memberDir)), false, '拿不到令牌不能写 discovery');
 });

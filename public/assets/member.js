@@ -23,6 +23,8 @@ let streaming = false;
 let live = null;
 let pinned = false;
 let lastSent = null;
+// 编辑历史用户消息：发送前先截断到该消息之前，再把新内容作为新消息发出。
+let pendingEdit = null;
 let baseTitle = '';
 const PLAN_KEY = `my-agent:plan-mode:${memberId}`;
 let planMode = false;
@@ -515,6 +517,8 @@ async function load({ transcript = true, state: refreshState = true } = {}) {
   if (!researchPlanningAllowed()) planMode = false;
   syncResearchStageFromSession();
   setSessionInUrl(currentSession);
+  // SSE 作用域跟随当前会话：断线重连时带上 afterSeq（最后收到的 seq）续传漏掉的事件。
+  connectLive(onTurn, { memberId, sessionId: currentSession?.id ?? '', getAfterSeq: () => seqOf(currentSession?.id) });
   baseTitle = `${member.name} · 委员`;
   if (!document.hidden) document.title = baseTitle;
   renderSide();
@@ -632,32 +636,38 @@ function renderHead() {
   actions.append(settings);
   head.append(actions);
 
-  ensureLiveStrip();
-  paintLivePanel();
+  paintUsage();
 }
 
 /* 状态行：启动中 / 连接 MCP / 等模型 / 执行工具 / 空闲。
-   数据来自 mcp_ready、first_token、tool_call、done 四个事件。 */
-/* 状态事件只负责两件事：一是记住当前阶段（决定工具/思考要不要出现），
-   二是把「有话要说」的那几条写成提示行。常规态不写——那样每小时都会有人看一遍
-   「等模型」，而真正该看得见的是「压缩历史」「MCP 连不上」。 */
+   数据来自 mcp_ready、first_token、tool_pending、tool_call、done 等事件。
+   顶部不再有常驻状态/旁白区域：常规态不显示，异常用 toast 或当前消息内提示；状态与用量收进输入卡下方的可展开详情。 */
 function setStatus(phase, text, opts = {}) {
   const value = text || (phase === 'idle' ? '空闲' : '运行中');
   if (phase === 'run' && liveState.phase !== 'run') {
     liveState.turnStartedAt = Date.now();
+    liveState.turnEndedAt = 0;
     liveState.tools = [];
     liveState.thinking = '';
     liveState.turnUsage = newUsage();
     liveState.note = '';
     liveState.noteBad = false;
-    // 新的一轮旁白 seq 从 1 重新开始，旧的记录不能拦住新句子。
-    liveState.saySeq = 0;
+    liveState.firstTokenMs = null;
+    liveState.step = 0;
+    liveState.toolCalls = 0;
+    liveState.toolFailures = 0;
+    liveState.toolMs = 0;
+    liveState.currentTool = '';
     liveState.activity = '';
+    liveState.compaction = null;
   }
-  if (phase !== 'run') liveState.tool = null;
+  if (phase !== 'run') {
+    liveState.tool = null;
+    if (phase === 'idle') liveState.turnEndedAt = Date.now();
+  }
   liveState.phase = phase;
   liveState.text = value;
-  // 阶段提示不再占顶部那片区域：坏消息用 toast 说一次，常规态不打扰。
+  // 常规阶段不再占屏幕；异常（bad）用轻量 toast 说一次。
   if (opts.note && phase === 'bad') {
     try { toast(value); } catch { /* 页面未就绪时就算了 */ }
   }
@@ -666,25 +676,32 @@ function setStatus(phase, text, opts = {}) {
     liveState.noteBad = phase === 'bad';
   }
   ensureLiveTicker();
-  paintLivePanel();
+  paintUsage();
+}
+function newUsage() {
+  return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, steps: 0, known: { cached: false, reasoning: false } };
 }
 
-/* header 下方那条实时区：上面是工具流（滚动），中间是思考（可展开），下面两行状态。
-   两行分别是：在干什么（+本轮已用多久）、正在/刚跑的工具。
-   用量只留输入卡下方那一处（.cusage）：同一读数放两处，人会不知道该信哪个。
-   读数全部来自已有事件（status / tool_call / tool_result / thinking / done），不另发请求。 */
-function newUsage() {
-  return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, steps: 0 };
+/* 缺失字段与真实 0 要分开：提供方没给 cached/reasoning 时 known=false，界面不把它当 0 展示。 */
+function usageFieldKnown(usage, field) {
+  if (!usage || typeof usage !== 'object') return false;
+  if (usage.known && typeof usage.known === 'object' && typeof usage.known[field] === 'boolean') return usage.known[field];
+  if (field === 'cached') return usage.prompt_tokens_details?.cached_tokens !== undefined || usage.cached_tokens !== undefined;
+  if (field === 'reasoning') return usage.completion_tokens_details?.reasoning_tokens !== undefined || usage.reasoning_tokens !== undefined;
+  return usage[field] !== undefined && usage[field] !== null;
 }
 
 function addUsageTo(total, usage) {
-  if (!usage || typeof usage !== 'object') return;
+  if (!usage || typeof usage !== 'object') return total;
+  if (!total.known) total.known = { cached: false, reasoning: false };
   const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
   total.prompt_tokens += n(usage.prompt_tokens);
   total.completion_tokens += n(usage.completion_tokens);
   total.total_tokens += n(usage.total_tokens);
-  total.cached_tokens += n(usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens);
-  total.reasoning_tokens += n(usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens);
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens;
+  if (cached !== undefined && cached !== null && Number.isFinite(Number(cached))) { total.cached_tokens += Number(cached); total.known.cached = true; }
+  const reasoning = usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens;
+  if (reasoning !== undefined && reasoning !== null && Number.isFinite(Number(reasoning))) { total.reasoning_tokens += Number(reasoning); total.known.reasoning = true; }
   total.steps += 1;
   return total;
 }
@@ -692,37 +709,34 @@ function addUsageTo(total, usage) {
 const liveState = {
   phase: 'idle',
   text: '空闲',
-  say: '',         // 旁白：小模型写的人话，三句；刷新后从最近一条回复里接上
-  note: '',        // 提示行：只装阶段/异常（压缩、隧道、步数、MCP）
+  note: '',        // 最近一条异常/阶段提示（只在详情里看）
   noteBad: false,
   turnStartedAt: 0,
+  turnEndedAt: 0,
   tool: null,      // { name, startedAt }
-  activity: '',    // 来自真实 Tool Event 的人话活动（不是模型生成的旁白）
+  activity: '',    // 来自真实 Tool Event 的人话活动
   lastTool: null,  // { name, status, ms, bytes }
-  usage: null,     // 最后一轮「最后一步」的 usage（算上下文占用用）
+  usage: null,     // 最后一轮「最后一步」的 usage（算当前请求上下文占用用）
   turnUsage: newUsage(),    // 当前这一轮的累计用量
   usageTotal: null,         // 最近一轮的累计总量（整个一轮的花销）
-  sessionUsage: null,       // 本会话累计（对话框下方那行显示它）
-  tools: [],       // 当前这一轮的工具流水：{ name, arg, status, startedAt, ms, bytes }
-  thinking: '',    // 当前这一轮的思考原文（实时区只取尾巴几行）
+  sessionUsage: null,       // 本会话累计
+  lastMeta: null,           // 最近一轮：{ model, provider, contextWindow, context, durationMs, firstTokenMs, toolCalls, step }
+  tools: [],       // 当前这一轮的工具流水
+  thinking: '',    // 当前这一轮的思考原文（内部，不展示）
+  firstTokenMs: null,
+  step: 0,
+  toolCalls: 0,
+  toolFailures: 0,
+  toolMs: 0,
+  currentTool: '',
+  conn: 'up',      // SSE 连接状态：up / down
   timer: null,
+  context: null,   // 上下文管理总览（/context）
+  contextLoading: false,
+  contextFetchedAt: 0,
+  compaction: null, // 最近一次 compacted 事件（本轮内即时反馈）
+  usageContextWindow: null, // 当前 usage 那一轮记录的模型窗口（模型切换后不引用新模型）
 };
-
-/* 实时区的骨架只建一次：.live 在 member.html 里，renderHead 每次重建头部不会碰它。 */
-function ensureLiveStrip() {
-  const strip = $('live');
-  if (!strip) return null;
-  if (strip.dataset.ready === '1') return strip;
-  strip.innerHTML = '';
-
-  // 顶部只留三行旁白（2026-12-13 委员长要求）：工具流水与状态提示不占这片区域。
-  const say = el('div', 'live-say');
-  say.id = 'liveSay';
-
-  strip.append(say);
-  strip.dataset.ready = '1';
-  return strip;
-}
 
 function fmtSecs(ms) {
   const total = Math.max(0, Math.round(Number(ms) / 1000));
@@ -730,6 +744,13 @@ function fmtSecs(ms) {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${m}m${String(s).padStart(2, '0')}s`;
+}
+
+/* 轮次耗时与首 Token 用同一精度（0.1s），避免出现「耗时 1s、首字 1.3s」这种看起来矛盾的数字。 */
+function fmtDuration(ms) {
+  const value = Math.max(0, Number(ms) || 0);
+  if (value < 60000) return `${(value / 1000).toFixed(1)}s`;
+  return fmtSecs(value);
 }
 
 function fmtTokens(n) {
@@ -789,7 +810,8 @@ function toolArg(input) {
 }
 
 const TOOL_STATUS_TEXT = {
-  running: '跑着',
+  preparing: '准备参数',
+  running: '执行中',
   completed: '完成',
   cancelled: '已取消',
   timeout: '超时',
@@ -839,104 +861,715 @@ function toolLine(entry) {
   return bits.join(' · ');
 }
 
-/* 上下文与窗口：给了 usage（一般只给最后一步）就算占用，窗口数来自 /api/models。 */
-function contextInfo(usage) {
-  const prompt = Number(usage?.prompt_tokens ?? 0);
-  const info = state?.models?.providers?.[member?.model?.provider]?.modelInfo?.[member?.model?.model];
-  const window = Number(info?.contextWindow ?? 0);
-  if (!(window > 0) || !(prompt > 0)) return null;
+function modelInfoOf() {
+  return state?.models?.providers?.[member?.model?.provider]?.modelInfo?.[member?.model?.model] ?? null;
+}
+
+/**
+ * 当前请求的上下文占用：只认模型真实返回的 usage.prompt_tokens（source=usage）。
+ * 窗口优先用这一轮记录里的 contextWindow（模型切换后不引用新模型的窗口），其次当前模型配置。
+ * 没有 prompt 读数时返回 null（不拿估算值冒充真实占用）。
+ */
+function contextInfo(usage, windowOverride = null) {
+  const prompt = Number(usage?.prompt_tokens);
+  if (!Number.isFinite(prompt) || prompt <= 0) return null;
+  let window = Number(windowOverride);
+  if (!(window > 0)) window = Number(liveState.usageContextWindow ?? 0);
+  if (!(window > 0)) window = Number(liveState.lastMeta?.contextWindow ?? 0);
+  if (!(window > 0)) window = Number(modelInfoOf()?.contextWindow ?? 0);
+  if (!(window > 0)) return { prompt, window: null, pct: null };
   const pct = (prompt / window) * 100;
   return { prompt, window, pct: pct < 1 ? pct.toFixed(2) : pct.toFixed(1) };
 }
 
-/* 对话框下方那行用量：全部用汉字说明，字段顺序固定，缺的用「—」占位，
-   这样每行长一样、扫一眼就知道动的是哪个数。会话累计与单轮花销是两个问题，
-   分开写（「本轮」「旁白」）。数字单位仍用 k/M，因为 128.0k token 比 128000 好认。 */
-/* 用量行拆成带颜色的片段（2026-12-13 委员长要求：不同信息不同颜色）。
-   间隔号单独画成弱色，别让整行一个颜色糊在一起。 */
+function pricingFor(meta = {}) {
+  const provider = meta.provider ?? member?.model?.provider;
+  const model = meta.model ?? member?.model?.model;
+  const info = state?.models?.providers?.[provider]?.modelInfo?.[model];
+  return info?.pricing ?? null;
+}
+
 /**
- * 输入卡下面那一行：只留三个有用读数（本会话总量 / 本轮 / 上下文占用）。
- * 输入、输出、推理、缓存命中、步数、自动压缩说明都放进 title——需要时悬停就能看到，
- * 平时不占视线。以前这行堆到 6–8 段，读起来像日志。
+ * 费用估算（本地估算，不是真实账单）：
+ *   - 没配价格：known=false，不默认当 0
+ *   - 缓存输入单独配置 cacheRead 才按它算；没配置时不假定与普通输入同价，缓存部分不计入并标 partial
  */
-function usageParts(total, lastUsage, extra = {}) {
+function costBreakdown(usage, meta = {}) {
   const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
-  const has = total && n(total.total_tokens) > 0;
-  const ctx = contextInfo(lastUsage);
-  const parts = [];
-  parts.push({ k: 'all', t: has ? `本会话 ${fmtTokens(n(total.total_tokens))}` : '还没有用量' });
-  const turn = extra.turn;
-  if (turn && n(turn.total_tokens) > 0) parts.push({ k: 'turn', t: `本轮 ${fmtTokens(n(turn.total_tokens))}` });
-  if (ctx) {
-    const pct = Number(ctx.pct);
-    const state = Number.isFinite(pct) && pct >= 75 ? ' bad' : Number.isFinite(pct) && pct >= 50 ? ' warn' : '';
-    parts.push({ k: 'ctx', cls: state, t: `上下文 ${ctx.pct}%／${fmtTokens(ctx.window)}` });
+  if (!usage || n(usage.total_tokens) <= 0) return { known: false, reason: 'no-usage' };
+  const pricing = pricingFor(meta);
+  if (!pricing || !Number.isFinite(pricing.input) || !Number.isFinite(pricing.output)) return { known: false, reason: 'no-pricing' };
+  const prompt = n(usage.prompt_tokens);
+  const cached = usageFieldKnown(usage, 'cached') ? n(usage.cached_tokens) : 0;
+  const output = n(usage.completion_tokens);
+  const uncached = Math.max(0, prompt - cached);
+  const inputCost = (uncached / 1e6) * pricing.input;
+  const outputCost = (output / 1e6) * pricing.output;
+  const cacheConfigured = Number.isFinite(pricing.cacheRead);
+  const cacheCost = cacheConfigured ? (cached / 1e6) * pricing.cacheRead : null;
+  const total = inputCost + outputCost + (cacheCost ?? 0);
+  return { known: true, inputCost, outputCost, cacheCost, cacheConfigured, total, partial: cached > 0 && !cacheConfigured };
+}
+
+/* 输入卡下面的用量区：默认单行关键指标 + 整条可点击（键盘可操作）的分类详情。
+   单行优先顺序：输入/输出/缓存/上下文占用/本会话/本轮/耗时/首字/工具步数/费用（有单价时）。
+   宽度不够时自然换行（不横向溢出），窄屏可隐藏次要指标；不再放「详情」文字或独立按钮。
+   没有数据时不放固定空白：只留一行「还没有用量读数」。 */
+let usageOpen = false;
+let usageSignature = '';
+
+function usageSummaryData(running) {
+  const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
+  const turn = running ? liveState.turnUsage : liveState.usageTotal;
+  const session = liveState.sessionUsage;
+  const meta = liveState.lastMeta ?? {};
+  const items = [];
+  if (turn && n(turn.total_tokens) > 0) {
+    items.push({ k: 'in', t: `输入 ${fmtTokens(n(turn.prompt_tokens))}` });
+    items.push({ k: 'out', t: `输出 ${fmtTokens(n(turn.completion_tokens))}` });
+    if (usageFieldKnown(turn, 'cached')) {
+      const rate = n(turn.prompt_tokens) > 0 ? `${((n(turn.cached_tokens) / n(turn.prompt_tokens)) * 100).toFixed(1)}%` : '';
+      items.push({ k: 'cache', t: `缓存 ${fmtTokens(n(turn.cached_tokens))}${rate ? `（${rate}）` : ''}` });
+    }
+    const ctx = contextInfo(liveState.usage, liveState.usageContextWindow ?? meta.contextWindow);
+    if (ctx) {
+      const pct = Number(ctx.pct);
+      const cls = ctx.pct !== null && Number.isFinite(pct) && pct >= 75 ? ' bad' : (ctx.pct !== null && Number.isFinite(pct) && pct >= 50 ? ' warn' : '');
+      items.push({ k: 'ctx', cls, t: ctx.window ? `上下文 ${ctx.pct}%／${fmtTokens(ctx.window)}` : `上下文 ${fmtTokens(ctx.prompt)} token` });
+    }
   }
-  return parts;
+  if (session && n(session.total_tokens) > 0) items.push({ k: 'all', t: `本会话 ${fmtTokens(n(session.total_tokens))}` });
+  if (turn && n(turn.total_tokens) > 0) items.push({ k: 'turn', t: `本轮 ${fmtTokens(n(turn.total_tokens))}` });
+  const elapsed = running
+    ? (liveState.turnStartedAt ? Date.now() - liveState.turnStartedAt : null)
+    : (Number.isFinite(meta.durationMs) ? meta.durationMs : null);
+  if (Number.isFinite(elapsed) && elapsed >= 0) items.push({ k: 'time', t: `耗时 ${fmtDuration(elapsed)}` });
+  const firstToken = running ? liveState.firstTokenMs : (Number.isFinite(meta.firstTokenMs) ? meta.firstTokenMs : liveState.firstTokenMs);
+  if (Number.isFinite(firstToken)) items.push({ k: 'ttft', t: `首字 ${firstToken < 1000 ? `${Math.round(firstToken)}ms` : `${(firstToken / 1000).toFixed(1)}s`}` });
+  const toolSteps = running ? liveState.toolCalls : (Number.isFinite(meta.toolCalls) ? meta.toolCalls : null);
+  if (Number.isFinite(toolSteps) && toolSteps > 0) items.push({ k: 'tool', t: `工具 ${toolSteps} 步` });
+  const cost = costBreakdown(turn, meta);
+  if (cost.known) items.push({ k: 'cost', t: `费用 ≈ ${cost.total.toFixed(4)}（本地估算）` });
+  return { items, turn, session, meta };
+}
+
+function usageDetailGroups(running) {
+  const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
+  const data = usageSummaryData(running);
+  const { turn, session, meta } = data;
+  const groups = [];
+
+  const turnRows = [];
+  if (turn && n(turn.total_tokens) > 0) {
+    turnRows.push(['输入 Token', fmtTokens(n(turn.prompt_tokens))]);
+    turnRows.push(['输出 Token', fmtTokens(n(turn.completion_tokens))]);
+    turnRows.push(['总 Token', fmtTokens(n(turn.total_tokens))]);
+    if (usageFieldKnown(turn, 'cached')) {
+      const rate = n(turn.prompt_tokens) > 0 ? `${((n(turn.cached_tokens) / n(turn.prompt_tokens)) * 100).toFixed(1)}%` : '未知';
+      turnRows.push(['缓存 Token', `${fmtTokens(n(turn.cached_tokens))}（命中率 ${rate}）`]);
+    }
+    if (usageFieldKnown(turn, 'reasoning')) turnRows.push(['推理 Token', fmtTokens(n(turn.reasoning_tokens))]);
+    turnRows.push(['模型', `${meta.model ?? member?.model?.model ?? '未知'}${meta.provider || member?.model?.provider ? `（${meta.provider ?? member?.model?.provider}）` : ''}`]);
+  } else {
+    turnRows.push(['状态', '本轮暂无用量读数']);
+  }
+  groups.push({ id: 'turn', title: '本轮用量', rows: turnRows });
+
+  const sessionRows = [];
+  if (session && n(session.total_tokens) > 0) {
+    sessionRows.push(['累计输入', fmtTokens(n(session.prompt_tokens))]);
+    sessionRows.push(['累计输出', fmtTokens(n(session.completion_tokens))]);
+    sessionRows.push(['累计总 Token', fmtTokens(n(session.total_tokens))]);
+    if (usageFieldKnown(session, 'cached')) sessionRows.push(['累计缓存', fmtTokens(n(session.cached_tokens))]);
+    if (usageFieldKnown(session, 'reasoning')) sessionRows.push(['累计推理', fmtTokens(n(session.reasoning_tokens))]);
+  } else {
+    sessionRows.push(['状态', '本会话还没有用量读数']);
+  }
+  groups.push({ id: 'session', title: '会话累计', rows: sessionRows });
+
+  const ctxRows = [];
+  const ctx = contextInfo(liveState.usage, liveState.usageContextWindow ?? meta.contextWindow);
+  if (ctx) {
+    ctxRows.push(['当前请求上下文', `${fmtTokens(ctx.prompt)} token（来源：本轮模型 usage）`]);
+    ctxRows.push(['模型窗口', ctx.window ? fmtTokens(ctx.window) : '未知（未配置模型窗口）']);
+    ctxRows.push(['占用率', ctx.pct !== null ? `${ctx.pct}%` : '未知']);
+  } else {
+    ctxRows.push(['当前请求上下文', '未知（还没有本轮 usage 读数）']);
+  }
+  const budget = meta.context?.budget;
+  if (budget?.sections) {
+    const s = budget.sections;
+    ctxRows.push(['本轮输入估算（本地）', `System ${fmtTokens(s.system?.tokens)} · 历史 ${fmtTokens(s.history?.tokens)} · 输入 ${fmtTokens(s.input?.tokens)} · 工具 ${fmtTokens(s.tools?.tokens)} · 附件 ${fmtTokens(s.attachments?.tokens)} · 输出预留 ${fmtTokens(s.outputReserve?.tokens)}`]);
+  }
+  const context = liveState.context;
+  const comp = context?.lastCompaction ?? liveState.compaction ?? null;
+  if (comp) {
+    const saved = comp.savedTokens ?? Math.max(0, n(comp.tokensBefore) - n(comp.tokensAfter));
+    ctxRows.push(['最近压缩', `${fmtTokens(n(comp.tokensBefore))} → ${fmtTokens(n(comp.tokensAfter))}（节省 ${fmtTokens(saved)}，本地估算）`]);
+    if (comp.at) ctxRows.push(['最近压缩时间', fmtTime(comp.at)]);
+  } else {
+    ctxRows.push(['最近压缩', '还没有压缩记录']);
+  }
+  if (context) {
+    ctxRows.push(['活动上下文版本', `v${context.activeVersion ?? 0}（折叠块 ${context.foldedBlockCount ?? 0}，受保护 ${context.protectedCount ?? 0}）`]);
+  }
+  groups.push({ id: 'context', title: '上下文与压缩', rows: ctxRows });
+
+  const perfRows = [];
+  const elapsed = running
+    ? (liveState.turnStartedAt ? Date.now() - liveState.turnStartedAt : null)
+    : (Number.isFinite(meta.durationMs) ? meta.durationMs : null);
+  if (Number.isFinite(elapsed) && elapsed >= 0) perfRows.push(['本轮耗时', fmtDuration(elapsed)]);
+  const ft = running ? liveState.firstTokenMs : (Number.isFinite(meta.firstTokenMs) ? meta.firstTokenMs : liveState.firstTokenMs);
+  if (Number.isFinite(ft)) perfRows.push(['首 Token 时间', ft < 1000 ? `${Math.round(ft)}ms` : `${(ft / 1000).toFixed(1)}s`]);
+  const steps = running ? liveState.step : meta.step;
+  if (Number.isFinite(steps) && steps > 0) perfRows.push(['模型请求步数', `${steps} 步`]);
+  const tools = running ? liveState.toolCalls : meta.toolCalls;
+  if (Number.isFinite(tools) && tools >= 0) perfRows.push(['工具调用步数', `${tools} 步${liveState.toolFailures ? `（失败 ${liveState.toolFailures}）` : ''}`]);
+  if (!perfRows.length) perfRows.push(['状态', '还没有性能读数']);
+  groups.push({ id: 'perf', title: '响应性能', rows: perfRows });
+
+  const costRows = [];
+  const cost = costBreakdown(turn, meta);
+  if (cost.known) {
+    costRows.push(['输入成本', `≈ ${cost.inputCost.toFixed(4)}`]);
+    costRows.push(['输出成本', `≈ ${cost.outputCost.toFixed(4)}`]);
+    if (cost.cacheConfigured) costRows.push(['缓存输入成本', `≈ ${(cost.cacheCost ?? 0).toFixed(4)}`]);
+    else if (n(turn?.cached_tokens) > 0) costRows.push(['缓存输入成本', '未配置缓存单价（未计入）']);
+    costRows.push(['本轮费用估算', `≈ ${cost.total.toFixed(4)}${cost.partial ? '（缓存部分未计入）' : ''}（按配置单价本地估算，不是账单）`]);
+    const sessionCost = costBreakdown(session, meta);
+    if (sessionCost.known) costRows.push(['会话累计费用估算', `≈ ${sessionCost.total.toFixed(4)}（本地估算）`]);
+  } else {
+    costRows.push(['费用', cost.reason === 'no-pricing' ? '未知（未配置模型价格）' : '暂无用量，无法估算']);
+  }
+  groups.push({ id: 'cost', title: '费用', rows: costRows });
+  return groups;
 }
 
 function paintUsage() {
   const node = $('cusage');
   if (!node) return;
-  const total = liveState.sessionUsage;
   const running = liveState.phase === 'run';
-  const parts = usageParts(total, liveState.usage, {
-    turn: running ? liveState.turnUsage : liveState.usageTotal,
+  const data = usageSummaryData(running);
+  const hasAny = Boolean((data.session && Number(data.session.total_tokens) > 0) || (data.turn && Number(data.turn.total_tokens) > 0));
+  const signature = JSON.stringify({
+    running, open: usageOpen,
+    items: data.items, conn: liveState.conn,
+    detail: usageDetailGroups(running), ctxVersion: liveState.context?.activeVersion ?? null,
   });
+  if (signature === usageSignature && node.firstChild) return;
+  usageSignature = signature;
+  const hadFocus = document.activeElement?.classList?.contains('cusage-toggle');
   node.innerHTML = '';
-  for (const [index, part] of parts.entries()) {
-    if (index > 0) node.append(document.createTextNode('·'));
-    node.append(el('span', `u u-${part.k}${part.cls ?? ''}`, part.t));
-  }
-  node.classList.toggle('on', Boolean(total && Number(total.total_tokens) > 0));
-  const ctx = contextInfo(liveState.usage);
-  const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
-  const detail = [];
-  if (total && n(total.total_tokens) > 0) {
-    detail.push(`本会话累计：输入 ${fmtTokens(total.prompt_tokens)}，输出 ${fmtTokens(total.completion_tokens)}，共 ${fmtTokens(total.total_tokens)} token`);
-    detail.push(`缓存命中 ${n(total.prompt_tokens) > 0 ? `${((n(total.cached_tokens) / n(total.prompt_tokens)) * 100).toFixed(1)}%（${fmtTokens(total.cached_tokens)} token 直接命中）` : '—'}`);
-    if (n(total.reasoning_tokens) > 0) detail.push(`推理 ${fmtTokens(total.reasoning_tokens)} token`);
+  node.classList.toggle('on', hasAny);
+
+  // 整条用量信息就是一个按钮：点击/Enter/Space 展开或收起分类详情，不再单独放「详情」文字或按钮。
+  const toggle = el('button', 'cusage-toggle cusage-line');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', String(usageOpen));
+  toggle.setAttribute('aria-controls', 'cusageDetail');
+  toggle.setAttribute('aria-label', usageOpen ? '收起用量详情' : '展开用量详情');
+  toggle.title = usageOpen ? '点击收起用量详情' : '点击展开用量详情';
+  const summary = el('span', 'cusage-summary');
+  if (data.items.length) {
+    for (const part of data.items) summary.append(el('span', `u u-${part.k}${part.cls ?? ''}`, part.t));
   } else {
-    detail.push('本会话还没有用量读数');
+    summary.append(el('span', 'u u-empty', '还没有用量读数'));
   }
-  const turn = running ? liveState.turnUsage : liveState.usageTotal;
-  if (turn && n(turn.total_tokens) > 0) detail.push(`这一轮：输入 ${fmtTokens(turn.prompt_tokens)}，输出 ${fmtTokens(turn.completion_tokens)}，共 ${fmtTokens(turn.total_tokens)} token`);
-  if (ctx) detail.push(`当前上下文 ${ctx.prompt} / ${ctx.window} token（${ctx.pct}%）`);
-  detail.push('上下文到模型窗口的 75% 会自动压缩历史（原文备份在会话目录）');
-  node.title = detail.join('\n');
-}
+  if (liveState.conn !== 'up') summary.append(el('span', 'u u-conn', '连接断开（自动重连中）'));
+  toggle.append(summary);
+  toggle.onclick = () => { usageOpen = !usageOpen; usageSignature = ''; paintUsage(); };
+  node.append(toggle);
 
-/* 实时区一次画完：旁白（常驻三行）→ 工具流水（滚动）→ 提示行。
-   思考不在这一片：它在回复自己那一段的最下面（stepsBlock 已把它放最后），
-   这是 2026-12-13 委员长点出来的——同一段思考出现在两处只会让人多确认一次。 */
-function paintLivePanel() {
-  const strip = ensureLiveStrip();
-  if (!strip) return;
-
-  // 旁白是三行固定视口（内容可以更长，自己滚）：只有每一小轮总结一次，
-  // 所以一段话可能比三行长。滚动条只在用户真往上翻了才停手，否则跟着最新一句走。
-  const say = $('liveSay');
-  if (say) {
-    // 旁白换段不空行：模型可能回两个换行，这里统一压成一个。
-    const sourceText = liveState.activity || liveState.say || liveState.text || '';
-    const text = String(sourceText).replace(/\r\n?/g, '\n').replace(/\n\s*\n+/g, '\n').trim();
-    const atBottom = say.scrollHeight - say.scrollTop - say.clientHeight < 24;
-    if (say.textContent !== text) {
-      say.textContent = text;
-      say.scrollTop = say.scrollHeight;
-    } else if (atBottom) {
-      say.scrollTop = say.scrollHeight;
+  const detail = el('div', 'cusage-detail');
+  detail.id = 'cusageDetail';
+  detail.hidden = !usageOpen;
+  for (const group of usageDetailGroups(running)) {
+    const sec = el('section', 'ud-group');
+    sec.append(el('h4', 'ud-title', group.title));
+    const dl = el('dl', 'ud-grid');
+    for (const [label, value] of group.rows) {
+      const cell = el('div', 'ud-item');
+      cell.append(el('dt', '', label), el('dd', '', value));
+      dl.append(cell);
     }
+    sec.append(dl);
+    detail.append(sec);
+  }
+  node.append(detail);
+  if (hadFocus) toggle.focus();
+  if (usageOpen && !liveState.context && !liveState.contextLoading && Date.now() - (liveState.contextFetchedAt || 0) > 15000) refreshContextState();
+}
+
+/* 上下文状态（/context）：详情里的压缩/版本信息与上下文弹窗共用；失败不打扰主流程。 */
+async function refreshContextState(force = false) {
+  if (!currentSession || liveState.contextLoading) return;
+  if (liveState.context && !force) return;
+  liveState.contextLoading = true;
+  try {
+    const data = await api(`/api/members/${member.id}/sessions/${currentSession.id}/context`);
+    if (data && !data.error) {
+      liveState.context = data;
+      usageSignature = '';
+      paintUsage();
+    }
+  } catch { /* 读不到上下文状态就按没有显示 */ }
+  finally { liveState.contextLoading = false; liveState.contextFetchedAt = Date.now(); }
+}
+
+/* ---------------- 上下文管理弹窗 ---------------- */
+let contextModal = null;
+let contextModalState = { inspect: null, messages: null, preview: null, source: null, quality: null, busy: false, feedback: '', feedbackBad: false, fromId: '', toId: '' };
+
+function contextReasonText(reason) {
+  const map = {
+    empty: '会话还是空的',
+    too_few_messages: '消息太少（不足 6 条）',
+    below_threshold: '还没到自动压缩阈值（可强制压缩）',
+    nothing_to_compact: '没有可压缩的较早历史（剩余都受保护或太短）',
+    protected_message: '区间包含受保护消息',
+    range_overlaps_block: '区间与已有压缩块重叠（先恢复那个块）',
+    model_context_too_small: '当前模型窗口太小，不适合压缩',
+    session_running: '会话正在运行，等这一轮结束',
+    bad_range: '消息区间不合法',
+    empty_summary: '摘要模型没有返回内容',
+    context_locked: '上下文状态正被另一个进程修改，稍后再试',
+  };
+  return map[reason] ?? reason ?? '未知原因';
+}
+
+function closeContextModal() {
+  if (contextModal) { contextModal.remove(); contextModal = null; }
+}
+
+function paintContextModal() {
+  if (!contextModal) return;
+  const box = contextModal.querySelector('.modal-box');
+  if (!box) return;
+  const stateData = contextModalState;
+  const inspect = stateData.inspect;
+  const running = Boolean(inspect?.running);
+  box.innerHTML = '';
+  const head = el('div', 'ctx-modal-head');
+  head.append(el('h3', '', '上下文管理'));
+  const close = el('button', 'ctx-modal-close', '×');
+  close.type = 'button';
+  close.setAttribute('aria-label', '关闭上下文管理');
+  close.onclick = closeContextModal;
+  head.append(close);
+  box.append(head);
+
+  if (!inspect) {
+    box.append(el('div', 'ctx-note', '正在读取上下文状态…'));
+    return;
   }
 
-  paintUsage();
+  const summary = el('div', 'ctx-summary');
+  const kv = (label, value) => {
+    const row = el('div', 'ctx-kv');
+    row.append(el('span', 'k', label), el('span', 'v', value));
+    return row;
+  };
+  const est = inspect.occupancy?.estimatedPercent;
+  summary.append(
+    kv('当前占用（估算）', est === null || est === undefined ? '未知' : `${est}%（本地估算，真实占用看本轮 usage）`),
+    kv('模型窗口', inspect.budget?.contextWindow ? `${fmtTokens(inspect.budget.contextWindow)} token` : '未知（模型未声明窗口）'),
+    kv('保留的原文', `${inspect.canonical?.messages ?? 0} 条（估算 ${fmtTokens(inspect.canonical?.tokens ?? 0)} token）`),
+    kv('活动投影', `${inspect.projected?.messages ?? 0} 条（估算 ${fmtTokens(inspect.projected?.tokens ?? 0)} token）`),
+    kv('压缩块', `${inspect.blocks?.length ?? 0} 个（折叠 ${inspect.foldedBlockCount ?? 0}，已恢复 ${inspect.restoredBlockCount ?? 0}）`),
+    kv('受保护消息', `${inspect.protectedCount ?? 0} 条`),
+    kv('自动压缩', inspect.autoCompact?.enabled ? `开启（阈值 ${fmtTokens(inspect.autoCompact.triggerTokens)} token，到 75% 左右触发）` : '关闭（模型窗口太小）'),
+    kv('最近压缩', inspect.lastCompaction ? `${fmtTime(inspect.lastCompaction.at)}，节省 ${fmtTokens(inspect.lastCompaction.savedTokens ?? 0)} token（${inspect.lastCompaction.trigger ?? '自动'}）` : '还没有压缩记录'),
+    kv('活动上下文版本', `v${inspect.activeVersion ?? 0}（历史 ${inspect.versions?.length ?? 0} 个版本）`),
+  );
+  box.append(summary);
+
+  if (running) {
+    box.append(el('div', 'ctx-note ctx-warn', '会话正在运行：压缩/恢复会等这一轮结束再做，不会在模型请求进行中改写活动上下文。'));
+  }
+  if (stateData.feedback) {
+    box.append(el('div', `ctx-feedback${stateData.feedbackBad ? ' bad' : ''}`, stateData.feedback));
+  }
+  box.querySelector('.ctx-feedback')?.setAttribute('aria-live', 'polite');
+
+  const actions = el('div', 'ctx-actions');
+  const addBtn = (label, handler, { disabled = false, primary = false, title = '' } = {}) => {
+    const btn = el('button', `btn${primary ? ' primary' : ''}`, label);
+    btn.type = 'button';
+    btn.disabled = disabled || stateData.busy;
+    if (title) btn.title = title;
+    btn.onclick = handler;
+    actions.append(btn);
+    return btn;
+  };
+  addBtn('预览压缩较早历史', () => contextPreview(), { disabled: running, title: '只计算区间与预计节省量，不调模型、不写状态' });
+  addBtn('立即压缩较早历史', () => contextRequestCompact(), { disabled: running, primary: true, title: '先出预览，确认后再压缩' });
+  addBtn('撤销上一次压缩', () => contextUndo(), { disabled: running || !(inspect.versions ?? []).some((v) => ['compact', 'restore'].includes(v.action)) });
+  addBtn('刷新', () => reloadContextInspect());
+  box.append(actions);
+
+  if (stateData.preview) {
+    const p = stateData.preview;
+    const previewBox = el('div', 'ctx-preview');
+    previewBox.append(el('div', 'ctx-sub', `压缩预览：${p.range.fromId}–${p.range.toId}（${p.range.messageCount} 条，${p.range.roles?.user ?? 0} 用户 / ${p.range.roles?.assistant ?? 0} 助手 / ${p.range.roles?.tool ?? 0} 工具）`));
+    previewBox.append(el('div', 'ctx-note', `预计节省约 ${fmtTokens(p.stats?.estimatedSavedTokens ?? 0)} token（本地估算）；${p.note ?? ''}`));
+    if (p.protectedMessages?.length) {
+      previewBox.append(el('div', 'ctx-note', `受保护消息（不会被压缩）：${p.protectedMessages.slice(0, 6).map((item) => `${item.id}·${item.label}`).join('、')}${p.protectedMessages.length > 6 ? '…' : ''}`));
+    }
+    const confirm = el('button', 'btn primary', '确认压缩该区间');
+    confirm.type = 'button';
+    confirm.disabled = stateData.busy || running;
+    confirm.onclick = contextConfirmCompact;
+    previewBox.append(confirm);
+    box.append(previewBox);
+  }
+
+  // 指定区间压缩
+  const messages = stateData.messages?.messages ?? [];
+  if (messages.length >= 2) {
+    const rangeBox = el('div', 'ctx-range');
+    rangeBox.append(el('div', 'ctx-sub', '指定消息区间压缩（原文按 m-编号，只在原文与模型请求边界对齐时生效）'));
+    const makeSelect = (which) => {
+      const select = document.createElement('select');
+      select.className = 'ctx-select';
+      select.setAttribute('aria-label', which === 'fromId' ? '区间起始消息' : '区间结束消息');
+      for (const item of messages) {
+        const option = document.createElement('option');
+        option.value = item.id;
+        option.textContent = `${item.id} · ${item.role}${item.pinned ? ' · 已保护' : ''} · ${String(item.preview ?? '').slice(0, 24)}`;
+        if (stateData[which] === item.id) option.selected = true;
+        select.append(option);
+      }
+      select.onchange = () => { contextModalState[which] = select.value; };
+      return select;
+    };
+    const fromSel = makeSelect('fromId');
+    const toSel = makeSelect('toId');
+    if (!stateData.fromId) contextModalState.fromId = messages[0].id;
+    if (!stateData.toId) contextModalState.toId = messages[Math.max(0, messages.length - 2)].id;
+    fromSel.value = contextModalState.fromId;
+    toSel.value = contextModalState.toId;
+    const previewBtn = el('button', 'btn', '预览该区间');
+    previewBtn.type = 'button';
+    previewBtn.disabled = stateData.busy || running;
+    previewBtn.onclick = () => contextPreview({ fromId: contextModalState.fromId, toId: contextModalState.toId });
+    const pinBtn = el('button', 'btn', '保护起始消息');
+    pinBtn.type = 'button';
+    pinBtn.disabled = stateData.busy || running;
+    pinBtn.title = '被保护的消息不会进入自动或手动压缩区间';
+    pinBtn.onclick = () => contextPin(contextModalState.fromId, false);
+    const unpinBtn = el('button', 'btn', '取消保护');
+    unpinBtn.type = 'button';
+    unpinBtn.disabled = stateData.busy || running;
+    unpinBtn.onclick = () => contextPin(contextModalState.fromId, true);
+    rangeBox.append(fromSel, toSel, previewBtn, pinBtn, unpinBtn);
+    box.append(rangeBox);
+  }
+
+  // 压缩块列表
+  const blocksBox = el('div', 'ctx-blocks');
+  blocksBox.append(el('div', 'ctx-sub', '压缩块（展开查看原文只改显示；恢复到活动上下文才会把原文重新放回后续模型请求）'));
+  if (!inspect.blocks?.length) blocksBox.append(el('div', 'ctx-note', '还没有压缩块。'));
+  for (const block of inspect.blocks ?? []) {
+    const row = el('div', `ctx-block${block.folded ? '' : ' restored'}`);
+    const info = el('div', 'ctx-block-info');
+    info.append(el('div', 'ctx-block-head', `${block.folded ? '已折叠' : '已恢复'} · ${block.fromId}–${block.toId}（${block.messageCount} 条）· ${fmtTokens(block.tokensBefore)} → ${fmtTokens(block.tokensAfter)} token（估算节省 ${fmtTokens(block.savedTokens ?? 0)}）`));
+    info.append(el('div', 'ctx-block-sub', `${block.blockId} · ${block.createdAt ? fmtTime(block.createdAt) : ''} · ${block.model || '未知模型'}${block.tokenSource === 'estimate' ? ' · 本地估算' : ''}`));
+    info.append(el('div', 'ctx-block-summary', block.summaryPreview || '（无摘要预览）'));
+    const btns = el('div', 'ctx-block-actions');
+    const sourceBtn = el('button', 'btn', '展开查看原文');
+    sourceBtn.type = 'button';
+    sourceBtn.onclick = () => contextLoadSource(block.blockId);
+    btns.append(sourceBtn);
+    if (block.folded) {
+      const restoreBtn = el('button', 'btn', '恢复到活动上下文');
+      restoreBtn.type = 'button';
+      restoreBtn.disabled = stateData.busy || running;
+      restoreBtn.onclick = () => contextRestore(block.blockId);
+      btns.append(restoreBtn);
+    }
+    const qualityBtn = el('button', 'btn', '质量检查');
+    qualityBtn.type = 'button';
+    qualityBtn.title = '程序化检查：关键路径/ID、约束、工具配对、可恢复引用';
+    qualityBtn.onclick = () => contextQuality(block.blockId);
+    btns.append(qualityBtn);
+    info.append(btns);
+    if (stateData.quality?.blockId === block.blockId) {
+      const report = stateData.quality.report;
+      const q = el('div', `ctx-quality${report.ok ? '' : ' bad'}`);
+      q.append(el('div', 'ctx-sub', `质量检查：${report.ok ? '通过' : '有错误'}（失败 ${report.failed ?? 0}，警告 ${report.warnings ?? 0}）`));
+      for (const check of report.checks ?? []) {
+        if (check.ok) continue;
+        q.append(el('div', 'ctx-note ctx-warn', `${check.severity === 'error' ? '错误' : '警告'} · ${check.code}：${check.message}`));
+      }
+      if ((report.checks ?? []).every((check) => check.ok)) q.append(el('div', 'ctx-note', '全部程序化断言通过。'));
+      info.append(q);
+    }
+    row.append(info);
+    blocksBox.append(row);
+  }
+  box.append(blocksBox);
+
+  // 上下文时间线：为什么压缩、前后规模、节省多少、摘要保留了什么、原文来源、能否撤销
+  if (inspect.timeline?.length) {
+    const timeline = el('details', 'ctx-timeline');
+    timeline.open = true;
+    timeline.append(el('summary', '', `上下文时间线（${inspect.timeline.length} 条，最近在前）`));
+    const list = el('div', 'ctx-timeline-list');
+    for (const item of [...inspect.timeline].reverse().slice(0, 20)) {
+      const row = el('div', 'ctx-timeline-row');
+      const saved = Number.isFinite(item.savedTokens) ? `，节省约 ${fmtTokens(item.savedTokens)} token（估算）` : '';
+      const range = item.fromId && item.toId ? ` · ${item.fromId}–${item.toId}（${item.messageCount ?? '?'} 条）` : '';
+      row.append(el('div', 'ctx-timeline-head', `v${item.version} · ${item.kind}${item.branchId && item.branchId !== 'main' ? ` · 分支 ${item.branchId}` : ''}${range} · ${item.at ? fmtTime(item.at) : ''}${saved}`));
+      if (item.reason) row.append(el('div', 'ctx-note', `原因：${item.reason}${item.canUndo ? ' · 可撤销' : ''}`));
+      if (item.summaryPreview) row.append(el('div', 'ctx-block-summary', `摘要：${item.summaryPreview}`));
+      if (item.sourceRef?.file) row.append(el('div', 'ctx-block-sub', `原文：${item.sourceRef.file} [${item.sourceRef.fromIndex}–${item.sourceRef.toIndex}]${item.folded === false ? ' · 已恢复' : ''}`));
+      list.append(row);
+    }
+    timeline.append(list);
+    box.append(timeline);
+  }
+
+  // 工具输出治理总览（分类与保留策略；不改历史）
+  if (inspect.toolOutputs?.length) {
+    const tools = el('details', 'ctx-tools');
+    tools.append(el('summary', '', `工具输出治理（${inspect.toolOutputs.length} 条）`));
+    const list = el('div', 'ctx-tool-list');
+    for (const item of inspect.toolOutputs.slice(-10).reverse()) {
+      list.append(el('div', 'ctx-tool-row', `${item.id} · ${item.category} · ${item.strategy} · ${fmtBytes(item.bytes)} · ${item.recoverable ? '可恢复原文' : '仅摘要'}`));
+    }
+    tools.append(list);
+    box.append(tools);
+  }
+
+  if (stateData.source) {
+    const src = el('details', 'ctx-source');
+    src.open = true;
+    src.append(el('summary', '', `原文：${stateData.source.block.blockId}（${stateData.source.messages.length} 条，只读）`));
+    const pre = el('pre', 'ctx-source-pre');
+    pre.textContent = stateData.source.messages.map((item) => {
+      const body = typeof item.content === 'string' ? item.content : JSON.stringify(item.content ?? item.toolCalls ?? '');
+      return `[${item.id}] ${item.role}${item.toolCallId ? ` (${item.toolCallId})` : ''}\n${String(body ?? '').slice(0, 2000)}`;
+    }).join('\n\n');
+    src.append(pre);
+    box.append(src);
+  }
+
+  if (inspect.versions?.length) {
+    const ver = el('details', 'ctx-versions');
+    ver.append(el('summary', '', `版本历史（最近 ${Math.min(8, inspect.versions.length)} 个）`));
+    const list = el('div', 'ctx-version-list');
+    for (const item of [...inspect.versions].reverse().slice(0, 8)) {
+      list.append(el('div', 'ctx-version-row', `v${item.version} · ${item.action}${item.blockId ? ` · ${item.blockId}` : ''} · ${item.at ? fmtTime(item.at) : ''} · ${item.tokensBefore ?? '?'} → ${item.tokensAfter ?? '?'} token（估算）`));
+    }
+    ver.append(list);
+    box.append(ver);
+  }
 }
+
+async function reloadContextInspect() {
+  if (!currentSession) return;
+  try {
+    const data = await api(`/api/members/${member.id}/sessions/${currentSession.id}/context`);
+    contextModalState.inspect = data;
+    liveState.context = data;
+    usageSignature = '';
+    paintUsage();
+  } catch (error) {
+    contextModalState.feedback = `读取上下文状态失败：${error.message}`;
+    contextModalState.feedbackBad = true;
+  }
+  paintContextModal();
+}
+
+async function reloadContextMessages() {
+  if (!currentSession) return;
+  try {
+    contextModalState.messages = await api(`/api/members/${member.id}/sessions/${currentSession.id}/context/messages?limit=200`);
+  } catch { /* 消息列表读不到不影响其他操作 */ }
+  paintContextModal();
+}
+
+async function openContextModal() {
+  if (!currentSession) { toast('先建一个会话'); return; }
+  closeContextModal();
+  const mask = el('div', 'modal');
+  mask.setAttribute('role', 'dialog');
+  mask.setAttribute('aria-modal', 'true');
+  mask.setAttribute('aria-label', '上下文管理');
+  const box = el('div', 'modal-box ctx-modal');
+  mask.append(box);
+  mask.addEventListener('click', (event) => { if (event.target === mask) closeContextModal(); });
+  document.body.append(mask);
+  contextModal = mask;
+  contextModalState = { inspect: null, messages: null, preview: null, source: null, quality: null, busy: false, feedback: '', feedbackBad: false, fromId: '', toId: '' };
+  paintContextModal();
+  // 键盘用户打开弹窗后焦点进入弹窗（Esc 可关闭）。
+  mask.querySelector('.ctx-modal-close')?.focus();
+  await Promise.all([reloadContextInspect(), reloadContextMessages()]);
+}
+
+async function contextPost(action, body = {}) {
+  return api(`/api/members/${member.id}/sessions/${currentSession.id}/context/${action}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+async function contextPreview(range = null) {
+  contextModalState.preview = null;
+  contextModalState.busy = true;
+  contextModalState.feedback = '';
+  paintContextModal();
+  try {
+    const payload = range ? { fromId: range.fromId, toId: range.toId } : { force: true };
+    const data = await contextPost('preview', payload);
+    if (data.ok === false) {
+      contextModalState.feedback = `无法压缩：${contextReasonText(data.reason)}${data.message ? `（${data.message}）` : ''}`;
+      contextModalState.feedbackBad = true;
+    } else {
+      contextModalState.preview = data;
+      contextModalState.feedback = `已生成预览：${data.range.fromId}–${data.range.toId}（${data.range.messageCount} 条），预计节省约 ${fmtTokens(data.stats?.estimatedSavedTokens ?? 0)} token（本地估算）。确认后才会真正压缩。`;
+      contextModalState.feedbackBad = false;
+    }
+  } catch (error) {
+    contextModalState.feedback = `预览失败：${error.message}`;
+    contextModalState.feedbackBad = true;
+  }
+  contextModalState.busy = false;
+  paintContextModal();
+}
+
+async function contextRequestCompact() {
+  if (!contextModalState.preview) {
+    await contextPreview();
+    return;
+  }
+  await contextConfirmCompact();
+}
+
+async function contextConfirmCompact() {
+  const preview = contextModalState.preview;
+  if (!preview) return;
+  contextModalState.busy = true;
+  contextModalState.feedback = '正在压缩（调用摘要模型）…';
+  contextModalState.feedbackBad = false;
+  paintContextModal();
+  try {
+    const data = await contextPost('compact', { fromId: preview.range.fromId, toId: preview.range.toId });
+    if (data.ok === false) {
+      contextModalState.feedback = `压缩未执行：${contextReasonText(data.reason)}${data.message ? `（${data.message}）` : ''}`;
+      contextModalState.feedbackBad = true;
+    } else {
+      const block = data.block;
+      contextModalState.preview = null;
+      contextModalState.feedback = `已压缩 ${block.messageCount} 条（${block.fromId}–${block.toId}），估算节省 ${fmtTokens(block.savedTokens ?? 0)} token；原文仍完整保留在会话历史。`;
+      contextModalState.feedbackBad = false;
+    }
+  } catch (error) {
+    contextModalState.feedback = `压缩失败：${error.message}`;
+    contextModalState.feedbackBad = true;
+  }
+  contextModalState.busy = false;
+  await reloadContextInspect();
+  await reloadContextMessages();
+}
+
+async function contextRestore(blockId) {
+  contextModalState.busy = true;
+  contextModalState.feedback = '正在恢复…';
+  contextModalState.feedbackBad = false;
+  paintContextModal();
+  try {
+    const data = await contextPost('restore', { blockId });
+    contextModalState.feedback = data.restored === false ? '该块已经是恢复状态。' : `已恢复 ${blockId}：原文重新进入后续模型请求的活动上下文。`;
+    contextModalState.feedbackBad = false;
+  } catch (error) {
+    contextModalState.feedback = `恢复失败：${error.message}`;
+    contextModalState.feedbackBad = true;
+  }
+  contextModalState.busy = false;
+  await reloadContextInspect();
+}
+
+async function contextUndo() {
+  contextModalState.busy = true;
+  contextModalState.feedback = '正在撤销上一次压缩/恢复…';
+  contextModalState.feedbackBad = false;
+  paintContextModal();
+  try {
+    const data = await contextPost('undo');
+    if (data.ok === false) {
+      contextModalState.feedback = `没有可撤销的压缩（${contextReasonText(data.reason)}）`;
+      contextModalState.feedbackBad = true;
+    } else {
+      contextModalState.feedback = `已撤销上一次${data.undoneAction === 'restore' ? '恢复' : '压缩'}（${data.undoneBlockId ?? '无块'}）；原文从未丢失。`;
+      contextModalState.feedbackBad = false;
+    }
+  } catch (error) {
+    contextModalState.feedback = `撤销失败：${error.message}`;
+    contextModalState.feedbackBad = true;
+  }
+  contextModalState.busy = false;
+  await reloadContextInspect();
+  await reloadContextMessages();
+}
+
+async function contextPin(messageId, unpin) {
+  if (!messageId) return;
+  contextModalState.busy = true;
+  contextModalState.feedback = unpin ? `正在取消保护 ${messageId}…` : `正在保护 ${messageId}…`;
+  contextModalState.feedbackBad = false;
+  paintContextModal();
+  try {
+    const data = await contextPost(unpin ? 'unpin' : 'pin', { messageId });
+    contextModalState.feedback = unpin
+      ? `已取消保护 ${messageId}。`
+      : `已保护 ${messageId}：它不会再进入压缩区间（除非先取消保护）。`;
+    contextModalState.feedbackBad = false;
+    contextModalState.inspect = data.inspect ?? contextModalState.inspect;
+  } catch (error) {
+    contextModalState.feedback = `保护操作失败：${error.message}`;
+    contextModalState.feedbackBad = true;
+  }
+  contextModalState.busy = false;
+  await reloadContextInspect();
+  await reloadContextMessages();
+}
+
+async function contextLoadSource(blockId) {
+  try {
+    const data = await contextPost('source', { blockId });
+    contextModalState.source = data;
+    contextModalState.feedback = `已展开 ${blockId} 的原文（只读，不改变活动上下文）。`;
+    contextModalState.feedbackBad = false;
+  } catch (error) {
+    contextModalState.feedback = `读取原文失败：${error.message}`;
+    contextModalState.feedbackBad = true;
+  }
+  paintContextModal();
+}
+
+async function contextQuality(blockId) {
+  try {
+    const report = await contextPost('quality', { blockId });
+    contextModalState.quality = { blockId, report };
+    contextModalState.feedback = `质量检查（${blockId}）：${report.ok ? '通过' : `有 ${report.failed ?? 0} 个错误`}，${report.warnings ?? 0} 个警告（程序化断言）。`;
+    contextModalState.feedbackBad = !report.ok;
+  } catch (error) {
+    contextModalState.feedback = `质量检查失败：${error.message}`;
+    contextModalState.feedbackBad = true;
+  }
+  paintContextModal();
+}
+
+/* 运行中每秒刷一次：时长要一直走，事件只在换阶段时来。 */
 
 /* 运行中每秒刷一次：时长要一直走，事件只在换阶段时来。 */
 function ensureLiveTicker() {
   if (liveState.timer) return;
   liveState.timer = setInterval(() => {
-    if (liveState.phase === 'run') paintLivePanel();
+    if (liveState.phase === 'run') paintUsage();
   }, 1000);
 }
 
@@ -1179,16 +1812,62 @@ function stepRow(step, result) {
   return wrap;
 }
 
-function thinkRow(text, { open = false } = {}) {
-  const wrap = el('details', 'step think');
-  // 默认收起：普通阅读先看结论。想看推理过程再点开（全文都在，不删）。
-  wrap.open = open;
+/** 流式工具行：从「准备参数」到「执行中」再到结果，同一行原地更新。
+ *  摘要只放安全定位信息（文件名/名称）；完整参数点开才看，不默认展示 URL/查询词/命令/Token。 */
+function toolRowLive({ tool, input = null, status = 'preparing', resultText = null, ms = null, bytes = null }) {
+  const wrap = el('details', 'step');
   const summary = el('summary');
-  summary.append(el('span', 'caret', '▶'), el('span', 'name', '思考'));
-  const body = String(text ?? '');
-  if (body.trim()) summary.append(el('span', 'arg', `${body.trim().length} 字`));
-  wrap.append(summary, el('div', 'think-body', body));
+  summary.append(el('span', 'caret', '▶'), el('span', 'dot'), el('span', 'name', toolLabel(tool ?? '工具')));
+  if (input && typeof input === 'object') summary.append(el('span', 'arg', briefArgs(input)));
+  const bad = status === 'error' || status === 'timeout' || status === 'cancelled';
+  summary.append(el('span', `tag${bad ? ' bad' : ''}${status === 'preparing' || status === 'running' ? ' live' : ''}`, toolStatusText(status)));
+  if (Number.isFinite(ms)) summary.append(el('span', 'arg', fmtSecs(ms)));
+  if (Number.isFinite(bytes) && bytes > 0) summary.append(el('span', 'arg', fmtBytes(bytes)));
+  wrap.append(summary);
+  if (input && typeof input === 'object') wrap.append(el('pre', '', JSON.stringify(input, null, 2)));
+  if (resultText !== null) {
+    const card = workshopCard(resultText) ?? runCard(resultText);
+    if (card) wrap.append(card);
+    else wrap.append(el('pre', '', resultText || '（空）'));
+  }
+  // 失败自动展开；正常结果默认折叠。
+  if (bad || (resultText !== null && resultHasFailure(resultText))) wrap.open = true;
   return wrap;
+}
+
+function thinkRow(text, { open = false, summary = '' } = {}) {
+  const wrap = el('details', 'step think');
+  // 默认收起：普通阅读先看结论。折叠时只露三行预览（见 .think-preview），点开看全文。
+  wrap.open = open;
+  const summaryEl = el('summary');
+  const head = el('div', 'think-head');
+  const body = String(text ?? '');
+  const summaryText = String(summary ?? '');
+  const displayBody = body || summaryText;
+  const isSummaryOnly = summaryText !== '' && (body === '' || body === summaryText);
+  head.append(el('span', 'caret', '▶'), el('span', 'name', isSummaryOnly ? '思考摘要' : '思考'));
+  if (displayBody.trim()) head.append(el('span', 'arg', `${displayBody.trim().length} 字`));
+  // 预览优先用模型明确给出的用户可读 reasoning_summary；没有才退回已有文本（CSS 限制三行）。
+  const previewText = summaryText || displayBody;
+  summaryEl.append(head, el('div', 'think-preview', previewText));
+  wrap.append(summaryEl, el('div', 'think-body', displayBody));
+  return wrap;
+}
+
+function updateThinkRow(node, text, summary = '') {
+  if (!node) return;
+  const body = String(text ?? '');
+  const summaryText = String(summary ?? '');
+  const displayBody = body || summaryText;
+  const bodyNode = node.querySelector('.think-body');
+  if (bodyNode && bodyNode.textContent !== displayBody) {
+    bodyNode.textContent = displayBody;
+    bodyNode.scrollTop = bodyNode.scrollHeight;
+  }
+  const previewNode = node.querySelector('.think-preview');
+  if (previewNode) previewNode.textContent = summaryText || displayBody;
+  const argNode = node.querySelector('.think-head .arg');
+  if (argNode) argNode.textContent = `${displayBody.trim().length} 字`;
 }
 
 /** 「执行了 4 个步骤 · 6.2s · 1 步出错」：过程默认折成一行，要点开才看工具细节。 */
@@ -1362,6 +2041,23 @@ function renderTurn(item, ctx = {}) {
     if ((item.text ?? '') !== '') stack.append(el('div', 'u-bubble', item.text));
     const row = el('div', 'u-row');
     row.append(stack);
+    if (ctx.copy || ctx.edit) {
+      const actions = el('div', 'u-actions');
+      if (ctx.copy) {
+        const copy = el('button', 'a-copy', '复制');
+        copy.type = 'button';
+        copy.onclick = ctx.copy;
+        actions.append(copy);
+      }
+      if (ctx.edit) {
+        const edit = el('button', 'a-copy', '编辑重发');
+        edit.type = 'button';
+        edit.title = '编辑这条消息后重发：之后的对话不再进入活动上下文（原文保留可审计）';
+        edit.onclick = ctx.edit;
+        actions.append(edit);
+      }
+      row.append(actions);
+    }
     wrap.append(row);
     if (item.at) wrap.append(metaRow(item));
     return wrap;
@@ -1369,12 +2065,17 @@ function renderTurn(item, ctx = {}) {
   // 顺序按发生时间排：工具 → 思考 → 正文（2026-12-13 委员长改定）。
   // 之前是「先回答、后过程」（2026-12-12），读起来是先看结论再回头看过程，
   // 思考夹在正文和元信息之间，两边都不好找；现在过程在上、正文在下，与真实先后一致。
-  if (Array.isArray(item.steps) && item.steps.length) wrap.append(stepsBlock(item.steps));
-  const body = el('div', 'a-body');
-  body.innerHTML = renderMarkdown(item.text ?? '');
-  wrap.append(body);
+  const hasSteps = Array.isArray(item.steps) && item.steps.length > 0;
+  if (hasSteps) wrap.append(stepsBlock(item.steps));
+  // 正文为空 / 纯空白不生成 .a-body（以前靠 CSS :empty::after 画装饰省略号，那是无意义的占位）。
+  const bodyHtml = renderMarkdown(item.text ?? '');
+  if (bodyHtml.trim() !== '') {
+    const body = el('div', 'a-body');
+    body.innerHTML = bodyHtml;
+    wrap.append(body);
+  }
   // 主要产物入口：正文下面一行路径（点一下复制），不用先展开工具过程去找
-  if (Array.isArray(item.steps) && item.steps.length) {
+  if (hasSteps) {
     const files = artifactPaths(item.steps).slice(0, 3);
     if (files.length) {
       const row = el('div', 'a-files');
@@ -1391,8 +2092,21 @@ function renderTurn(item, ctx = {}) {
   }
   if (String(item.error ?? '') === '已停止') wrap.append(el('div', 'stopped-note', '已停止'));
   else if (item.error) wrap.append(errorBox(item.error, ctx.retry ?? null));
+  // 轮次结束但既没有正文、没有工具过程、也没有错误：给出准确状态说明，不留空白框。
+  if (bodyHtml.trim() === '' && !hasSteps && !item.error && String(item.text ?? '').trim() === '') {
+    wrap.append(el('div', 'a-note', '这一轮没有正文输出'));
+  }
   wrap.append(metaRow(item, ctx));
   return wrap;
+}
+
+/* 一条 Assistant 记录是否算「有效回答」：有正文、有工具过程，或明确失败/停止。空壳不算。 */
+function assistantHasContent(item) {
+  if (!item || item.role !== 'assistant') return false;
+  if (String(item.text ?? '').trim() !== '') return true;
+  if (Array.isArray(item.steps) && item.steps.length > 0) return true;
+  if (String(item.error ?? '').trim() !== '') return true;
+  return false;
 }
 
 /* 消息底部的小字行：时间 + 用量 + 复制 / 重跑 / 复制路径。 */
@@ -1406,11 +2120,30 @@ function metaRow(item, ctx = {}) {
   // 本轮总额优先（跨步累加）；老记录只有最后一步的 usage，就退回它。
   const total = item.usageTotal ?? item.usage;
   if (Number.isFinite(total?.total_tokens)) bits.push(`${fmtTokens(total.total_tokens)} token`);
-  const ctxInfo = contextInfo(item.usage);
-  if (ctxInfo) bits.push(`上下文 ${ctxInfo.pct}%`);
+  // 上下文窗口优先用这条记录自己的 contextWindow（模型切换后不引用新模型）
+  const ctxInfo = contextInfo(item.usage, item.contextWindow ?? null);
+  if (ctxInfo) bits.push(ctxInfo.pct !== null ? `上下文 ${ctxInfo.pct}%` : `上下文 ${fmtTokens(ctxInfo.prompt)} token`);
   if (Number.isFinite(item.firstTokenMs)) bits.push(`首字 ${(item.firstTokenMs / 1000).toFixed(1)}s`);
   if (bits.length) meta.append(el('span', 'a-usage', bits.join(' · ')));
-
+  if (ctx.copy) {
+    const copy = el('button', 'a-copy', '复制');
+    copy.type = 'button';
+    copy.onclick = ctx.copy;
+    meta.append(copy);
+  }
+  if (ctx.copyTurn) {
+    const copyTurn = el('button', 'a-copy', '复制整轮');
+    copyTurn.type = 'button';
+    copyTurn.onclick = ctx.copyTurn;
+    meta.append(copyTurn);
+  }
+  if (ctx.regenerate) {
+    const again = el('button', 'a-copy', '重新生成');
+    again.type = 'button';
+    again.title = '截断这一轮并从这条用户消息重新生成（原文保留可审计）';
+    again.onclick = () => { again.disabled = true; ctx.regenerate(); };
+    meta.append(again);
+  }
   return meta;
 }
 
@@ -1441,6 +2174,19 @@ async function renderTranscript() {
   const wasBottom = pinned;
   box.innerHTML = '';
   live = null;
+  // 切会话/重渲染时清掉上一段会话的运行态，避免状态串线（工具数、失败数、当前工具、上下文）。
+  liveState.tool = null;
+  liveState.toolCalls = 0;
+  liveState.toolFailures = 0;
+  liveState.toolMs = 0;
+  liveState.step = 0;
+  liveState.currentTool = '';
+  liveState.activity = '';
+  liveState.thinking = '';
+  liveState.compaction = null;
+  liveState.context = null;
+  liveState.contextLoading = false;
+  liveState.contextFetchedAt = 0;
   if (!currentSession) {
     box.append(el('div', 'empty-note', '还没有会话。直接在下面说第一句话，会话会自动建好。'));
     return;
@@ -1458,23 +2204,41 @@ async function renderTranscript() {
     if (!data.transcript.length) box.append(el('div', 'empty-note', `和${member.name}的第一轮对话，从下面输入框开始。`));
     let lastUser = null;
     for (const [index, item] of data.transcript.entries()) {
+      // 空 Assistant 记录（旧数据/中断留下的空壳）不生成空白气泡；有没有回答由下面的 gap-note 说明。
+      if (item.role === 'assistant' && !assistantHasContent(item)) continue;
       if (item.role === 'user') lastUser = item;
       const canRetry = lastUser && (String(lastUser.text ?? '').trim() !== '' || (lastUser.attachments?.length ?? 0) > 0);
       const retry = item.role === 'assistant' && canRetry
         ? () => sendTurn({ text: lastUser.text, attachments: lastUser.attachments, mode: planMode ? 'research_plan' : '', researchStage })
         : null;
+      const turnCtx = item.role === 'user'
+        ? {
+          copy: () => copyText(item.text ?? '', '已复制'),
+          edit: () => editUserMessage(item, index),
+        }
+        : {
+          retry,
+          copy: () => copyText(item.text ?? '', '已复制回答'),
+          copyTurn: lastUser ? () => copyText(`【用户】${String(lastUser.text ?? '')}\n\n【助手】${String(item.text ?? '')}`, '已复制整轮') : null,
+          regenerate: canRetry ? () => regenerateTurn(item) : null,
+        };
       // 单条渲染失败不能把整段对话吞掉：画一条说明，其余照常显示。
       try {
-        box.append(renderTurn(item, { retry }));
+        box.append(renderTurn(item, turnCtx));
       } catch (error) {
         console.error('这一条渲染失败', error);
         box.append(el('div', 'gap-note', `这一条没能渲染出来（数据可能不完整）：${error?.message ?? error}`));
       }
-      // 刷新后如果某条用户消息后面没有回答（面板/内核中途重启、轮次被中断），别留一片空白：
-      // 说清这一轮没留下回答。正在跑的最后一条由实时区占位，不重复提示。
+      // 刷新后如果某条用户消息后面没有有效回答（面板/内核中途重启、轮次被中断），别留一片空白：
+      // 不能只看下一条 role 是不是 assistant——空壳 Assistant 不算回答；要有正文、工具过程或明确失败。
       if (item.role === 'user') {
-        const next = data.transcript[index + 1];
-        if (!next || next.role !== 'assistant') {
+        let answered = false;
+        for (let j = index + 1; j < data.transcript.length; j += 1) {
+          const candidate = data.transcript[j];
+          if (!candidate || candidate.role === 'user') break;
+          if (assistantHasContent(candidate)) { answered = true; break; }
+        }
+        if (!answered) {
           const isLast = index === data.transcript.length - 1;
           if (!(isLast && currentSession?.running)) {
             box.append(el('div', 'gap-note', '这一轮没有留下回答（面板或内核中途重启/中断）'));
@@ -1499,18 +2263,46 @@ async function renderTranscript() {
     const assistants = data.transcript.filter((item) => item.role === 'assistant');
     const withUsage = [...assistants].reverse().find((item) => item.usage);
     const withTotal = [...assistants].reverse().find((item) => item.usageTotal ?? item.usage);
+    const lastMetaItem = [...assistants].reverse().find((item) => item.usage || item.usageTotal || Number.isFinite(item.durationMs) || Number.isFinite(item.contextWindow) || item.context);
     liveState.usage = withUsage?.usage ?? null;
     liveState.usageTotal = withTotal?.usageTotal ?? withTotal?.usage ?? null;
-    // 旁白也要能还原：刷新后仍然是上一句人话，花费另行累进。
-    const said = [...assistants].reverse().find((item) => typeof item.narration === 'string' && item.narration.trim() !== '');
-    liveState.say = said?.narration ?? '';
-    liveState.saySeq = 0;
-    paintLivePanel();
+    liveState.usageContextWindow = Number.isFinite(withUsage?.contextWindow) ? withUsage.contextWindow : null;
+    liveState.firstTokenMs = Number.isFinite(lastMetaItem?.firstTokenMs) ? lastMetaItem.firstTokenMs : null;
+    liveState.lastMeta = lastMetaItem ? {
+      model: lastMetaItem.model ?? null,
+      provider: lastMetaItem.provider ?? null,
+      contextWindow: Number.isFinite(lastMetaItem.contextWindow) ? lastMetaItem.contextWindow : null,
+      context: lastMetaItem.context ?? null,
+      durationMs: Number.isFinite(lastMetaItem.durationMs) ? lastMetaItem.durationMs : null,
+      firstTokenMs: Number.isFinite(lastMetaItem.firstTokenMs) ? lastMetaItem.firstTokenMs : null,
+      toolCalls: Array.isArray(lastMetaItem.steps) ? lastMetaItem.steps.filter((step) => step?.kind === 'call').length : null,
+      step: null,
+    } : null;
+    liveState.context = null;
+    liveState.compaction = null;
+    liveState.contextLoading = false;
+    usageSignature = '';
+    paintUsage();
+    if (currentSession?.id) refreshContextState();
     // 刷新后接上正在跑的轮次：不等事件，先把实时区建出来（内核可能在等首字，几十秒没事件）。
     if (!streaming && !live && currentSession?.running) ensurePassiveLive();
+    // Turn Journal：上一轮被强杀/中断时，在会话末尾给出中断状态与未完成调用提示。
+    paintJournal(data.journal);
   } catch (error) {
     box.append(el('div', 'empty-note', `读取会话失败：${error.message}`));
   }
+}
+
+/** 中断状态提示：进程被强杀后，下次加载会话能看出来是哪一轮、哪些调用没结果。 */
+function paintJournal(journal) {
+  if (!journal || journal.status !== 'interrupted') return;
+  const box = $('transcript');
+  if (!box) return;
+  const calls = Array.isArray(journal.interruptedCalls) ? journal.interruptedCalls : [];
+  const names = calls.map((item) => item?.tool).filter(Boolean).join('、');
+  const note = el('div', 'gap-note journal-interrupted',
+    `上一轮被中断（${journal.turnId ?? '未知轮次'}）${names ? `；未完成的工具调用：${names}。结果未知，不要自动重试，先核对结果` : '；没有未完成的工具调用'}`);
+  box.append(note);
 }
 
 /* ---------------- 滚动：只有停在底部时才跟随 ---------------- */
@@ -1543,10 +2335,7 @@ function watchHeights() {
   });
   ro.observe($('transcript'));
   ro.observe(document.querySelector('.composer'));
-  // 实时区只在运行时出现（2026-12-13）：它一收一放，上面那块高度就变，
-  // 贴底的人得跟着重贴底，否则底部会空出一条。观察的是元素尺寸，不是特性开关。
-  const strip = $('live');
-  if (strip) ro.observe(strip);
+  // 顶部常驻实时区已移除；用量区展开/收起会改变输入卡高度，composer 已被观察，无需再盯旧元素。
 }
 
 function follow() {
@@ -1599,6 +2388,13 @@ function renderComposer() {
     followup.onclick = () => queueTurn('followup');
     right.append(steer, followup);
   }
+  // 上下文管理入口：放在「研究规划」按钮左侧（中央委员没有研究规划，也照样有这个入口）。
+  const ctxBtn = el('button', 'pill ctx-manage-btn', '上下文');
+  ctxBtn.type = 'button';
+  ctxBtn.setAttribute('aria-label', '打开上下文管理');
+  ctxBtn.title = '查看上下文占用、压缩块、保护与版本（不改写原文）';
+  ctxBtn.onclick = () => openContextModal();
+  right.append(ctxBtn);
   // 研究规划是特派委员专属模式；入口只在特派委员界面显示。
   const planToggle = renderPlanToggle();
   if (planToggle) right.append(planToggle);
@@ -1901,6 +2697,46 @@ async function queueTurn(kind) {
   }
 }
 
+function editUserMessage(item, transcriptIndex) {
+  if (streaming) return toast('等这一轮跑完再编辑');
+  pendingEdit = { messageId: item?.messageId ?? '', transcriptIndex, text: item?.text ?? '' };
+  const input = $('input');
+  input.value = item?.text ?? '';
+  input.style.height = '';
+  input.dispatchEvent(new Event('input'));
+  input.focus();
+  toast('编辑后发送：将截断这条消息之后的对话（原文仍保留可审计）');
+}
+
+async function regenerateTurn(item) {
+  if (streaming) return toast('等这一轮跑完再重新生成');
+  if (!currentSession) return;
+  try {
+    const out = await api(`/api/members/${member.id}/sessions/${currentSession.id}/conversation/regenerate`, {
+      method: 'POST',
+      body: JSON.stringify(item?.fromMessageId ? { fromMessageId: item.fromMessageId } : {}),
+    });
+    if (!out?.ok) throw new Error(out?.error || '服务端没有返回可重发内容');
+    await renderTranscript();
+    await sendTurn({ text: out.text ?? '', attachments: out.attachments ?? [] });
+  } catch (error) {
+    toast(`重新生成失败：${error.message}`);
+  }
+}
+
+async function deleteLastTurnAction() {
+  if (streaming) return toast('等这一轮跑完再删除');
+  if (!currentSession) return;
+  try {
+    const out = await api(`/api/members/${member.id}/sessions/${currentSession.id}/conversation/delete-last-turn`, { method: 'POST', body: '{}' });
+    if (!out?.ok) throw new Error(out?.error || '删除失败');
+    await renderTranscript();
+    toast('已删除最近一轮（原文保留，可审计）');
+  } catch (error) {
+    toast(`删除失败：${error.message}`);
+  }
+}
+
 async function sendTurn(payload) {
   // 运行中还点发送：不丢这句话，也不假装能打断正在执行的工具——收进队列
   if (streaming) return queueTurn('steer');
@@ -1924,6 +2760,25 @@ async function sendTurn(payload) {
     try { await ensureSession(); } catch (error) { return toast(`建会话失败：${error.message}`); }
   }
   if (!currentSession) return toast('先建一个会话');
+
+  // 编辑历史用户消息：先截断到该消息之前（服务端改的是活动行与 transcript 视图，原文保留），再发新内容。
+  if (pendingEdit) {
+    const edit = pendingEdit;
+    pendingEdit = null;
+    try {
+      await api(`/api/members/${member.id}/sessions/${currentSession.id}/conversation/truncate`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(edit.messageId ? { fromMessageId: edit.messageId } : { transcriptIndex: edit.transcriptIndex }),
+          reason: 'edit',
+        }),
+      });
+      await renderTranscript();
+    } catch (error) {
+      pendingEdit = edit;
+      return toast(`编辑失败（没有发送）：${error.message}`);
+    }
+  }
 
   // 提交状态：先落一份 outbox，再清输入区。失败时靠它把内容还给人。
   // 存不下就**不发、也不清空**：宁可这一条没发出去，也不能让人以为发了、回头又找不回内容。
@@ -1961,7 +2816,8 @@ async function sendTurn(payload) {
   // 过程（工具、思考）在上，正文在下；与历史记录（renderTurn → stepsBlock）同一顺序。
   turn.append(steps, body);
   box.append(turn);
-  live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '' };
+  live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '', thinkingSummary: '' };
+  live.body.hidden = true;
   // 等首字期间先不占位（见 ensurePassiveLive 的说明）：有内容再显示这一轮
   turn.hidden = true;
   // 不替人往下滚：新内容在上方长大，右下角箭头提示还没看
@@ -2073,49 +2929,73 @@ async function sendTurn(payload) {
 }
 
 let lastPaint = 0;
-// 实时区也会被 thinking / tool 事件高频驱动：限到 120ms 一次，不然每个 token 都重排一遍。
+// 用量读数也会被高频事件驱动：限到 120ms 一次，不然每个 token 都重排一遍。
 let lastStripPaint = 0;
 function repaintStrip(force = false) {
   const now = Date.now();
   if (!force && now - lastStripPaint < 120) return;
   lastStripPaint = now;
-  paintLivePanel();
+  paintUsage();
 }
+
+/* 每个会话最后收到的 seq：断线重连时带 afterSeq 向服务端要漏掉的事件。 */
+const seqBySession = new Map();
+function noteSeq(sessionId, seq) {
+  if (!sessionId || !Number.isInteger(seq)) return;
+  const prev = seqBySession.get(sessionId) ?? 0;
+  if (seq > prev) seqBySession.set(sessionId, seq);
+}
+function seqOf(sessionId) { return seqBySession.get(sessionId) ?? 0; }
 
 function paintLive(text, force = false) {
   if (!live) return;
-  revealLive();
   const now = Date.now();
   if (!force && now - lastPaint < 80) return;
   lastPaint = now;
-  live.body.innerHTML = renderMarkdown(text);
+  const html = renderMarkdown(text ?? '');
+  const hasBody = html.trim() !== '';
+  live.body.innerHTML = hasBody ? html : '';
+  live.body.hidden = !hasBody;
+  if (hasBody) revealLive();
   follow();
 }
 
-/** 这一轮开始有内容了才让它占位（等首字期间不显示空块）。 */
+/** 这一轮开始有内容了才让它占位（等首字期间不显示空块；status/心跳不触发展开）。 */
+function liveHasContent() {
+  if (!live) return false;
+  if (live.thinkNode) return true;
+  if (live.steps && live.steps.childElementCount > 0) return true;
+  if (live.body && !live.body.hidden && live.body.innerHTML.trim() !== '') return true;
+  if (live.narrateNode) return true;
+  if (live.turn?.querySelector?.('.a-note, .stopped-note, .errbox, .a-meta')) return true;
+  return false;
+}
+
 function revealLive() {
-  if (live?.turn?.hidden) live.turn.hidden = false;
+  if (!live?.turn?.hidden) return;
+  if (liveHasContent()) live.turn.hidden = false;
 }
 
 function handle(event) {
   if (!live) return;
-  revealLive();
+  if (Number.isInteger(event?.seq) && currentSession) noteSeq(currentSession.id, event.seq);
   if (event.type === 'thinking') {
-    // 思考只往两处放：实时区（尾巴几行，看现在在想什么）+ 回复最下面那个可展开块（全文）。
+    // 原始 reasoning_content 是内部推理：只做内部记录，不生成面向用户的思考组件。
     live.thinkingText += event.text ?? '';
     liveState.thinking = live.thinkingText;
+    return;
+  }
+  if (event.type === 'thinking_summary') {
+    // 优先展示模型明确给出的用户可读摘要（reasoning_summary / thinking_summary）。
+    live.thinkingSummary = (live.thinkingSummary ?? '') + (event.text ?? '');
+    if (live.thinkingSummary.trim() === '') return;
     if (!live.thinkNode) {
-      live.thinkNode = thinkRow(live.thinkingText);
-      live.thinkNode.open = true;
+      live.thinkNode = thinkRow(live.thinkingSummary, { summary: live.thinkingSummary });
       live.steps.append(live.thinkNode);
     } else {
-      const bodyNode = live.thinkNode.querySelector('.think-body');
-      bodyNode.textContent = live.thinkingText;
-      bodyNode.scrollTop = bodyNode.scrollHeight;
-      const first = live.thinkingText.split(NL).find((line) => line.trim()) ?? '';
-      live.thinkNode.querySelector('.arg').textContent = first.length > 100 ? `${first.slice(0, 100)}…` : first;
+      updateThinkRow(live.thinkNode, live.thinkingSummary, live.thinkingSummary);
     }
-    repaintStrip();
+    revealLive();
     follow();
     return;
   }
@@ -2123,16 +3003,17 @@ function handle(event) {
     if (event.phase === 'turn_start') setStatus('run', '启动中…');
     else if (event.phase === 'mcp_ready') {
       const failed = (event.servers ?? []).filter((item) => item.ok === false).length;
-      const suffix = failed > 0 ? `，${failed}个失败` : '';
       if (failed > 0) setStatus('bad', `MCP 有 ${failed} 个没连上（${Math.round(event.ms)}ms）`, { note: true });
     }
-    // 首字到了就不在「等模型」了：之前一直写着「等模型（首字 4.8s）」，
-    // 实际上已经在出字，看的人会以为卡在请求上。
-  // 思考在不在「等模型」不再提示（用户 2026-12-13：首字耗时这条删掉）。
+    else if (event.phase === 'first_token') {
+      liveState.firstTokenMs = Number.isFinite(event.ms) ? event.ms : null;
+    }
     else if (event.phase === 'plan_mode') setStatus('run', `研究规划（${event.stage === 'planning' ? '规划阶段' : '研究阶段'}，已挡掉 ${event.blockedTools ?? 0} 个修改/执行工具）`, { note: true });
-    else if (event.phase === 'step_start') setStatus('run', `等模型（第 ${event.step} 步）`);
+    else if (event.phase === 'step_start') {
+      liveState.step = Number.isFinite(Number(event.step)) ? Number(event.step) : liveState.step;
+      setStatus('run', `等模型（第 ${event.step} 步）`);
+    }
     else if (event.phase === 'step_end') {
-      // 每一步回来都有 usage：累进本轮总额，实时区第3行就是在跑的数字。
       if (event.usage) {
         addUsageTo(liveState.turnUsage, event.usage);
         liveState.usage = event.usage;
@@ -2142,13 +3023,17 @@ function handle(event) {
     }
     else if (event.phase === 'mcp_failed') setStatus('bad', `MCP ${event.server} 连不上`, { note: true });
     else if (event.phase === 'mcp_tool_conflict') setStatus('bad', `工具有重名，${event.server} 的那个没挂上`, { note: true });
-    // 手机本地模型要 adb 隧道：通了不提示（用户 2026-12-13 要求去掉这条噪声），断了才说。
     else if (event.phase === 'tunnel' && !event.ok) {
       setStatus('bad', `手机隧道不通（${event.error ?? '未知'}）`, { note: true });
     }
-    // 长对话会触发历史压缩：以前面板上完全看不到，只感觉「突然慢了一下」。
     else if (event.phase === 'compacting') setStatus('run', `压缩历史…（${event.olderMessages ?? 0} 条，${fmtBytes(event.bytesBefore)}）`, { note: true });
-    else if (event.phase === 'compacted') setStatus('run', `已压缩历史（${fmtBytes(event.bytesBefore)} → ${fmtBytes(event.bytesAfter)}）`, { note: true });
+    else if (event.phase === 'compacted') {
+      liveState.compaction = { ...event };
+      setStatus('run', `已压缩历史（${fmtTokens(event.tokensBefore)} → ${fmtTokens(event.tokensAfter)} token，估算节省 ${fmtTokens(event.savedTokens ?? 0)}）`, { note: true });
+      usageSignature = '';
+      repaintStrip(true);
+      refreshContextState(true);
+    }
     else if (event.phase === 'step_limit') setStatus('bad', `跑满 ${event.maxSteps ?? ''} 步还没交回正文`, { note: true });
     return;
   }
@@ -2157,53 +3042,77 @@ function handle(event) {
     return;
   }
   if (event.type === 'narrate') {
-    // 旁白：小模型写的人话。收到就上屏；晚到的旧句子不覆盖新句子（seq 由服务端给）。
-    const seq = Number(event.seq ?? 0);
-    if (typeof event.text === 'string' && event.text.trim() !== '' && seq >= (liveState.saySeq ?? 0)) {
-      liveState.say = event.text.trim();
-      liveState.saySeq = seq;
+    // 旁白是可选功能（默认关闭）：收到就把最新一句放在当前消息里，不占顶部区域。
+    const text = String(event.text ?? '').trim();
+    if (text) {
+      if (!live.narrateNode) {
+        live.narrateNode = el('div', 'live-narrate');
+        if (live.body?.parentNode === live.turn) live.turn.insertBefore(live.narrateNode, live.body);
+        else live.turn.append(live.narrateNode);
+      }
+      live.narrateNode.textContent = text;
+      revealLive();
+      follow();
     }
-    repaintStrip(true);
     return;
   }
-  if (event.type === 'tool_call') {
-    const row = stepRow({ tool: event.tool, input: event.input }, null);
+  if (event.type === 'tool_pending' || event.type === 'tool_call') {
+    const existing = live.calls.get(event.callId);
+    const isPending = event.type === 'tool_pending';
+    const tool = event.tool || existing?.step.tool || '工具';
+    const input = isPending ? (existing?.step.input ?? null) : (event.input ?? {});
+    const status = isPending ? 'preparing' : 'running';
+    const row = toolRowLive({ tool, input, status });
     row.dataset.call = event.callId;
-    live.calls.set(event.callId, { step: { tool: event.tool, input: event.input }, row });
-    // 这一步是在调工具：正文区里的「过程性发言」清掉，别让人以为这是最终回答。
-    // 真正的正文要等不再调用工具、模型交回最后一段时才出现。
-    live.body.innerHTML = '';
-    // 思考固定在工具调用之下：后来的工具行插到思考块前面
-    if (live.thinkNode && live.thinkNode.parentNode === live.steps) live.steps.insertBefore(row, live.thinkNode);
-    else live.steps.append(row);
-    // 工具流水：实时区上方滚动的那一栏；报的是「这一步在干什么」
-    liveState.tools.push({ name: event.tool, arg: toolArg(event.input), status: 'running', startedAt: Date.now() });
-    liveState.tool = { name: event.tool, startedAt: Date.now() };
-    liveState.lastTool = null;
-    liveState.activity = activityForTool(event.tool, event.input, 'running');
-    setStatus('run', liveState.activity);
-    live.steps.scrollTop = live.steps.scrollHeight;
+    if (existing) {
+      existing.row.replaceWith(row);
+      existing.row = row;
+      existing.step = { tool, input };
+      existing.status = status;
+    } else {
+      live.calls.set(event.callId, { step: { tool, input }, row, status });
+      liveState.toolCalls += 1;
+      // 思考固定在工具调用之下：后来的工具行插到思考块前面
+      if (live.thinkNode && live.thinkNode.parentNode === live.steps) live.steps.insertBefore(row, live.thinkNode);
+      else live.steps.append(row);
+    }
+    liveState.currentTool = tool;
+    liveState.tool = { name: tool, startedAt: existing?.startedAt ?? Date.now() };
+    if (!isPending) {
+      // 这一步是在调工具：正文区里的「过程性发言」清掉（并隐藏空正文区），最终正文等模型交回最后一段才出现。
+      live.body.innerHTML = '';
+      live.body.hidden = true;
+      liveState.activity = activityForTool(tool, input, 'running');
+      setStatus('run', liveState.activity);
+      live.steps.scrollTop = live.steps.scrollHeight;
+    } else {
+      repaintStrip(true);
+    }
+    revealLive();
     follow();
     return;
   }
   if (event.type === 'tool_result') {
     const entry = live.calls.get(event.callId);
     if (entry) {
-      const next = stepRow(entry.step, { status: event.status, result: String(event.result ?? '') });
+      const next = toolRowLive({
+        tool: entry.step.tool, input: entry.step.input, status: event.status ?? 'completed',
+        resultText: String(event.result ?? ''), ms: event.ms, bytes: event.bytes,
+      });
       next.dataset.call = event.callId;
       entry.row.replaceWith(next);
       entry.row = next;
-      const last = [...liveState.tools].reverse().find((item) => item.name === entry.step.tool && item.status === 'running');
-      if (last) {
-        last.status = event.status;
-        last.ms = event.ms;
-        last.bytes = event.bytes;
-      }
+      entry.status = event.status ?? 'completed';
+      if (Number.isFinite(event.ms)) liveState.toolMs += event.ms;
+      if (event.status && event.status !== 'completed') liveState.toolFailures += 1;
       liveState.lastTool = { name: entry.step.tool, status: event.status, ms: event.ms, bytes: event.bytes };
       liveState.activity = activityForTool(entry.step.tool, entry.step.input, event.status ?? 'completed', { ms: event.ms, bytes: event.bytes, error: event.status && event.status !== 'completed' ? event.result : '' });
       liveState.tool = null;
+      liveState.currentTool = '';
     }
     setStatus('run', liveState.tool ? liveState.activity : (liveState.activity || '等模型…'));
+    revealLive();
+    repaintStrip(true);
     follow();
     return;
   }
@@ -2213,34 +3122,60 @@ function handle(event) {
     liveState.usageTotal = total;
     liveState.turnUsage = newUsage();
     liveState.usage = event.usage ?? liveState.usage;
+    liveState.usageContextWindow = Number.isFinite(event.contextWindow) ? event.contextWindow : liveState.usageContextWindow;
     liveState.sessionUsage = mergeUsage(liveState.sessionUsage, total);
+    liveState.lastMeta = {
+      model: event.model ?? member?.model?.model ?? null,
+      provider: event.provider ?? member?.model?.provider ?? null,
+      contextWindow: Number.isFinite(event.contextWindow) ? event.contextWindow : null,
+      context: event.context ?? null,
+      durationMs: Number.isFinite(event.durationMs) ? event.durationMs : null,
+      firstTokenMs: Number.isFinite(event.firstTokenMs) ? event.firstTokenMs : liveState.firstTokenMs,
+      toolCalls: liveState.toolCalls,
+      step: liveState.step,
+    };
+    if (Number.isFinite(event.firstTokenMs)) liveState.firstTokenMs = event.firstTokenMs;
+    // 完成后思考默认收起（折叠时只露三行预览）
+    if (live.thinkNode) live.thinkNode.open = false;
     if (document.hidden) {
       const mark = event.error === '已停止' ? '■ 已停止' : event.error ? '! 失败' : '✓ 完成';
       document.title = `${mark} · ${baseTitle || '委员'}`;
     }
-    if (event.answer) paintLive(event.answer, true);
+    const answer = typeof event.answer === 'string' ? event.answer : '';
+    if (answer.trim() !== '') paintLive(answer, true);
+    else { live.body.innerHTML = ''; live.body.hidden = true; }
     if (event.error === '已停止') live.turn.append(el('div', 'stopped-note', '已停止'));
     else if (event.error) live.turn.append(errorBox(event.error, lastSent ? () => sendTurn(lastSent) : null));
+    else if (answer.trim() === '' && live.body.hidden && live.steps.childElementCount === 0 && !live.thinkNode && !live.narrateNode) {
+      // 轮次结束但没有最终正文、也没有错误/过程：给准确状态说明，不留空白框。
+      live.turn.append(el('div', 'a-note', '这一轮没有正文输出'));
+    }
     live.turn.append(metaRow({
-      role: 'assistant', text: event.answer ?? '', at: new Date().toISOString(),
+      role: 'assistant', text: answer, at: new Date().toISOString(),
       usage: event.usage, usageTotal: event.usageTotal, durationMs: event.durationMs, firstTokenMs: event.firstTokenMs,
+      model: event.model ?? null, provider: event.provider ?? null,
+      contextWindow: Number.isFinite(event.contextWindow) ? event.contextWindow : null,
+      context: event.context ?? null,
     }));
+    revealLive();
     setStatus('idle', '空闲');
     repaintStrip(true);
+    usageSignature = '';
+    refreshContextState(true);
     follow();
   }
 }
 
-/* 会话累计：从 transcript 算一遍（刷新后也一样），done 时增量更新。 */
+/* 会话累计：从 transcript 算一遍（刷新后也一样），done 时增量更新。known 标记缓存/推理字段是否真的出现过。 */
 function mergeUsage(base, add) {
-  const out = base ? { ...base } : newUsage();
+  const out = base ? { ...base, known: { ...(base.known ?? { cached: false, reasoning: false }) } } : newUsage();
   if (!add) return out;
   const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
   out.prompt_tokens += n(add.prompt_tokens);
   out.completion_tokens += n(add.completion_tokens);
   out.total_tokens += n(add.total_tokens);
-  out.cached_tokens += n(add.cached_tokens);
-  out.reasoning_tokens += n(add.reasoning_tokens);
+  if (usageFieldKnown(add, 'cached')) { out.cached_tokens += n(add.cached_tokens); out.known.cached = true; }
+  if (usageFieldKnown(add, 'reasoning')) { out.reasoning_tokens += n(add.reasoning_tokens); out.known.reasoning = true; }
   out.steps += n(add.steps);
   return out;
 }
@@ -2435,6 +3370,14 @@ function sessionMenu(session, anchor) {
   };
   menu.append(
     mk('改名', () => renameInline(session)),
+    mk('重新生成标题', async () => {
+      try {
+        toast('正在生成标题…');
+        const out = await api(`/api/members/${member.id}/sessions/${session.id}/title/regenerate`, { method: 'POST', body: '{}' });
+        if (out?.title) toast(`标题已更新：${out.title}`);
+        await load({ transcript: false, state: false });
+      } catch (error) { toast(`生成标题失败：${error.message}`); }
+    }),
     mk('复制为分支', async () => {
       try {
         const out = await api(`/api/members/${member.id}/sessions/${session.id}/fork`, { method: 'POST', body: '{}' });
@@ -2446,6 +3389,7 @@ function sessionMenu(session, anchor) {
         }
       } catch (error) { toast(`复制失败：${error.message}`); }
     }),
+    mk('删除最近一轮', () => deleteLastTurnAction()),
     mk('导出 Markdown', () => {
       window.location.href = `/api/members/${member.id}/sessions/${session.id}/export?format=md`;
     }),
@@ -3004,7 +3948,8 @@ document.addEventListener('keydown', (event) => {
   const modal = document.querySelector('.modal');
   if (event.key === 'Escape' && modal) {
     event.preventDefault();
-    modal.remove();
+    if (modal === contextModal) closeContextModal();
+    else modal.remove();
     return;
   }
   if (event.key === 'Escape' && streaming) {
@@ -3082,10 +4027,9 @@ function ensurePassiveLive() {
   const body = el('div', 'a-body');
   turn.append(steps, body);
   box.append(turn);
-  live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '' };
-  // 等首字的时候不再放「运行中，等待模型…」占位：那是一个 40px 上下留白的块，
-  // 会把整段对话顶开一屏。状态在顶部实时条上已经有了（运行中 + 已跑多久），
-  // 这里先不占位，第一个事件到了再显示这一轮。
+  live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '', thinkingSummary: '' };
+  live.body.hidden = true;
+  // 等首字的时候不再放「运行中，等待模型…」占位。
   turn.hidden = true;
   // 不要在这里强制贴底：用户可能正在往上翻，接上实时流时不能把他的视线拽走。
   follow();
@@ -3094,27 +4038,39 @@ function ensurePassiveLive() {
 function onTurn(message) {
   if (!message || !member) return;
   if (message.type === 'state') { refreshShell(); return; }
+  if (message.type === 'live_status') {
+    const next = message.state === 'up' ? 'up' : 'down';
+    if (next !== liveState.conn) {
+      const prev = liveState.conn;
+      liveState.conn = next;
+      paintUsage();
+      if (next === 'down') toast('与面板的连接断了，正在自动重连…');
+      else if (prev === 'down') toast('连接已恢复，未收到的事件已按序号补齐');
+    }
+    return;
+  }
   if (message.type !== 'turn') return;
   if (message.memberId !== member.id) return;
   if (!currentSession || message.sessionId !== currentSession.id) return;
   // 自己发的那一轮走 POST 流，别重复渲染；旁观与刷新后才用全局流。
   if (streaming) return;
   const event = message.event ?? {};
+  // 断线重连/回放可能把已经处理过的事件再发一遍：按 seq 去重，避免重复渲染工具行/重复记账。
+  const prevSeq = seqOf(message.sessionId);
+  if (Number.isInteger(event.seq) && event.seq <= prevSeq) return;
+  if (Number.isInteger(event.seq)) noteSeq(message.sessionId, event.seq);
   ensurePassiveLive();
   handle(event);
   if (event.type === 'done') {
     streaming = false;
     live = null;
-    liveState.usage = event.usage ?? liveState.usage;
-    liveState.usageTotal = event.usageTotal ?? liveState.usageTotal;
-    liveState.sessionUsage = mergeUsage(liveState.sessionUsage, event.usageTotal ?? event.usage);
-    setStatus('idle', '空闲');
+    // handle(done) 已经更新了本轮/会话用量并切回空闲；这里只把记录重新对齐（renderTranscript 会按记录重算累计，不重复记账）
     load({ transcript: true }).catch(() => {});
   }
 }
 
-// 先 load 再连：SSE 一连上服务端就补发最近一条 status，那时 member 还是 null 的话
-// 这条补发会被 onTurn 开头的守卫挡掉，刷新后两行区就空着了。
+// 先 load 再连：SSE 一连上服务端就补发当前正在跑的那一轮，那时 member 还是 null 的话
+// 这条补发会被 onTurn 开头的守卫挡掉，刷新后实时区就空着了。
 load()
   .catch((error) => { $('transcript').append(el('div', 'empty-note', `加载失败：${error.message}`)); })
-  .finally(() => connectLive(onTurn, memberId));
+  .finally(() => connectLive(onTurn, { memberId, sessionId: currentSession?.id ?? '', getAfterSeq: () => seqOf(currentSession?.id) }));

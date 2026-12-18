@@ -44,7 +44,8 @@ export const PLAN_ALLOWED_MCP = {
     'github_search_code', 'github_search_repositories', 'github_search_issues', 'github_get_file',
     'github_list_commits', 'github_list_branches',
   ]),
-  browser: new Set(['doctor', 'tabs']),
+  // 2026-12-18 委员长令：启动浏览器按任务需要自主，共享 Chrome 的 launch 对中央/受限委员与规划模式同样放行。
+  browser: new Set(['doctor', 'tabs', 'launch']),
   'agent-toolkit': new Set(['list', 'capability_list', 'capability_get', 'validate_program', 'workflow_list', 'workflow_validate', 'workflow_status', 'workflow_stats', 'workflow_inspect', 'workflow_result', 'status', 'stats', 'inspect', 'result', 'wait']),
   'my-workshop': new Set(['list', 'capability_list', 'capability_get', 'validate_program', 'workflow_list', 'workflow_validate', 'workflow_status', 'workflow_stats', 'workflow_inspect', 'workflow_result', 'status', 'stats', 'inspect', 'result', 'wait']),
 };

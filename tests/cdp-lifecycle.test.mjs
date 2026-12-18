@@ -1,222 +1,290 @@
-// CDP 浏览器与请求的生命周期：真起无头浏览器、真开页、真导航、真超时。
-// 覆盖：找不到浏览器 / spawn 失败 / 启动即退出 / 请求超时清理 / 连接关闭拒绝 pending /
-// 导航失败后资源清理 / 反复开关页不积累 / close 幂等且删掉 profile。
-//
-// 没有浏览器的机器（某些 CI）会 skip 掉需要真浏览器的用例；「找不到浏览器」「spawn 失败」
-// 这两条不依赖真浏览器，一定跑。
-import test, { after, before } from 'node:test';
+// CDP 共享 Chrome 连接与页签生命周期（不启动浏览器、不用临时 profile）：
+//   - 只连接 127.0.0.1:9235 这类既有 CDP 端点；连不上明确报 CHROME_CDP_UNAVAILABLE，不切换其他浏览器。
+//   - openPage 只创建自己的页签（PUT /json/new），关闭时只 /json/close/<自己的 id>。
+//   - browser.close() 只关自己创建的页签，永不退出浏览器；重复调用幂等。
+//   - 导航超时 / 握手失败都有界清理，不挂死。
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
+import crypto from 'node:crypto';
 import http from 'node:http';
-import os from 'node:os';
-import path from 'node:path';
 
-async function availableBrowser() {
-  const { resolveBrowser } = await import('../scripts/cdp.mjs');
-  return resolveBrowser().catch(() => null);
+const cdp = await import('../scripts/cdp.mjs');
+const { freePort } = cdp;
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function encodeTextFrame(text) {
+  const payload = Buffer.from(text, 'utf8');
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length]);
+  } else if (payload.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81; header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81; header[1] = 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  return Buffer.concat([header, payload]);
 }
 
-async function skipNoBrowser(t) {
-  const executable = await availableBrowser();
-  if (executable) return executable;
-  const { browserCandidates } = await import('../scripts/cdp.mjs');
-  t.skip(`真实浏览器集成测试：当前平台没有可用浏览器（已检查：${browserCandidates().join('、')}；可用 MY_UI_EDGE 指定）`);
-  return null;
+function decodeFrames(buffer) {
+  const frames = [];
+  let offset = 0;
+  while (offset + 2 <= buffer.length) {
+    const first = buffer[offset];
+    const opcode = first & 0x0f;
+    const second = buffer[offset + 1];
+    const masked = (second & 0x80) !== 0;
+    let length = second & 0x7f;
+    let cursor = offset + 2;
+    if (length === 126) {
+      if (cursor + 2 > buffer.length) break;
+      length = buffer.readUInt16BE(cursor);
+      cursor += 2;
+    } else if (length === 127) {
+      if (cursor + 8 > buffer.length) break;
+      length = Number(buffer.readBigUInt64BE(cursor));
+      cursor += 8;
+    }
+    const maskKey = masked ? buffer.subarray(cursor, cursor + 4) : null;
+    if (masked) cursor += 4;
+    if (cursor + length > buffer.length) break;
+    const payload = Buffer.from(buffer.subarray(cursor, cursor + length));
+    if (masked) for (let i = 0; i < payload.length; i += 1) payload[i] ^= maskKey[i % 4];
+    frames.push({ opcode, payload });
+    offset = cursor + length;
+  }
+  return { frames, rest: buffer.subarray(offset) };
 }
 
-async function profileDirs() {
-  const entries = await fs.readdir(os.tmpdir()).catch(() => []);
-  return entries.filter((name) => name.startsWith('my-ui-profile-'));
-}
-
-let server;
-let baseUrl;
-const savedEdge = process.env.MY_UI_EDGE;
-
-before(async () => {
-  server = http.createServer((req, res) => {
-    if (req.url === '/slow') {
-      // 故意慢：给「导航超时」用例
-      setTimeout(() => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<h1>slow</h1>'); }, 3000);
+/**
+ * 假 CDP 端点：
+ *   mode.new       'ok' | 'hang'
+ *   mode.close     'ok' | 'hang'
+ *   mode.ws        'ok' | 'destroy' | 'silent'
+ *   mode.navigate  'load'（默认发 load 事件）| 'hang'（永不 load，用于导航超时）
+ */
+async function fakeCdp(mode = {}) {
+  const upgraded = new Set();
+  const closedTargets = [];
+  const newRequests = [];
+  let nextTarget = 1;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/version') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ Browser: 'Chrome/140.0.0.0', 'Protocol-Version': '1.3', webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/browser` }));
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end('<!doctype html><meta charset="utf-8"><h1 id="t">就绪</h1><div id="box">初始</div>');
+    if (req.url.startsWith('/json/new')) {
+      newRequests.push(req.method);
+      if (mode.new === 'hang') return;
+      const id = `target-${nextTarget}`;
+      nextTarget += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id, webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/page/${id}` }));
+      return;
+    }
+    if (req.url.startsWith('/json/close/')) {
+      closedTargets.push(req.url.slice('/json/close/'.length));
+      if (mode.close === 'hang') return;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    res.writeHead(404); res.end();
   });
+
+  server.on('upgrade', (req, socket) => {
+    upgraded.add(socket);
+    socket.on('close', () => upgraded.delete(socket));
+    socket.on('error', () => {});
+    if (mode.ws === 'destroy') { socket.destroy(); return; }
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(`${key}${WS_GUID}`).digest('base64');
+    socket.write([
+      'HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`, '', '',
+    ].join('\r\n'));
+    if (mode.ws === 'silent') return;
+    let buffer = Buffer.alloc(0);
+    let currentUrl = 'about:blank';
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const { frames, rest } = decodeFrames(buffer);
+      buffer = rest;
+      for (const frame of frames) {
+        if (frame.opcode !== 1) continue;
+        let message;
+        try { message = JSON.parse(frame.payload.toString('utf8')); } catch { continue; }
+        const reply = (result) => socket.write(encodeTextFrame(JSON.stringify({ id: message.id, result })));
+        if (message.method === 'Page.enable') { reply({}); continue; }
+        if (message.method === 'Page.navigate') {
+          currentUrl = message.params?.url ?? 'about:blank';
+          reply({ frameId: 'frame-1' });
+          if (mode.navigate !== 'hang') {
+            setTimeout(() => {
+              try {
+                socket.write(encodeTextFrame(JSON.stringify({ method: 'Page.frameNavigated', params: { frame: { id: 'frame-1', url: currentUrl } } })));
+                socket.write(encodeTextFrame(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: Date.now() } })));
+              } catch { /* 已断开 */ }
+            }, 20);
+          }
+          continue;
+        }
+        if (message.method === 'Runtime.evaluate') {
+          const expression = String(message.params?.expression ?? '');
+          if (expression.includes('location.href')) {
+            reply({ result: { type: 'object', value: { href: currentUrl, readyState: 'complete' } } });
+          } else {
+            reply({ result: { type: 'string', value: `EVAL:${expression}` } });
+          }
+          continue;
+        }
+        reply({});
+      }
+    });
+  });
+
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return {
+    port: server.address().port,
+    endpoint: `http://127.0.0.1:${server.address().port}`,
+    closedTargets,
+    newRequests,
+    close: () => new Promise((resolve) => {
+      for (const socket of upgraded) { try { socket.destroy(); } catch { /* 已断开 */ } }
+      upgraded.clear();
+      server.closeAllConnections?.();
+      server.close(resolve);
+    }),
+  };
+}
+
+test('连不上共享 Chrome CDP：明确报 CHROME_CDP_UNAVAILABLE，且说明不切换其他浏览器', async () => {
+  const port = await freePort();
+  await assert.rejects(
+    () => cdp.connectBrowser({ endpoint: `http://127.0.0.1:${port}`, timeoutMs: 500 }),
+    (error) => {
+      assert.match(error.message, /CHROME_CDP_UNAVAILABLE/);
+      assert.match(error.message, /不切换 Edge\/其他浏览器\/临时 profile/);
+      return true;
+    },
+  );
 });
 
-after(async () => {
-  await new Promise((resolve) => server.close(resolve));
-  if (savedEdge === undefined) delete process.env.MY_UI_EDGE;
-  else process.env.MY_UI_EDGE = savedEdge;
-});
-
-test('MY_UI_EDGE 指向不存在的文件：直接报路径，不创建临时 profile', async () => {
-  const { launchBrowser } = await import('../scripts/cdp.mjs');
-  const before = await profileDirs();
-  process.env.MY_UI_EDGE = path.join(os.tmpdir(), 'definitely-not-a-browser-20261214.exe');
+test('connectBrowser：只读探活 /json/version；close 只关自己创建的页签、不退出浏览器且幂等', async () => {
+  const fake = await fakeCdp();
   try {
-    await assert.rejects(() => launchBrowser({ timeoutMs: 3000 }), /MY_UI_EDGE 指的文件不存在或不可执行/);
+    const browser = await cdp.connectBrowser({ endpoint: fake.endpoint, timeoutMs: 2000 });
+    assert.equal(browser.port, fake.port);
+    assert.equal(browser.diagnostics().browser, 'Chrome/140.0.0.0');
+    assert.deepEqual(browser.diagnostics().createdTabs, []);
+    const first = await browser.close();
+    const second = await browser.close();
+    assert.deepEqual(second, first);
+    assert.equal(first.closed, true);
+    assert.equal(first.browserClosed, false, '绝不退出共享 Chrome');
+    assert.deepEqual(first.closedTabs, []);
+    assert.deepEqual(fake.closedTargets, [], '没创建过页签就不该去关任何标签');
+    assert.equal(typeof cdp.launchBrowser, 'undefined', '不再提供启动浏览器/临时 profile 的入口');
   } finally {
-    if (savedEdge === undefined) delete process.env.MY_UI_EDGE;
-    else process.env.MY_UI_EDGE = savedEdge;
+    await fake.close();
   }
-  const after = await profileDirs();
-  assert.deepEqual(after, before, '没启动就不该留 profile 目录');
 });
 
-test('浏览器可执行文件不可用（不是可执行文件）：报启动失败并清掉 profile', async () => {
-  const { launchBrowser } = await import('../scripts/cdp.mjs');
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cdp-bad-'));
-  const fake = path.join(dir, process.platform === 'win32' ? 'fake.exe' : 'fake');
-  await fs.writeFile(fake, 'this is not a real executable', 'utf8');
-  const before = await profileDirs();
-  process.env.MY_UI_EDGE = fake;
+test('openPage：用 PUT /json/new 建自己的页签；close 只关自己那一页', async () => {
+  const fake = await fakeCdp();
   try {
+    const browser = await cdp.connectBrowser({ endpoint: fake.endpoint });
+    const page = await cdp.openPage(browser, 'http://example.test/page', { timeoutMs: 5000 });
+    assert.deepEqual(fake.newRequests, ['PUT']);
+    assert.equal(page.targetId, 'target-1');
+    assert.deepEqual([...browser.createdTargets], ['target-1']);
+    const value = await page.evaluate('1 + 1');
+    assert.equal(value, 'EVAL:1 + 1');
+    await page.close();
+    assert.deepEqual(fake.closedTargets, ['target-1'], '只关自己创建的标签');
+    assert.deepEqual([...browser.createdTargets], []);
+    assert.equal(browser.info.Browser, 'Chrome/140.0.0.0');
+    await browser.close();
+  } finally {
+    await fake.close();
+  }
+});
+
+test('browser.close：只关闭本脚本还开着的页签，重复 close 不重复关', async () => {
+  const fake = await fakeCdp();
+  try {
+    const browser = await cdp.connectBrowser({ endpoint: fake.endpoint });
+    const a = await cdp.openPage(browser, 'http://example.test/a', { timeoutMs: 5000 });
+    const b = await cdp.openPage(browser, 'http://example.test/b', { timeoutMs: 5000 });
+    await a.close();
+    const closed = await browser.close();
+    assert.deepEqual(closed.closedTabs, [b.targetId]);
+    assert.deepEqual(fake.closedTargets, [a.targetId, b.targetId]);
+    await browser.close();
+    assert.equal(fake.closedTargets.length, 2, '重复 close 不应再发关闭请求');
+  } finally {
+    await fake.close();
+  }
+});
+
+test('导航一直不完成：有界超时并清理自己的页签', async () => {
+  const fake = await fakeCdp({ navigate: 'hang' });
+  try {
+    const browser = await cdp.connectBrowser({ endpoint: fake.endpoint });
+    const started = Date.now();
     await assert.rejects(
-      () => launchBrowser({ timeoutMs: 3000 }),
-      (error) => {
-        // Windows 上是 EACCES/EINVAL，Linux 上是 EACCES/ENOEXEC；只要不是「端口没响应」就行
-        assert.match(error.message, /浏览器启动失败|启动即退出|报出 CDP 端口/);
-        return true;
-      },
+      () => cdp.openPage(browser, 'http://example.test/slow', { timeoutMs: 800 }),
+      (error) => /CDP_NAV_TIMEOUT/.test(error.message),
     );
+    assert.ok(Date.now() - started < 4000, '导航超时要及时返回');
+    assert.deepEqual(fake.closedTargets, ['target-1'], '超时后要关掉自己开的页签');
+    assert.deepEqual([...browser.createdTargets], []);
   } finally {
-    if (savedEdge === undefined) delete process.env.MY_UI_EDGE;
-    else process.env.MY_UI_EDGE = savedEdge;
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    await fake.close();
   }
-  const after = await profileDirs();
-  assert.deepEqual(after, before, `启动失败必须清掉自己的 profile，残留：${after.filter((x) => !before.includes(x)).join('、')}`);
 });
 
-test('启动即退出：立刻失败并带退出码，不等满超时', async () => {
-  const { launchBrowser } = await import('../scripts/cdp.mjs');
-  const before = await profileDirs();
-  // 用 node 冒充浏览器：参数不认识，会马上以非零码退出
-  process.env.MY_UI_EDGE = process.execPath;
+test('握手失败 / 对端不回包：有界失败并清理自己的页签', async () => {
+  for (const mode of [{ ws: 'destroy' }, { ws: 'silent' }]) {
+    const fake = await fakeCdp(mode);
+    try {
+      const browser = await cdp.connectBrowser({ endpoint: fake.endpoint });
+      await assert.rejects(
+        () => cdp.openPage(browser, 'http://example.test/x', { timeoutMs: 2000 }),
+        (error) => /CDP_HANDSHAKE|CDP_TIMEOUT|CDP_CLOSED/.test(error.message),
+      );
+      assert.deepEqual(fake.closedTargets, ['target-1']);
+    } finally {
+      await fake.close();
+    }
+  }
+});
+
+test('/json/new 只收不回：报 CDP_HTTP_TIMEOUT，不无限挂；/json/close 不回包时关页也有界', async () => {
+  const hangNew = await fakeCdp({ new: 'hang' });
   const started = Date.now();
   try {
     await assert.rejects(
-      () => launchBrowser({ timeoutMs: 15000 }),
-      (error) => {
-        assert.match(error.message, /启动即退出|浏览器启动失败/);
-        assert.match(error.message, /code=/);
-        return true;
-      },
+      () => cdp.openPage({ endpoint: hangNew.endpoint, port: hangNew.port }, 'http://example.test/', { timeoutMs: 1000, httpTimeoutMs: 300 }),
+      (error) => /CDP_HTTP_TIMEOUT/.test(error.message),
     );
+    assert.ok(Date.now() - started < 2500);
   } finally {
-    if (savedEdge === undefined) delete process.env.MY_UI_EDGE;
-    else process.env.MY_UI_EDGE = savedEdge;
+    await hangNew.close();
   }
-  const elapsed = Date.now() - started;
-  assert.ok(elapsed < 12000, `启动即退出应当快速失败，实际 ${elapsed}ms（不应等满 15s 超时）`);
-  assert.deepEqual(await profileDirs(), before);
-});
 
-/* ---------------- 以下需要真浏览器 ---------------- */
-
-test('请求超时：报 CDP_TIMEOUT，pending 归零，页面还能继续用', async (t) => {
-  const executable = await skipNoBrowser(t);
-  if (!executable) return;
-  const { launchBrowser, openPage } = await import('../scripts/cdp.mjs');
-  const browser = await launchBrowser({ timeoutMs: 20000 });
+  const hangClose = await fakeCdp({ close: 'hang' });
+  const closeStarted = Date.now();
   try {
-    const page = await openPage(browser, baseUrl, { timeoutMs: 15000 });
-    assert.equal(page.pendingCount(), 0);
-    const started = Date.now();
-    await assert.rejects(
-      () => page.evaluate('new Promise((r) => setTimeout(() => r(1), 3000))', { timeoutMs: 300 }),
-      /CDP_TIMEOUT/,
-    );
-    const elapsed = Date.now() - started;
-    assert.ok(elapsed < 2500, `超时要按自己的时限报，实际 ${elapsed}ms`);
-    assert.equal(page.pendingCount(), 0, '超时后 pending 必须清空');
-    // 页面还活着：再求值一次要成功
-    assert.equal(await page.evaluate('1 + 1'), 2);
-    await page.close();
-    // 关页后 pending 也必须是 0，且再求值要明确失败而不是挂住
-    await assert.rejects(() => page.evaluate('1'), /CDP_CLOSED/);
+    await cdp.__test.closeTarget({ endpoint: hangClose.endpoint, port: hangClose.port }, 'target-1');
   } finally {
-    const closed = await browser.close();
-    assert.equal(closed.profileRemoved, true, `profile 应被删掉：${closed.notes.join('；')}`);
+    await hangClose.close();
   }
-});
-
-test('页面被外部关闭：未完成的请求全部被拒绝，不会永远挂着', async (t) => {
-  const executable = await skipNoBrowser(t);
-  if (!executable) return;
-  const { launchBrowser, openPage } = await import('../scripts/cdp.mjs');
-  const browser = await launchBrowser({ timeoutMs: 20000 });
-  try {
-    const page = await openPage(browser, baseUrl, { timeoutMs: 15000 });
-    const pending = page.evaluate('new Promise((r) => setTimeout(() => r(1), 5000))', { timeoutMs: 15000 });
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    // 直接让浏览器把这个页签关掉
-    const targets = await fetch(`http://127.0.0.1:${browser.port}/json/list`).then((r) => r.json());
-    const self = targets.find((item) => item.type === 'page' && item.url.startsWith(baseUrl));
-    assert.ok(self, '要能找到自己这个页签');
-    await fetch(`http://127.0.0.1:${browser.port}/json/close/${self.id}`);
-    await assert.rejects(() => pending, /CDP_CLOSED|CDP_WS_ERROR|CDP 错误|Target closed/i);
-    assert.equal(page.pendingCount(), 0, '连接关闭后 pending 必须清空');
-  } finally {
-    await browser.close();
-  }
-});
-
-test('导航失败：报 CDP_NAV_FAILED 或超时，并清理这一页（浏览器仍可用）', async (t) => {
-  const executable = await skipNoBrowser(t);
-  if (!executable) return;
-  const { launchBrowser, openPage } = await import('../scripts/cdp.mjs');
-  const browser = await launchBrowser({ timeoutMs: 20000 });
-  try {
-    // 只数真正的页面：/json/list 里还有 devtools / service_worker 之类，数量会自己抖
-    const pagesOf = async () => (await fetch(`http://127.0.0.1:${browser.port}/json/list`).then((r) => r.json()))
-      .filter((item) => item.type === 'page');
-    const before = (await pagesOf()).length;
-    await assert.rejects(
-      () => openPage(browser, 'http://127.0.0.1:1/', { timeoutMs: 4000 }),
-      /CDP_NAV_FAILED|CDP_NAV_TIMEOUT/,
-    );
-    // 失败的那一页要被关掉：页签数量不该涨
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const after = (await pagesOf()).length;
-    assert.equal(after, before, `失败的页签应当被清理干净，before=${before} after=${after}`);
-    // 浏览器还能正常开新页
-    const page = await openPage(browser, baseUrl, { timeoutMs: 15000 });
-    assert.equal(await page.evaluate('document.querySelector("#t").textContent'), '就绪');
-    await page.close();
-  } finally {
-    await browser.close();
-  }
-});
-
-test('反复开关页 8 次：每次都成功，pending 始终 0，浏览器不退化', async (t) => {
-  const executable = await skipNoBrowser(t);
-  if (!executable) return;
-  const { launchBrowser, openPage } = await import('../scripts/cdp.mjs');
-  const browser = await launchBrowser({ timeoutMs: 20000 });
-  try {
-    for (let index = 0; index < 8; index += 1) {
-      const page = await openPage(browser, baseUrl, { timeoutMs: 15000 });
-      try {
-        assert.equal(await page.evaluate('document.querySelector("#t").textContent'), '就绪');
-        assert.equal(page.pendingCount(), 0);
-      } finally {
-        await page.close();
-      }
-    }
-    // 页签不会越攒越多
-    const targets = await fetch(`http://127.0.0.1:${browser.port}/json/list`).then((r) => r.json());
-    const pages = targets.filter((item) => item.type === 'page');
-    assert.ok(pages.length <= 2, `关掉的页签应当消失，残留 ${pages.length} 个：${pages.map((p) => p.url).join('、')}`);
-  } finally {
-    const closed = await browser.close();
-    assert.equal(closed.profileRemoved, true, closed.notes.join('；'));
-    // close 幂等：再调一次不抛、也不重复删
-    const again = await browser.close();
-    assert.equal(again.profileRemoved, true);
-  }
+  assert.ok(Date.now() - closeStarted < 4500, '关页必须有界（3s 超时）');
 });

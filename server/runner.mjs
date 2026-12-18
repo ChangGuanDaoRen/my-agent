@@ -5,14 +5,21 @@
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
-  ROOT, CODE_ROOT, memberDir, loadMember, saveMember, now, appendTranscript, suggestTitle,
+  ROOT, CODE_ROOT, memberDir, loadMember, saveMember, now, appendTranscript,
 } from './store.mjs';
 import { running, children } from './runtime.mjs';
 import { poke } from './events.mjs';
-import { createNarrator, takeNarration } from './narrate.mjs';
+import { createNarrator, takeNarration, narrationEnabled } from './narrate.mjs';
 import { safeChildEnv } from '../kernel/child-env.mjs';
 import { permissionLevelOf } from '../kernel/permissions.mjs';
 import { callElevatedTurn, stopElevatedTurn, readElevationDiscovery } from './elevation.mjs';
+import { envelopeFor, startTurnEvents, persistTurnEvents } from './turn-events.mjs';
+import { createTurnJournal } from './turn-journal.mjs';
+import { applyProvisionalTitle, scheduleAutoTitle } from './session-title.mjs';
+import { historyCounts } from '../kernel/session.mjs';
+
+// 本轮用户消息在 kernel 原文里的稳定 id（m-<序号>），给 transcript 记录用；不落盘到 session。
+const turnUserMessageId = new WeakMap();
 
 const IDLE_MS = 30 * 60 * 1000; // 常驻进程空闲多久回收（不丢活：会话状态在盘上）
 // 单轮不再设时长上限（2026-12-13 用户令「不要加限制」）：原来 4 小时，跑久了会被硬砍。
@@ -45,13 +52,16 @@ function errorOf(stderr, fallback) {
 
 function collectSteps(events) {
   const steps = [];
-  let thinking = '';
+  let thinkingSummary = '';
   for (const event of events) {
-    if (event.type === 'thinking' && typeof event.text === 'string') { thinking += event.text; continue; }
+    // 面向用户的思考摘要只用提供方明确给出的 thinking_summary（reasoning_summary）；
+    // 原始 reasoning_content 是内部推理，不写进 transcript、不当解释文本展示。
+    if (event.type === 'thinking_summary' && typeof event.text === 'string') { thinkingSummary += event.text; continue; }
+    if (event.type === 'thinking') continue;
     if (event.type === 'tool_call') steps.push({ kind: 'call', callId: event.callId, tool: event.tool, input: event.input, at: event.at ?? null });
     else if (event.type === 'tool_result') steps.push({ kind: 'result', callId: event.callId, status: event.status, result: String(event.result ?? ''), ms: event.ms ?? null, bytes: event.bytes ?? null, at: event.at ?? null });
   }
-  if (thinking.trim()) steps.unshift({ kind: 'thinking', text: thinking });
+  if (thinkingSummary.trim()) steps.unshift({ kind: 'thinking', text: thinkingSummary, source: 'summary' });
   return steps;
 }
 
@@ -113,6 +123,11 @@ function saveTurnState(member, session) {
     const target = (fresh.sessions ?? []).find((item) => item.id === session.id);
     if (target) {
       target.title = session.title;
+      // 标题元数据（titleSource/titleStatus/titleLocked/titleGeneratedAt 等）一起写回，
+      // 否则规则占位标题改了、状态却还是上一份 member.json 里的旧值。
+      for (const key of ['titleSource', 'titleStatus', 'titleLocked', 'titleGeneratedAt', 'titleAttempts', 'titleError', 'titleModel', 'titleUsage', 'titleDurationMs']) {
+        if (session[key] !== undefined) target[key] = session[key];
+      }
       target.updatedAt = session.updatedAt;
       target.unread = true;
     }
@@ -140,6 +155,12 @@ function beginTurn(member, session, text, attachments, submissionId = '') {
   // 客户端提交 id：恢复时据此精确认出「这一条就是我那次提交」，不再靠正文相同 + 时间窗口。
   // 旧客户端不传，记录里就没有这个字段，旧记录照常可读。
   if (submissionId) entry.submissionId = String(submissionId);
+  // 内核原文里这条用户消息的稳定 id（截断/编辑时用来对齐 transcript 视图）。
+  try {
+    const before = historyCounts(memberDir(member.id), session.id);
+    entry.messageId = `m-${before + 1}`;
+    turnUserMessageId.set(session, entry.messageId);
+  } catch { /* 计数失败不影响发送 */ }
   appendTranscript(member.id, session.id, entry);
   saveTurnState(member, session);
   poke('state', { memberId: member.id, sessionId: session.id });
@@ -148,6 +169,12 @@ function beginTurn(member, session, text, attachments, submissionId = '') {
 function finishTurn(member, session, text, answer, error, steps, emit, ok, attachments, meta = {}) {
   const friendly = friendlyError(error);
   const assistantEntry = { role: 'assistant', text: answer, error: friendly, steps };
+  try {
+    const after = historyCounts(memberDir(member.id), session.id);
+    if (after > 0) assistantEntry.messageId = `m-${after}`;
+    const userMid = turnUserMessageId.get(session);
+    if (userMid) assistantEntry.fromMessageId = userMid;
+  } catch { /* 计数失败不影响收尾 */ }
   if (error && friendly !== String(error)) assistantEntry.rawError = String(error);
   // 用量与耗时落盘：面板会话记录里能查「这次花了多少、慢在哪」。
   if (meta.usage) assistantEntry.usage = meta.usage;
@@ -157,16 +184,24 @@ function finishTurn(member, session, text, answer, error, steps, emit, ok, attac
   if (Number.isFinite(meta.bootMs)) assistantEntry.bootMs = meta.bootMs;
   if (Number.isFinite(meta.firstTokenMs)) assistantEntry.firstTokenMs = meta.firstTokenMs;
   if (Number.isFinite(meta.mcpMs)) assistantEntry.mcpMs = meta.mcpMs;
+  // 模型与窗口随记录落盘：模型切换后，旧轮的上下文占用仍按当时的模型窗口算，不引用新模型。
+  if (meta.model) assistantEntry.model = meta.model;
+  if (meta.provider) assistantEntry.provider = meta.provider;
+  if (Number.isFinite(meta.contextWindow)) assistantEntry.contextWindow = meta.contextWindow;
+  if (meta.context && typeof meta.context === 'object') assistantEntry.context = meta.context;
   // 旁白的花费与最后一句一起落盘：刷新后还能看到那句话，花费单列不并进会话累计。
   const narration = takeNarration(member, session);
   if (narration?.usage && Number(narration.usage.total_tokens) > 0) assistantEntry.narrationUsage = narration.usage;
   if (narration?.text) assistantEntry.narration = narration.text;
   appendTranscript(member.id, session.id, assistantEntry);
-  if (session.title === '新会话' && (text.trim() || (attachments ?? []).length)) session.title = suggestTitle(text || (attachments?.[0]?.name ?? '附件'));
+  // 首轮有效交互：先落一个规则占位标题（即时可见），模型命名在 done 之后异步做，失败不影响回答。
+  applyProvisionalTitle(session, text, attachments);
   saveTurnState(member, session);
-  emit({ type: 'done', ok, answer, error: friendly, rawError: error && friendly !== String(error) ? String(error) : undefined, usage: meta.usage, usageTotal: meta.usageTotal, durationMs: meta.durationMs, firstTokenMs: meta.firstTokenMs, narrationUsage: narration?.usage });
+  emit({ type: 'done', ok, answer, error: friendly, rawError: error && friendly !== String(error) ? String(error) : undefined, usage: meta.usage, usageTotal: meta.usageTotal, durationMs: meta.durationMs, firstTokenMs: meta.firstTokenMs, model: meta.model ?? null, provider: meta.provider ?? null, contextWindow: meta.contextWindow ?? null, context: meta.context ?? null, narrationUsage: narration?.usage });
   // 一轮结束：广播 state，别的页面据此刷新会话列表与状态。
   poke('state', { memberId: member.id, sessionId: session.id });
+  // 自动命名：异步、不 await；成功替换规则标题，失败只记在会话元数据上。
+  if (ok) scheduleAutoTitle({ member, sessionId: session.id, userText: text, answer, attachments });
   return { ok, answer, error: friendly };
 }
 
@@ -290,6 +325,10 @@ function elevatedMeta(finalEvent) {
     bootMs: undefined,
     firstTokenMs: finalEvent.firstTokenMs,
     mcpMs: finalEvent.mcpMs,
+    model: finalEvent.model ?? null,
+    provider: finalEvent.provider ?? null,
+    contextWindow: Number.isFinite(finalEvent.contextWindow) ? finalEvent.contextWindow : null,
+    context: finalEvent.context && typeof finalEvent.context === 'object' ? finalEvent.context : null,
   } : {};
 }
 
@@ -329,7 +368,7 @@ async function streamTurnElevated(member, session, text, onEvent, emit, attachme
   return finishTurn(member, session, text, answer, finalError, collectSteps(events), emit, ok, attachments, elevatedMeta(finalEvent));
 }
 
-async function runTurnElevated(member, session, text, attachments, mode, researchStage, submissionId) {
+async function runTurnElevated(member, session, text, attachments, mode, researchStage, submissionId, lifecycle = null) {
   const key = `${member.id}/${session.id}`;
   const events = [];
   let lastText = '';
@@ -346,7 +385,8 @@ async function runTurnElevated(member, session, text, attachments, mode, researc
       onEvent: (event) => {
         if (event.type === 'text' && typeof event.text === 'string') lastText = event.text;
         else events.push(event);
-        poke('turn', { memberId: member.id, sessionId: session.id, event });
+        if (lifecycle?.publish) lifecycle.publish(event);
+        else poke('turn', { memberId: member.id, sessionId: session.id, event });
       },
     });
   } catch (err) {
@@ -358,7 +398,9 @@ async function runTurnElevated(member, session, text, attachments, mode, researc
   const ok = !error && Boolean(finalEvent) && finalEvent.reason?.kind !== 'error' && finalEvent.reason?.kind !== 'stopped';
   const answer = (finalEvent?.text || lastText || '').trim();
   const finalError = error ?? (ok ? null : (finalEvent?.error ?? (finalEvent ? '失败' : '提升进程没有交回 final')));
-  return finishTurn(member, session, text, answer, finalError, collectSteps(events), () => {}, ok, attachments, elevatedMeta(finalEvent));
+  const result = finishTurn(member, session, text, answer, finalError, collectSteps(events), () => {}, ok, attachments, elevatedMeta(finalEvent));
+  lifecycle?.complete?.(result, finalEvent?.turnUsage ?? finalEvent?.usage ?? null);
+  return result;
 }
 
 /* ---------------- 一次性进程（回退） ---------------- */
@@ -395,8 +437,24 @@ export function runTurn(member, session, text, options = {}) {
   if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
   running.add(key);
   beginTurn(member, session, text, attachments, submissionId);
+  const dir = memberDir(member.id);
+  const turnId = startTurnEvents({ memberId: member.id, memberDir: dir, sessionId: session.id });
+  const journal = createTurnJournal({ memberDir: dir, memberId: member.id, sessionId: session.id, turnId, submissionState: 'accepted' });
+  const persist = () => { try { persistTurnEvents({ memberId: member.id, memberDir: dir, sessionId: session.id }); } catch { /* ignore */ } };
+  const complete = (result, usage = null) => {
+    const errorText = String(result?.error ?? '');
+    const status = errorText === '已停止' ? 'cancelled' : (result?.ok ? 'completed' : 'failed');
+    try { journal.finish({ status, usage, error: errorText }); } catch { /* ignore */ }
+    persist();
+  };
+  const publish = (event) => {
+    const envelope = envelopeFor({ memberId: member.id, memberDir: dir, sessionId: session.id, event });
+    try { journal.observe(envelope); } catch { /* ignore */ }
+    poke('turn', { memberId: member.id, sessionId: session.id, event: envelope });
+    return envelope;
+  };
   if (permissionLevelOf(member) === 'admin') {
-    return runTurnElevated(member, session, text, attachments, mode, researchStage, submissionId);
+    return runTurnElevated(member, session, text, attachments, mode, researchStage, submissionId, { publish, complete });
   }
 
   let child;
@@ -409,20 +467,24 @@ export function runTurn(member, session, text, options = {}) {
     appendTranscript(member.id, session.id, { role: 'assistant', text: '', error: friendlyError(String(error?.message ?? error)) });
     saveTurnState(member, session);
     poke('state', { memberId: member.id, sessionId: session.id });
-    return { ok: false, answer: '', error: friendlyError(String(error?.message ?? error)) };
+    const result = { ok: false, answer: '', error: friendlyError(String(error?.message ?? error)) };
+    complete(result);
+    return result;
   }
   let buffered = '';
   let stderr = '';
   let finalText = '';
   let lastText = '';
+  let finalUsage = null;
   const consume = (line) => {
     if (!line.trim()) return;
     try {
       const event = JSON.parse(line);
       if (event.type === 'text' && typeof event.text === 'string') lastText = event.text;
       if (event.type === 'final' && typeof event.text === 'string') finalText = event.text;
-      // 非流式路径也要广播 turn，否则旁观页面看不到这一轮在干什么。
-      poke('turn', { memberId: member.id, sessionId: session.id, event });
+      if (event.type === 'final') finalUsage = event.turnUsage ?? event.usage ?? null;
+      // 非流式路径也要广播 turn（带版本化信封与 seq），否则旁观页面看不到这一轮在干什么。
+      publish(event);
     } catch {
       // 非 JSON 行是内核的意外输出，不拼进回答。
     }
@@ -446,10 +508,21 @@ export function runTurn(member, session, text, options = {}) {
       clearTimeout(timer);
       running.delete(key);
       children.delete(key);
-      appendTranscript(member.id, session.id, { role: 'assistant', text: answer, error });
-      if (session.title === '新会话' && (text.trim() || (attachments ?? []).length)) session.title = suggestTitle(text || (attachments?.[0]?.name ?? '附件'));
+      appendTranscript(member.id, session.id, (() => {
+        const entry = { role: 'assistant', text: answer, error };
+        try {
+          const after = historyCounts(memberDir(member.id), session.id);
+          if (after > 0) entry.messageId = `m-${after}`;
+          const userMid = turnUserMessageId.get(session);
+          if (userMid) entry.fromMessageId = userMid;
+        } catch { /* 计数失败不影响收尾 */ }
+        return entry;
+      })());
+      applyProvisionalTitle(session, text, attachments);
       saveTurnState(member, session);
       poke('state', { memberId: member.id, sessionId: session.id });
+      complete({ ok, answer, error }, finalUsage);
+      if (ok) scheduleAutoTitle({ member, sessionId: session.id, userText: text, answer, attachments });
       resolve({ ok, answer, error });
     };
 
@@ -536,6 +609,10 @@ function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode 
         durationMs: finalEvent.durationMs,
         firstTokenMs: finalEvent.firstTokenMs,
         mcpMs: finalEvent.mcpMs,
+        model: finalEvent.model ?? member.model?.model ?? null,
+        provider: finalEvent.provider ?? member.model?.provider ?? null,
+        contextWindow: Number.isFinite(finalEvent.contextWindow) ? finalEvent.contextWindow : null,
+        context: finalEvent.context ?? null,
       } : {}));
     });
   });
@@ -554,15 +631,27 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
   if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
   running.add(key);
   beginTurn(member, session, text, attachments, submissionId);
+  const dir = memberDir(member.id);
+  // 新一轮：分配 turnId、开 Turn Journal、建本会话的事件 seq 缓冲。
+  const turnId = startTurnEvents({ memberId: member.id, memberDir: dir, sessionId: session.id });
+  const journal = createTurnJournal({ memberDir: dir, memberId: member.id, sessionId: session.id, turnId, submissionState: 'accepted' });
 
   const emit = (event) => {
-    try { onEvent?.(event); } catch {}
+    const envelope = envelopeFor({ memberId: member.id, memberDir: dir, sessionId: session.id, event });
+    try { journal.observe(envelope); } catch { /* 日志失败不影响主流程 */ }
+    try { onEvent?.(envelope); } catch {}
     // 旁白跟着内核事件走：每次「思考之后调用的那个工具」（tool_call）触发一次。
-    try { narrator?.observe(event); } catch {}
+    try { narrator?.observe(envelope); } catch {}
     // 同一条事件也推给全局总线：页面刷新后能重新接上正在跑的轮次。
-    poke('turn', { memberId: member.id, sessionId: session.id, event });
+    poke('turn', { memberId: member.id, sessionId: session.id, event: envelope });
+    if (envelope.type === 'done') {
+      const errorText = String(envelope.error ?? '');
+      const status = errorText === '已停止' ? 'cancelled' : (envelope.ok ? 'completed' : 'failed');
+      try { journal.finish({ status, usage: envelope.usageTotal ?? envelope.usage ?? null, error: errorText }); } catch { /* ignore */ }
+      try { persistTurnEvents({ memberId: member.id, memberDir: dir, sessionId: session.id }); } catch { /* ignore */ }
+    }
   };
-  const narrator = member.narration === true ? createNarrator({ member, session, text, emit }) : { observe() {} };
+  const narrator = narrationEnabled(member) ? createNarrator({ member, session, text, emit }) : { observe() {} };
   if (permissionLevelOf(member) === 'admin') {
     return streamTurnElevated(member, session, text, onEvent, emit, attachments, mode, researchStage, submissionId);
   }
@@ -629,6 +718,10 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
           bootMs: host.readyMs,
           firstTokenMs: finalEvent?.firstTokenMs,
           mcpMs: finalEvent?.mcpMs,
+          model: finalEvent?.model ?? member.model?.model ?? null,
+          provider: finalEvent?.provider ?? member.model?.provider ?? null,
+          contextWindow: Number.isFinite(finalEvent?.contextWindow) ? finalEvent.contextWindow : null,
+          context: finalEvent?.context ?? null,
         }));
       },
     };

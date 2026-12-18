@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import { remoteIsLoopback, tokenFrom, tokenMatches, sameOrigin } from '../server/auth.mjs';
 import { redactMcpCatalog } from '../server/api.mjs';
 
-test('令牌：四种来源都认，长度不同不崩、不泄露', () => {
+test('令牌：三种来源都认，长度不同不崩、不泄露；URL query token 不再接受', () => {
   const url = new URL('http://127.0.0.1:8790/api/state?token=from-query');
   assert.equal(tokenFrom({ headers: { authorization: 'Bearer abc' } }, url), 'abc');
   assert.equal(tokenFrom({ headers: { 'x-my-agent-token': 'hdr' } }, url), 'hdr');
   assert.equal(tokenFrom({ headers: { cookie: 'a=1; my-agent-token=cookie%20v; b=2' } }, url), 'cookie v');
-  assert.equal(tokenFrom({ headers: {} }, url), 'from-query');
+  assert.equal(tokenFrom({ headers: {} }, url), '', '?token= 会被浏览器历史/Referer/日志泄露，不再认');
   assert.equal(tokenFrom({ headers: {} }, new URL('http://x/api/state')), '');
 });
 

@@ -8,8 +8,12 @@ export function remoteIsLoopback(address) {
   return value === '127.0.0.1' || value === '::1' || value === '::ffff:127.0.0.1';
 }
 
-/** 取令牌：Authorization: Bearer、X-My-Agent-Token、cookie、?token=（EventSource 用）。 */
-export function tokenFrom(req, url) {
+/**
+ * 取令牌：Authorization: Bearer、X-My-Agent-Token、cookie。
+ * 不再支持 ?token=：凭据进 URL 会留在浏览器历史、Referer 与代理日志里。
+ * EventSource 在登录页种过 cookie 后会把 cookie 一起带上，不需要 URL 令牌。
+ */
+export function tokenFrom(req) {
   const auth = String(req.headers.authorization ?? '');
   if (auth.toLowerCase().startsWith('bearer ')) return auth.slice(7).trim();
   const header = req.headers['x-my-agent-token'];
@@ -17,7 +21,7 @@ export function tokenFrom(req, url) {
   const cookie = String(req.headers.cookie ?? '');
   const match = /(?:^|;\s*)my-agent-token=([^;]+)/.exec(cookie);
   if (match) return decodeURIComponent(match[1]);
-  return url?.searchParams?.get('token') ?? '';
+  return '';
 }
 
 /** 定长比较，别让响应时间泄露「前缀对了多少」。 */

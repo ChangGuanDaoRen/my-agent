@@ -110,138 +110,160 @@
     0 1px 2px rgba(31, 30, 27, 0.06);
 }
 
-/* 四、实时区从头部搬出来，挂在 header 下方（2026-12-13 委员长要求）：
-   头部只留「名字 / 会话标题 + ☰ + 设置」，右上角不再有状态点；
-   下面这条 .live 常驻，从上到下是：工具流水（滚动）→ 思考（可展开）→ 两行状态。
-   两行＝状态（在干什么、本轮已用多久）、动作（正在跑/刚跑完的工具）。
-   用量只在输入卡下方 .cusage 一处（2026-12-13 去重）。
-   全部由已有事件驱动，不额外发请求；读数存在 liveState 里，重画头部不会丢。 */
+/* 四、顶部不再有常驻实时区（2026-12-17 第三轮 P1-4）：
+   头部只留「名字 / 会话标题 + ☰ + 设置」；状态与用量收进输入卡下方的 .cusage（可展开详情）；
+   工具调用与思考都在对应的 Assistant 消息内部实时显示。 */
 #head { flex-wrap: nowrap; }
-.live {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 28px 8px 20px;
-  border-bottom: var(--hairline) solid var(--hair);
-  background: var(--panel);
-  color: var(--ink-3);
-  font-size: 12px;
-  line-height: 17px;
-  font-variant-numeric: tabular-nums;
-}
-/* 实时区现在常驻（旁白三行固定视口），不再需要 :empty / .off 两条隐身规则。 */
 
-/* 工具流水：最多露三行，多了自己滚；只在运行时出现，空闲时不留白条 */
-.live-tools { display: none; max-height: 51px; overflow-y: auto; scrollbar-gutter: stable; }
-.live-tools.on { display: block; }
-.live-tools .trow {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  height: 17px;
-  color: var(--ink-3);
-}
-.live-tools .dot { flex: none; width: 5px; height: 5px; border-radius: 50%; background: var(--ink-4); }
-.live-tools .name { flex: none; color: var(--ink-2); }
-.live-tools .arg {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: "SimSun", "宋体", serif;
-  font-size: 12px;
-  color: var(--ink-3);
-}
-.live-tools .tag {
-  flex: none;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: var(--chip-on);
-  color: var(--ink-2);
-  font-size: 10.5px;
-  line-height: 15px;
-}
-.live-tools .tag.bad { background: #fdeaea; color: #b42318; }
-
-/* 两行：状态 / 动作 → 2026-12-13 取消：旁白（说人话）替代了状态行，
-   只留「提示行」装异常与阶段性信息。 */
-.live-note { display: none; }
-.live-note.on { display: block; }
-.live-note.bad { color: #b3341f; }
-
-/* 旁白：三行固定视口，常驻（2026-12-13 委员长指正）。
-   pi 的说话插件就是顶上一条固定三行白条：文字写进去往下走，窗口高度不变，
-   所以版式不随「有话说/没话说」上下跳。我们照这个做：高度写死 3 行，溢出自己裁，
-   新句子入场时滚到最底（JS 里做，见 paintLivePanel）。 */
-.live-say {
-  /* 与正文同一字号（正文 17/27）：三行区随之变高，不再是小字窄条 */
-  height: calc(3 * 27px);
-  overflow-y: auto;
-  overflow-x: hidden;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  color: var(--ink-2);
-  font-size: 17px;
-  line-height: 27px;
-  scrollbar-gutter: stable;
-}
-
-/* 对话框之下那行用量：会话累计 + 缓存命中 + 上下文占用 + 本轮，照 pi 的读法写。
-   2026-12-13 委员长要求：字号加大、信息多一点、在这片区域居中。
-   居中而不是右对齐——它现在是这页唯一的基础读数，不是脚注。 */
-/* 对话框之下那行用量（2026-12-13 委员长指正）：
-   左对齐到输入卡的左端（同一个 max-width + margin auto，不留额外内边距），
-   竖直方向在卡下那块留白里居中；信息全部显示，不截断——宁可折到第二行。 */
+/* 输入卡下方用量区（2026-12-18）：默认单行关键指标（桌面端一行、垂直居中），
+   整条信息就是一个可点击/键盘操作的按钮（Enter/Space 展开），不再放「详情」文字或独立按钮；
+   宽度不够自然换行（窄屏隐藏次要指标），不横向溢出。没有数据时只显示一行「还没有用量读数」。 */
 .cusage {
   max-width: calc(var(--content) + 32px);
   margin: 0 auto;
-  padding: 0;
-  display: flex;
-  align-items: center;
-  min-height: 48px;
+  padding: 4px 0 6px;
+  display: block;
   color: var(--ink-3);
-  font-size: 14px;
-  line-height: 20px;
-  letter-spacing: 0.2px;
+  font-size: 13px;
+  line-height: 19px;
   text-align: left;
   font-variant-numeric: tabular-nums;
-  /* 固定一行（用户 2026-12-13）：不折行，真放不下时末尾省略。 */
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   user-select: text;
 }
 .cusage.on { color: var(--ink-2); }
-/* 用量行分色（2026-12-13）：不同信息不同颜色，间隔号保持弱色 */
+.cusage-toggle {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cusage-toggle:hover { color: var(--ink); }
+.cusage-toggle:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: 4px; }
+.cusage-summary { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.cusage-summary .u { white-space: nowrap; }
 .cusage .u { font-variant-numeric: tabular-nums; }
 .cusage .u-in { color: #4a6f8a; }
 .cusage .u-out { color: #2f6b46; }
-.cusage .u-reason { color: #6b4f8f; }
 .cusage .u-cache { color: #2f7b7b; }
 .cusage .u-ctx { color: #8a6224; }
 .cusage .u-ctx.warn { color: #b5731f; }
 .cusage .u-ctx.bad { color: var(--bad); }
-.cusage .u-auto { color: var(--ink-3); }
-.cusage .u-step { color: var(--ink-3); }
-.cusage .u-turn { color: var(--ink-2); }
+.cusage .u-conn { color: var(--bad); }
+.cusage .u-empty { color: var(--ink-3); }
+.cusage-detail {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: var(--hairline) solid var(--hair-2);
+  border-radius: var(--r-md);
+  background: #faf7f0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 19px;
+  white-space: normal;
+  max-height: 45vh;
+  overflow-y: auto;
+}
+.cusage-detail[hidden] { display: none; }
+.ud-group + .ud-group { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--hair); }
+.ud-title { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--ink); }
+.ud-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 2px 14px; margin: 0; }
+.ud-item { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.ud-item dt { flex: none; color: var(--ink-3); }
+.ud-item dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
+/* 上下文管理弹窗（轻量，不开新后台） */
+.ctx-modal { max-width: min(760px, 94vw); max-height: 86vh; overflow-y: auto; }
+.ctx-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.ctx-modal-close { border: 0; background: transparent; font-size: 22px; line-height: 1; color: var(--ink-3); cursor: pointer; padding: 2px 6px; border-radius: 4px; }
+.ctx-modal-close:hover { color: var(--ink); }
+.ctx-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 4px 16px; margin: 8px 0; font-size: 13px; }
+.ctx-kv { display: flex; gap: 8px; min-width: 0; }
+.ctx-kv .k { flex: none; color: var(--ink-3); }
+.ctx-kv .v { min-width: 0; overflow-wrap: anywhere; }
+.ctx-note { color: var(--ink-3); font-size: 12.5px; margin: 4px 0; }
+.ctx-warn { color: #8a6224; }
+.ctx-feedback { margin: 6px 0; padding: 6px 8px; border-radius: 6px; background: #eef4fb; color: #2c4a63; font-size: 13px; }
+.ctx-feedback.bad { background: #fbeceb; color: var(--bad); }
+.ctx-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.ctx-sub { font-weight: 600; font-size: 13px; margin: 10px 0 4px; }
+.ctx-preview { margin: 8px 0; padding: 8px 10px; border: var(--hairline) solid var(--hair-2); border-radius: var(--r-md); background: #faf7f0; }
+.ctx-range { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; }
+.ctx-range .ctx-sub { flex-basis: 100%; margin-bottom: 0; }
+.ctx-select { max-width: 100%; min-width: 0; flex: 1 1 220px; font: inherit; font-size: 12.5px; padding: 4px 6px; border-radius: 6px; border: var(--hairline) solid var(--hair-2); background: #fffdf8; color: var(--ink-2); }
+.ctx-blocks { margin-top: 8px; }
+.ctx-block { padding: 8px 10px; border: var(--hairline) solid var(--hair-2); border-radius: var(--r-md); background: #fffdf8; margin-bottom: 8px; }
+.ctx-block.restored { background: #f6f2e8; }
+.ctx-block-head { font-size: 13px; color: var(--ink); font-weight: 500; }
+.ctx-block-sub { font-size: 12px; color: var(--ink-3); margin: 2px 0; overflow-wrap: anywhere; }
+.ctx-block-summary { font-size: 12.5px; color: var(--ink-2); margin: 4px 0; overflow-wrap: anywhere; }
+.ctx-block-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.ctx-source { margin-top: 8px; font-size: 12.5px; }
+.ctx-source-pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #f6f2e8; padding: 8px; border-radius: 6px; font-size: 12px; line-height: 18px; }
+.ctx-versions { margin-top: 8px; font-size: 12.5px; }
+.ctx-version-row { padding: 2px 0; color: var(--ink-2); overflow-wrap: anywhere; }
+/* Context Timeline / 工具输出治理 / 质量检查（Stage 3） */
+.ctx-timeline, .ctx-tools { margin-top: 8px; font-size: 12.5px; }
+.ctx-timeline > summary, .ctx-tools > summary { cursor: pointer; font-weight: 600; }
+.ctx-timeline-row { padding: 4px 0; border-bottom: 1px dashed var(--hair); }
+.ctx-timeline-head { color: var(--ink-2); overflow-wrap: anywhere; }
+.ctx-tool-row { padding: 2px 0; color: var(--ink-2); overflow-wrap: anywhere; }
+.ctx-quality { margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: #eef4fb; }
+.ctx-quality.bad { background: #fbeceb; }
+
+/* 思考折叠时只露三行预览（P1-6）；展开后看全文，不重复显示。 */
+.think > summary { display: block; }
+.think-head { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--ink-3); }
+.think-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 0 0 0 18px;
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 21px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.think[open] .think-preview { display: none; }
+.think .think-body { display: none; }
+.think[open] .think-body { display: block; }
+
+/* 旁白可选（默认关闭）：有旁白事件时显示在当前消息内，不占顶部区域。 */
+.live-narrate { color: var(--ink-2); font-size: 14px; line-height: 22px; margin-bottom: 4px; }
+
+/* 流式工具行的状态标签（准备参数 / 执行中） */
+.step .tag.live { background: #eef4fb; color: #3c5d7d; }
 
 /* 二、还有几个按钮没框：菜单键与消息下面的「复制/重跑」。
    和 2026-12-12 那段同一套做法——补 0.5px 内阴影当描边，不占布局。 */
 .menu-btn, .a-copy { box-shadow: inset 0 0 0 0.5px var(--hair-2); }
 .menu-btn:hover, .a-copy:hover { box-shadow: inset 0 0 0 0.5px var(--hair-3); }
+.u-actions { display: flex; gap: 6px; align-items: center; }
 
 /* 过程区：工具多了只在这里滚，不把正文顶走；思考在它最后（见 stepsBlock）。 */
 .steps { max-height: 240px; overflow-y: auto; scrollbar-gutter: stable; }
 
 @media (max-width: 760px) {
-  .live { padding: 6px 16px 8px 14px; font-size: 11.5px; line-height: 16px; }
-  /* 手机上一屏太金贵：工具流水收起来，旁白与提示保留 */
-  .live-tools { display: none !important; }
-  .cusage { min-height: 40px; font-size: 12.5px; line-height: 18px; }
+  .cusage { font-size: 12.5px; line-height: 18px; }
   .steps { max-height: 168px; }
+  .cusage-toggle { font-size: 12.5px; }
+  .ud-grid { grid-template-columns: 1fr; }
+  .ctx-summary { grid-template-columns: 1fr; }
+  .ctx-select { flex: 1 1 100%; }
+}
+/* 很窄的屏幕：次要指标（首字/工具步数）先让位，主要指标自然换行，不横向溢出。 */
+@media (max-width: 480px) {
+  .cusage .u-ttft, .cusage .u-tool { display: none; }
+  .cusage-summary { gap: 2px 8px; }
 }
 
 /* ===================================================================
@@ -257,5 +279,12 @@
   margin: 2px 0 14px;
   color: var(--ink-3);
   font-size: 12px;
+  font-style: italic;
+}
+/* 轮次结束但没有正文/工具/错误时的状态说明（不生成空 .a-body，也不画省略号） */
+.a-note {
+  margin: 2px 0 6px;
+  color: var(--ink-3);
+  font-size: 12.5px;
   font-style: italic;
 }

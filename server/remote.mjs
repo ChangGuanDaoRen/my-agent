@@ -40,10 +40,30 @@ function cookieValue(req) {
   return '';
 }
 
+/**
+ * 客户端 IP（用于登录失败锁定）：
+ * 可信代理链只有本机 loopback（远程入口只监听 127.0.0.1，Cloudflare 隧道进程从本机连进来）。
+ * 只信任 Cloudflare 边缘写入的 cf-connecting-ip；不看 X-Forwarded-For——任意客户端都能伪造它。
+ * 对端不是 loopback 或头值不像 IP 时，退回 socket 地址。
+ */
 function clientIp(req) {
-  const fwd = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress ?? '-';
+  const peer = String(req.socket?.remoteAddress ?? '');
+  const loopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+  const cf = req.headers['cf-connecting-ip'];
+  if (loopback && typeof cf === 'string' && /^[0-9a-fA-F:.]{3,64}$/.test(cf.trim())) return cf.trim();
+  return peer || '-';
+}
+
+/** 写操作的同源检查：浏览器带 Origin 时必须与 Host 一致；curl/无 Origin 放行。 */
+function sameOriginRequest(req) {
+  const origin = req.headers.origin;
+  if (typeof origin !== 'string' || origin === '') return true;
+  if (origin === 'null') return false;
+  try {
+    return new URL(origin).host === String(req.headers.host ?? '');
+  } catch {
+    return false;
+  }
 }
 
 function readBody(req, res, cb) {
@@ -199,12 +219,8 @@ export function createRemoteGate({
     const method = req.method || 'GET';
 
     if (method === 'GET' && pathname === '/healthz') {
-      return sendJson(res, 200, {
-        ok: true,
-        pid: process.pid,
-        target: `${targetHost}:${targetPort}`,
-        uptimeMs: Math.round(process.uptime() * 1000),
-      });
+      // 只暴露最少健康状态：不泄露 PID、内部目标端口或运行时长。
+      return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'GET' && pathname === '/login') {
@@ -216,7 +232,26 @@ export function createRemoteGate({
       return res.end(loginHtml);
     }
 
+    if (method === 'POST' && (pathname === '/logout' || pathname === '/session/revoke' || pathname === '/sessions/revoke-all')) {
+      if (!sameOriginRequest(req)) return sendJson(res, 403, { error: '跨站请求被拒' });
+      const check = gateAuth.checkCookie(cookieValue(req));
+      if (pathname === '/sessions/revoke-all') {
+        // 全部会话撤销必须有有效会话（未登录不许触发）。
+        if (!check.ok) return sendJson(res, 401, { error: '需要先登录' });
+        const revoked = gateAuth.revokeAllSessions();
+        return sendJson(res, 200, { ok: true, revoked }, {
+          'Set-Cookie': `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+        });
+      }
+      // 主动退出 / 当前会话撤销：有有效会话就撤销它；没有也清掉浏览器里的 cookie（幂等）。
+      if (check.ok && check.sid) gateAuth.revokeSession(check.sid);
+      return sendJson(res, 200, { ok: true }, {
+        'Set-Cookie': `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+      });
+    }
+
     if (method === 'POST' && pathname === '/login') {
+      if (!sameOriginRequest(req)) return sendJson(res, 403, { error: '跨站请求被拒' });
       const lock = gateAuth.isLocked(ip);
       if (lock.locked) {
         return sendJson(res, 429, { error: '尝试过多，稍后再试', retryAfterMs: lock.retryAfterMs }, {

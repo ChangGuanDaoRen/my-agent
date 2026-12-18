@@ -5,6 +5,8 @@
 //   turn  —— 某轮的内核事件（status/text/tool_call/tool_result/done），带 memberId 与 sessionId。
 //            发送方自己有 POST 流，靠这个让「旁观者」和「刷新后的页面」也能实时看到。
 import { EventEmitter } from 'node:events';
+import { memberDir } from './store.mjs';
+import { replayTurnEvents, replayActiveTurn } from './turn-events.mjs';
 
 export const bus = new EventEmitter();
 bus.setMaxListeners(200);
@@ -38,9 +40,14 @@ export function poke(type, data = {}) {
   } catch { /* 单个监听器抛错不影响别的 */ }
 }
 
-/** GET /api/events?memberId=xxx：SSE 长连接，20 秒心跳，断开自动清理。 */
+/** GET /api/events?memberId=xxx[&sessionId=sss&afterSeq=N]：SSE 长连接，20 秒心跳，断开自动清理。 */
 export function attachEvents(req, res, url) {
   const memberId = url.searchParams.get('memberId') ?? '';
+  const sessionId = url.searchParams.get('sessionId') ?? '';
+  const rawAfter = url.searchParams.get('afterSeq');
+  const headerAfter = req.headers?.['last-event-id'];
+  const parsedAfter = Number(rawAfter ?? headerAfter ?? '');
+  const afterSeq = Number.isFinite(parsedAfter) && parsedAfter > 0 ? Math.trunc(parsedAfter) : 0;
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-store, no-transform',
@@ -49,15 +56,43 @@ export function attachEvents(req, res, url) {
   });
   res.write(': connected\n\n');
 
+  const write = (payload, id) => {
+    try {
+      // 带 seq 的 turn 事件一并写 SSE id 行：浏览器 EventSource 断线重连时会把 Last-Event-ID 带回来。
+      if (Number.isInteger(id) && id > 0) res.write(`id: ${id}\n`);
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch { /* 客户端断开 */ }
+  };
+
   const onEvent = (message) => {
-    // 指定了 memberId 就只收这个委员的；state 是全局的，永远收。
-    if (message.type === 'turn' && memberId && message.memberId !== memberId) return;
-    try { res.write(`data: ${JSON.stringify(message)}\n\n`); } catch { /* 客户端断开 */ }
+    if (message.type === 'turn') {
+      // 指定了 memberId / sessionId 就只收这个委员（会话）的；state 是全局的，永远收。
+      if (memberId && message.memberId !== memberId) return;
+      if (sessionId && message.sessionId !== sessionId) return;
+    }
+    const seq = message?.type === 'turn' ? message?.event?.seq : undefined;
+    write(message, seq);
   };
   bus.on('event', onEvent);
-  // 刚连上就把正在跑的会话的最近状态补发一次：刷新后不用等下一个事件。
-  for (const data of replayStatus(memberId)) {
-    try { res.write(`data: ${JSON.stringify({ type: 'turn', at: Date.now(), ...data })}\n\n`); } catch { /* 断开 */ }
+
+  // 回放：带 afterSeq（或 Last-Event-ID）就按 seq 续传该会话的事件；
+  // 没带 afterSeq 时只补当前还在跑的那一轮，不重放已完成轮次（避免刷新后重复渲染旧轮）。
+  if (memberId && sessionId) {
+    let missed = [];
+    try {
+      const dir = memberDir(memberId);
+      missed = afterSeq > 0
+        ? replayTurnEvents({ memberId, memberDir: dir, sessionId, afterSeq })
+        : replayActiveTurn({ memberId, sessionId });
+    } catch { missed = []; }
+    for (const event of missed) {
+      write({ type: 'turn', at: Date.now(), memberId, sessionId, event, replay: true }, event.seq);
+    }
+  } else {
+    // 旧行为：刚连上就把正在跑的会话的最近状态补发一次（刷新后不用等下一个事件）。
+    for (const data of replayStatus(memberId)) {
+      write({ type: 'turn', at: Date.now(), ...data });
+    }
   }
   const ping = setInterval(() => {
     try { res.write(': ping\n\n'); } catch { /* 断开 */ }

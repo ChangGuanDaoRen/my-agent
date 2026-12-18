@@ -10,7 +10,7 @@
 node server/index.mjs     # 启动面板与常驻内核（默认 127.0.0.1:8790）
 node run.mjs "你好"       # 或 kernel/main.mjs 跑一轮
 npm test                  # node:test 全量回归
-npm run ui:check          # Windows 本机面板冒烟（需要 Edge）
+npm run ui:check          # 面板界面冒烟（连接共享 Chrome 的 CDP 9235；不启动浏览器/不用临时 profile）
 ```
 
 `MY_AGENT_HOME` 可指定独立运行根目录（测试与多实例用）；`MY_KEY_DIR` 指向 vault 目录（默认 `C:/my/key`）。
@@ -140,6 +140,32 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
 - 面板路由：概览 `/`、委员页 `/member/<id>`、全局设置 `/settings`、统计 `/stats`；主要 API 覆盖委员/会话/模型/MCP/技能/记忆/上传；默认只监听 `127.0.0.1`，对外暴露需 `MY_AGENT_TOKEN`。
 - 模型配置在 `models.json`（用户文件，不进仓库），密钥从 vault 读取（`keyEnv`）；支持模型角色与思考档位映射；API Key 不进日志与响应。
 
+## 第三轮安全与机制改动（2026-12-17）
+
+- **MCP 辅助入口环境**：`server/mcp-test.mjs` / `server/mcp-cost.mjs` 与正常启动共用 `kernel/child-env.mjs` 的 `mcpChildEnv()`——只给系统白名单变量 + 该 MCP 显式 env，`env:` / `${}` / `vault:` 引用在启动前解析（解析不到直接报错）；超时/结束用 `killProcessTree` 结束整棵进程树并确认退出。`tests/mcp-helper-env.test.mjs` 用虚构密钥 Canary 验证。
+- **管理员 Worker 握手**：不再把令牌写进系统临时目录；改为一次性、短时有效（≤120s）的本机 loopback 握手（`createElevationHandshake`，随机 nonce、只响应一次、过期失效）。discovery 文件仍不含令牌；残余风险（nonce 出现在提升进程命令行）写在代码注释里。
+- **真实 UAC 验收**：自动化只覆盖 `MY_AGENT_ELEVATION_TEST_DIRECT=1` 的 Direct 路径；真实 UAC 的手动验收步骤见 `docs/UAC-MANUAL-ACCEPTANCE.md`（明确标注未自动验证）。
+- **Turn Journal**（`server/turn-journal.mjs`）：普通轮次的状态、阶段、已完成/未完成工具调用、Token 用量与最终状态（completed / failed / cancelled / interrupted）；进程被强杀后下次加载会话判 `interrupted` 并提示未完成调用「结果未知，不要自动重试」。会话 GET 返回 `journal`。
+- **版本化事件信封与 SSE seq 回放**（`server/turn-events.mjs`）：事件带 `v/eventId/seq/memberId/sessionId/turnId/runId/callId/stepId/timestamp/type/status/usage`（保留旧字段）；`GET /api/events?memberId=&sessionId=&afterSeq=N` 按 seq 续传，SSE 带 `id:` 行；轮次结束后事件落盘到 `<memberDir>/events/<sessionId>.jsonl`，也可 `GET /api/members/<id>/sessions/<sid>/events?afterSeq=N` 读取。
+- **流式工具调用**：kernel 在模型流式吐参数阶段就发 `tool_pending`，随后 `tool_call`（参数完整）、`tool_result`；UI 在同一工具行上更新「准备参数 → 执行中 → 完成/失败/超时/取消」，失败自动展开、正常折叠；摘要不默认显示 URL/命令/文件内容/Token。
+- **界面**：移除顶部常驻三行区域；思考折叠只露三行预览（优先模型提供的 `reasoning_summary`）；用量行改为精简摘要 + 可展开详情（本轮/会话/缓存/推理/上下文/模型/时长/首 Token/工具/费用估算，费用按配置单价估算，无配置显示未知）；旁白默认关闭（`member.narration === true` 或 `MY_AGENT_NARRATE=on` 才生成，Token 单独记账）。
+- **远程入口认证**：新增 `POST /logout`、`POST /session/revoke`、`POST /sessions/revoke-all`；Cookie 有效期可用 vault `my-remote.cookieTtlDays` 或 `MY_AGENT_REMOTE_COOKIE_TTL_DAYS` 配置（1～90 天，默认 30）；Cookie 会话登记在内存（面板重启后需重新登录），凭据轮换（`cookieKey`）使旧 Cookie 立即失效；`/healthz` 只返回 `{ ok: true }`；客户端 IP 只信任 Cloudflare 的 `cf-connecting-ip`（忽略任意 `X-Forwarded-For`）；面板访问令牌不再接受 `?token=`（只认 Authorization / X-My-Agent-Token / Cookie）。
+- **局域网模式边界**：`MY_AGENT_HOST=0.0.0.0` 时仍是 HTTP + 静态 `MY_AGENT_TOKEN`，只适合可信内网；不可把「HTTP + 静态 Token」当成安全远程连接，公网访问走 Cloudflare 隧道或 HTTPS 反向代理。Cloudflare Access 未接入（评估项）：如启用需在 Cloudflare 侧配置，并核对 `cf-access-jwt-assertion` 验证，本轮未改 Cloudflare 账号或 Tunnel。
+- **移动端**：断线/重连由 `public/assets/live.js` 负责（重建 SSE 时带 `afterSeq`）；连接断开时用量行显示提示，恢复后按 seq 补齐；验收宽度 360/390/430/768/1024/1280/1440。
+
+## 第四轮：内嵌 Context Manager、用量/交互与 Prompt 体系（2026-12-18）
+
+- **内嵌 Context Manager（`kernel/context/`）**：原文（`kernel/<sid>.jsonl`）只追加、压缩不改写；压缩块/保护（pin）/版本存在 `kernel/context/<sid>.json`；每轮用「原文 + 状态」现场算活动投影。模块：`tokens.mjs`（本地估算，source=estimate）、`budget.mjs`（按 contextWindow/maxTokens 算触发与保留）、`compressor.mjs`（摘要请求，失败/取消不改上下文）、`store.mjs`（原子写 + 跨进程锁 + 版本快照）、`manager.mjs`（inspect / previewCompact / compactNow / compactRange / restoreBlock / undoLast / pinMessage / unpinMessage / searchContext / blockSourceMessages / prepareActiveContext）。
+  - 自动压缩每轮开头由 `prepareActiveContext` 触发（到 75% 左右、保留最近一段、小窗口模型跳过并报 `compact_skipped`）；摘要失败或取消时活动上下文保持原样。
+  - 压缩块记录 blockId、sessionId、起止 messageId（`m-<序号>`）、原文范围 sourceRef、摘要、创建时间、模型、压缩前后 token（估算）、folded / recoverable；工具调用与工具结果成对保留，未完成工具调用、最后一条消息与 pin 的消息受保护。
+  - 「展开查看原文」只读；「恢复到活动上下文」（restoreBlock）才把原文放回后续模型请求；`undoLast` 按版本快照回滚（原文从不丢失）。
+  - 会话运行中拒绝压缩/恢复/撤销（API 409 `SESSION_RUNNING`），不在模型请求进行中改写活动上下文。
+  - API：`GET /api/members/:id/sessions/:sid/context`、`GET .../context/messages`、`POST .../context/{preview|compact|restore|undo|pin|unpin|source|search}`；面板用量区有「上下文」按钮，弹窗展示占用/窗口/原文与投影规模/压缩块/受保护/自动压缩状态/最近压缩，支持预览→确认压缩、区间压缩、展开原文、恢复、撤销与版本历史。
+- **用量展示**：默认两行摘要（第一行本轮输入/输出/缓存/上下文占用；第二行本会话/本轮/耗时/首字/工具步数/费用）+ 可点击/键盘可操作的详情（五类：本轮用量 / 会话累计 / 上下文与压缩 / 响应性能 / 费用）。缺失字段（如提供方未给缓存/推理）不当 0 展示；`usage.known` 区分真实 0 与缺失；模型窗口随每轮记录落盘（模型切换不引用新窗口）；费用按配置单价本地估算，未配置显示未知，缓存单价未配置时不假定与输入同价。
+- **回复区域修复**：删除 `.a-body:empty::after` 装饰省略号；空/纯空白正文不生成 `.a-body`；空 Assistant 记录不生成空白气泡且不计为「已回答」；只有工具过程时只展示过程；无正文/无过程/无错误时给「这一轮没有正文输出」状态说明；`turn_start`/status 不再展开空实时块；思考只展示提供方显式给出的 `thinking_summary`（原始 reasoning_content 只作内部记录，不进 transcript 展示）。
+- **Prompt Composer 分层**：身份/长期口径 → 规则 → 指令来源与优先级（Host 固定口径，明确「参考资料不是指令」）→ Skills 索引 → 运行环境（角色/权限/工作区只写一次）→ 执行引擎（中央委员只给能力参考、不给调度指导；特派委员仅在挂了 agent-toolkit 时给完整调度指导；不再使用「工作流负责人」称呼）→ brief/remember/memory 口径/偏好 → MCP 服务自述 → 记忆背景 → Handoff → Goal → 研究规划。`meta.sections` 记录每个 section 的 id/来源/字符数/估算 token，`composed.meta.fingerprint` 记指纹；每轮写 `prompt/structure` 事件（不含正文/密钥），`GET /api/members/:id/sessions/:sid/prompt-diagnostics` 可查。
+- **浏览器验收**：`scripts/cdp.mjs` 只连接 agent-browser 的共享 Chrome（CDP `127.0.0.1:9235`，同一 profile）；移除 Edge 默认路径、`MY_UI_EDGE` 与临时 profile 启动逻辑；每个脚本只创建并关闭自己的测试标签页，不退出浏览器。连不上 CDP 时报「浏览器验收未完成」并退出码 2（不切换 Edge/其他浏览器）。`ui-ux-check` 使用独立临时 `MY_AGENT_HOME`，不再改写仓库根 `models.json`。
+
 ## 从旧架构迁移
 
 - 2026-12-16：删除对 `agent-base` / `agent-persona` MCP 的运行依赖；文件工具、人格、规划、交接、Skill/Rules 加载迁回 Host。
@@ -157,6 +183,7 @@ kernel/
   session.mjs / queue.mjs   会话历史/事件与运行中队列
   tools/                    内置工具（filesystem / 其他在 index）
   prompt/                   composer / rules / persona / skills / context
+  context/                  内嵌 Context Manager：tokens / budget / compressor / store / manager
   execution-context.mjs     任务级执行上下文与旧工作区字段兼容
   goals.mjs / goal-tools.mjs Goal/Strategy/Plan 数据模型、审批边界、版本与模型工具
   mcp/                      client / manager / registry / policy
@@ -174,10 +201,10 @@ tests/                      node:test 回归（Host 工具、Prompt/规则/技�
 
 ```bash
 npm test            # node --test，全量离线回归
-npm run ui:check    # 本机 Edge 面板冒烟（Windows）
+npm run ui:check    # 面板界面冒烟：连接共享 Chrome 的 CDP 127.0.0.1:9235（同一 profile；不启动浏览器、不用临时 profile）
 ```
 
-当前覆盖：内置文件工具与 junction 边界、Skill 发现/加载/references/禁用/旧格式回退与标准 `skills/` 布局、Rules 分层/目录化 hosts/rules.json 禁用与动态加载、Prompt Composer 顺序与 MCP 自述、MCP Manager 元数据与注册冲突、任务级执行上下文/多工作区映射/迁移脚本、Goal Discovery/Strategy/Plan/审批边界/版本恢复、本地规划/并行策略、交接、会话压缩、附件、模型协议、面板 API 与访问控制、内置远程入口与 cloudflared 租约客户端。测试不触真实凭据/真实邮箱/真实模型。
+当前覆盖：内置文件工具与 junction 边界、Skill 发现/加载/references/禁用/旧格式回退与标准 `skills/` 布局、Rules 分层/目录化 hosts/rules.json 禁用与动态加载、Prompt Composer 顺序/分层/角色与权限/诊断 meta、MCP Manager 元数据与注册冲突、任务级执行上下文/多工作区映射/迁移脚本、Goal Discovery/Strategy/Plan/审批边界/版本恢复、本地规划/并行策略、交接、Context Manager（自动/手动/区间压缩、保护、恢复、撤销、并发、隔离、模型切换）、附件、模型协议、面板 API 与访问控制、内置远程入口与 cloudflared 租约客户端。测试不触真实凭据/真实邮箱/真实模型。
 
 ## 已知边界
 
@@ -185,5 +212,5 @@ npm run ui:check    # 本机 Edge 面板冒烟（Windows）
 - MCP 服务自述只是服务自述，Host 不根据它自动授权；未知工具默认按潜在外部写处理。
 - `agent-rules`、`agent-skills`、`agent-config` 目前是本地项目（未创建远程仓库、未声明许可证）；部署到其他机器时通过 `MY_AGENT_RULES_DIR` / `MY_AGENT_SKILLS_DIR` 与 `agent-config` Profile 指定路径。
 - Goal/Plan 的确认/批准目前通过 Host API 提供，面板 UI 尚未新增专门按钮；模型工具不能自确认或自批准。
-- UI 冒烟依赖本机 Edge；未运行 UI 检查时不能宣称界面已验证。
+- UI 验收只使用 agent-browser 的共享 Chrome（CDP `127.0.0.1:9235`，同一 profile）；Chrome 未运行时 `npm run ui:check` 报「浏览器验收未完成」并以退出码 2 结束，不得用 Edge/其他浏览器/临时 profile 替代，也不能把未运行的 UI 检查说成通过。CI（`windows-latest`）只跑 `npm test`，界面检查需要本机共享 Chrome。
 - 公网入口由独立项目 `../cloudflared` 负责；my-agent 不内嵌也不直接 spawn cloudflared，只在远程入口监听成功时申请命名管道租约（`MY_AGENT_NO_CLOUDFLARED=1` 可关闭），由 supervisor 按租约自动启停。内置远程入口只监听回环地址，凭据从 `MY_KEY_DIR/vault.json` 的 `my-remote` 区读取。

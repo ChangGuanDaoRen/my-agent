@@ -161,6 +161,8 @@ export async function* streamChat(options) {
       const message = data?.choices?.[0]?.message ?? {};
       const reasoning = message.reasoning_content ?? message.reasoning;
       if (typeof reasoning === 'string' && reasoning !== '') yield { type: 'thinking', text: reasoning };
+      const reasoningSummary = message.reasoning_summary;
+      if (typeof reasoningSummary === 'string' && reasoningSummary !== '') yield { type: 'thinking_summary', text: reasoningSummary };
       if (typeof message.content === 'string' && message.content !== '') yield { type: 'text', text: message.content };
       if (Array.isArray(message.tool_calls)) {
         for (let index = 0; index < message.tool_calls.length; index += 1) {
@@ -191,6 +193,9 @@ export async function* streamChat(options) {
       // 注意：不能叫 thinking——外层同名参数是「是否思考」的布尔值，同名会遮蔽它。
       const reasoning = delta.reasoning_content ?? delta.reasoning;
       if (typeof reasoning === 'string' && reasoning !== '') yield { type: 'thinking', text: reasoning };
+      // 模型显式提供的「用户可读的推理摘要」：优先用于界面预览，不把原始 reasoning_content 当解释文本。
+      const reasoningSummary = delta.reasoning_summary;
+      if (typeof reasoningSummary === 'string' && reasoningSummary !== '') yield { type: 'thinking_summary', text: reasoningSummary };
       if (typeof delta.content === 'string' && delta.content !== '') yield { type: 'text', text: delta.content };
       if (Array.isArray(delta.tool_calls)) {
         for (const call of delta.tool_calls) {

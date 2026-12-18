@@ -113,6 +113,7 @@ test('本地信任策略：只看本地名单，不看远程 annotations；未�
   assert.equal(isPlanAllowed({ name: 'mcp__agent-toolkit__list' }), true);
   assert.equal(isPlanAllowed({ name: 'mcp__agent-toolkit__run_inline' }), false);
   assert.equal(isPlanAllowed({ name: 'mcp__browser__doctor' }), true);
+  assert.equal(isPlanAllowed({ name: 'mcp__browser__launch' }), true, '2026-12-18：任务需要时可自主启动浏览器');
   assert.equal(isPlanAllowed({ name: 'mcp__browser__eval' }), false);
   assert.equal(RETIRED_MCP_NAMES.has('my-agent-base'), true);
   assert.equal(RETIRED_MCP_NAMES.has('persona'), true);

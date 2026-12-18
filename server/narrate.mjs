@@ -105,13 +105,13 @@ function buildPrompt({ userText, batch, prev, last }) {
 const registry = new Map();
 const keyOf = (member, session) => `${member.id}/${session.id}`;
 
-/* 旁白是 Host 自己的功能，不再由外部基础包 MCP 开关决定：
-   默认开启；用户或 Host 配置可显式关闭（member.narration === false 或 MY_AGENT_NARRATE=off）。
-   关掉时就一句话也不说，但那条三行区域照旧占位（屏幕不跳）。 */
-function narrationEnabled(member) {
+/* 旁白是 Host 自己的可选功能（2026-12-17 改默认关闭）：
+   工具调用本身已经能说明运行过程，默认不再额外调模型；用户显式开启（member.narration === true）
+   或环境变量 MY_AGENT_NARRATE=on 才生成；MY_AGENT_NARRATE=off 强制关闭。 */
+export function narrationEnabled(member) {
   if (process.env.MY_AGENT_NARRATE === 'off') return false;
-  if (member?.narration === false) return false;
-  return true;
+  if (process.env.MY_AGENT_NARRATE === 'on') return true;
+  return member?.narration === true;
 }
 
 export function createNarrator({ member, session, text, emit }) {
