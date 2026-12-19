@@ -12,11 +12,15 @@ export const ID_PREFIXES = Object.freeze({
   observation: 'obs',
   checkpoint: 'checkpoint',
   artifact: 'artifact',
+  interruption: 'interruption',
+  approval: 'approval',
+  resume: 'resume',
+  childreq: 'childreq',
   event: 'evt',
 });
 
 /** 本阶段建立的新领域对象 ID 类型（event 另属事件合同）。 */
-export const DOMAIN_OBJECT_ID_TYPES = Object.freeze(['run', 'task', 'step', 'action', 'observation', 'checkpoint', 'artifact']);
+export const DOMAIN_OBJECT_ID_TYPES = Object.freeze(['run', 'task', 'step', 'action', 'observation', 'checkpoint', 'artifact', 'interruption', 'approval', 'resume', 'childreq']);
 export const DOMAIN_ID_TYPES = DOMAIN_OBJECT_ID_TYPES;
 
 const PREFIX_RE = /^[a-z]+$/;
@@ -86,6 +90,10 @@ export const newActionId = (options) => newId('action', options);
 export const newObservationId = (options) => newId('observation', options);
 export const newCheckpointId = (options) => newId('checkpoint', options);
 export const newArtifactId = (options) => newId('artifact', options);
+export const newInterruptionId = (options) => newId('interruption', options);
+export const newApprovalId = (options) => newId('approval', options);
+export const newResumeRequestId = (options) => newId('resume', options);
+export const newChildRequestId = (options) => newId('childreq', options);
 export const newEventId = (options) => newId('event', options);
 
 /** 严格的新格式检查：只接受 `<prefix>-<uuid>`（不会把旧 ID 或 callId 当成新 Action）。 */
@@ -161,6 +169,10 @@ export function isActionId(value) { return isCanonicalDomainId('action', value);
 export function isObservationId(value) { return isCanonicalDomainId('observation', value); }
 export function isCheckpointId(value) { return isCanonicalDomainId('checkpoint', value); }
 export function isArtifactId(value) { return isCanonicalDomainId('artifact', value); }
+export function isInterruptionId(value) { return isCanonicalDomainId('interruption', value); }
+export function isApprovalId(value) { return isCanonicalDomainId('approval', value); }
+export function isResumeRequestId(value) { return isCanonicalDomainId('resume', value); }
+export function isChildRequestId(value) { return isCanonicalDomainId('childreq', value); }
 
 /** 事件 ID：新 evt-uuid 与旧 evt-... 均可识别；不属于 Core 对象 ID。 */
 export function isEventId(value) {
@@ -220,6 +232,10 @@ export const ID_VALIDATORS = Object.freeze({
   observation: isObservationId,
   checkpoint: isCheckpointId,
   artifact: isArtifactId,
+  interruption: isInterruptionId,
+  approval: isApprovalId,
+  resume: isResumeRequestId,
+  childreq: isChildRequestId,
   event: isEventId,
   session: isSessionId,
   turn: isTurnId,

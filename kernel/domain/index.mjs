@@ -6,3 +6,4 @@ export * from './states.mjs';
 export * from './entities.mjs';
 export * from './events.mjs';
 export * from './compat.mjs';
+export * from './interruptions.mjs';

@@ -242,3 +242,5 @@ npm run ui:check    # 面板界面冒烟：连接共享 Chrome 的 CDP 127.0.0.1
 - Durable Run Runtime（Phase 3）：Run Event Store / Projection / Checkpoint / Crash Recovery / Safe Resume — 见 `docs/PHASE3-DURABLE-RUNTIME.md` 与 ADR-009～011。
 
 - Session 隔离调度与恢复（Phase 4）：Session Actor / 有界并发 Scheduler / Invocation Context / Runtime Pool Lease / Run Owner / Recovery Bootstrap — 见 `docs/PHASE4-SESSION-SCHEDULING.md` 与 ADR-012～019。
+
+- 通用等待/审批/恢复与可选 Child Runs（Phase 5）— 见 `docs/PHASE5-INTERRUPTION-APPROVAL-CHILD-RUNS.md` 与 ADR-020～025。

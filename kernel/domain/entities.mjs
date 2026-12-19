@@ -326,7 +326,7 @@ export function validateTask(raw) { return normalizeTask(raw); }
 
 // ---------------- Run ----------------
 
-const RUN_KEYS = new Set(['runId', 'memberId', 'sessionId', 'turnId', 'taskId', 'parentRunId', 'kind', 'status', 'waitingReason', 'createdAt', 'startedAt', 'finishedAt', 'attempt', 'retryOfRunId', 'error', 'metadata']);
+const RUN_KEYS = new Set(['runId', 'memberId', 'sessionId', 'turnId', 'taskId', 'parentRunId', 'parentStepId', 'childRequestId', 'kind', 'status', 'waitingReason', 'createdAt', 'startedAt', 'finishedAt', 'attempt', 'retryOfRunId', 'error', 'metadata']);
 
 function normalizeError(value, entity, field) {
   if (value === undefined || value === null) return null;
@@ -344,6 +344,8 @@ function normalizeRun(raw) {
   const turnId = assertTurnId(required(raw, 'turnId', 'Run'));
   const taskId = raw.taskId === undefined || raw.taskId === null ? null : assertDomainId('task', raw.taskId);
   const parentRunId = raw.parentRunId === undefined || raw.parentRunId === null ? null : assertDomainId('run', raw.parentRunId);
+  const parentStepId = raw.parentStepId === undefined || raw.parentStepId === null ? null : assertDomainId('step', raw.parentStepId);
+  const childRequestId = raw.childRequestId === undefined || raw.childRequestId === null ? null : assertDomainId('childreq', raw.childRequestId);
   const kind = raw.kind === undefined ? 'primary' : raw.kind;
   if (!RUN_KINDS.includes(kind)) fail('DOMAIN_FIELD_VALUE', `Run.kind 不合法：${String(kind)}`, { entity: 'Run', field: 'kind', value: kind });
   if (kind === 'child' && !parentRunId) fail('DOMAIN_FIELD_VALUE', 'Run.kind=child 时必须提供 parentRunId', { entity: 'Run', field: 'parentRunId' });
@@ -353,6 +355,7 @@ function normalizeRun(raw) {
   validateRunWaitingReason(status, waitingReason);
   const retryOfRunId = raw.retryOfRunId === undefined || raw.retryOfRunId === null ? null : assertDomainId('run', raw.retryOfRunId);
   if (retryOfRunId && retryOfRunId === runId) fail('DOMAIN_FIELD_VALUE', 'Run.retryOfRunId 不能指向自身', { entity: 'Run', field: 'retryOfRunId' });
+  if (parentStepId && !parentRunId) fail('DOMAIN_FIELD_VALUE', 'Run.parentStepId 必须同时提供 parentRunId', { entity: 'Run', field: 'parentStepId' });
   const out = {
     runId,
     memberId,
@@ -370,6 +373,8 @@ function normalizeRun(raw) {
     retryOfRunId,
     error: normalizeError(raw.error, 'Run', 'error'),
   };
+  if (raw.parentStepId !== undefined) out.parentStepId = parentStepId;
+  if (raw.childRequestId !== undefined) out.childRequestId = childRequestId;
   if (raw.metadata !== undefined) out.metadata = validateMetadata(raw.metadata, 'Run');
   return copyExtras(out, raw, RUN_KEYS, 'Run');
 }

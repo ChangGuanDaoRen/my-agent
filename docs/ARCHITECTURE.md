@@ -189,3 +189,11 @@ my-agent（Agent Host）
 - `kernel/runtime/run-context.mjs` 新增 InvocationContext/`runWithInvocationContext`，RunContext 增加 requestId；Runtime 不捕获动态 Session/emitter；不同 executionContext/Workspace 使用不同 Runtime key，相同静态配置复用 MCP 连接且引用归零前不关闭。
 - Run Ownership：`runs/<sessionId>/<runId>/owner.json` 记录 ownerId/hostId/generationId/pid/releasedAt/previousOwner；`server/runner` 注入 Host Generation。Recovery Bootstrap 在 Owner 存活时跳过旧 Run，Owner 失效后 queued 直接重新进入 Scheduler、running/interrupted 经 `recoverRun` 安全恢复、`waiting outcome_reconciliation` 保持阻断；尾部损坏备份修复，中间损坏/损坏 Owner 不覆盖。
 - 协议兼容：Host 输出外层新增 `requestId`，保留事件旧 `id` 字段；runner 路由 `event.requestId ?? event.id`；旧 Session/Conversation/Context/Goal/Tool Journal/Turn Journal/Run Event Log/Checkpoint/Legacy Event 格式不变。详见 `docs/PHASE4-SESSION-SCHEDULING.md` 与 ADR-012～019。
+
+
+## Phase 5：通用 Interruption / Approval / Resume 与 Optional Child Runs（2026-12-20）
+
+- 领域新增 Interruption / Approval / ResumeRequest / ChildRunRequest / ChildResult（`kernel/domain/interruptions.mjs`），Run 扩展 `parentRunId/parentStepId/childRequestId`；普通对话仍只创建普通 Run。
+- 等待对象持久化到 Run 目录并以 `interruption/*`、`approval/*`、`run/resume_requested`、`child/*` 事件进入同一 Event Log/Projection；不新建数据库/调度/执行框架，不复制 agent-toolkit 运行时。
+- Approval 只针对具体 Action 的一次授权（绑定参数指纹、决策幂等、恢复重新校验权限/策略，不改变四档权限）；Child Run 仅由明确委派创建，使用独立 Run/Context/Checkpoint/Owner/Actor 并受 Scheduler 总容量约束。
+- 所有等待恢复统一经 Resume Coordinator 与 Host Scheduler/SessionActor，`outcome_unknown` 永不自动重派发；Phase 1～4 数据格式与旧 UI 字段保留。详见 `docs/PHASE5-INTERRUPTION-APPROVAL-CHILD-RUNS.md` 与 ADR-020～025。
