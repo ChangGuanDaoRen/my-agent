@@ -288,3 +288,22 @@
   font-size: 12.5px;
   font-style: italic;
 }
+
+
+/* Phase 5：Run 等待 / 审批 / 子任务面板（只展示运行状态，不改变原有聊天布局） */
+.phase5-panel { max-width: 900px; margin: 12px auto 0; padding: 0 16px; display: grid; gap: 10px; }
+.phase5-panel.hidden { display: none; }
+.phase5-card { border: 1px solid rgba(120, 100, 80, .25); border-radius: 12px; background: rgba(255, 252, 245, .92); padding: 10px 12px; font-size: 13px; }
+.phase5-card.waiting { border-color: rgba(180, 120, 30, .55); box-shadow: 0 0 0 2px rgba(200, 140, 40, .08); }
+.phase5-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
+.phase5-title { font-weight: 600; }
+.phase5-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; background: rgba(120, 100, 80, .12); font-size: 12px; }
+.phase5-badge.waiting { background: rgba(200, 140, 40, .18); color: #7a4a00; }
+.phase5-badge.bad { background: rgba(180, 40, 40, .14); color: #8a1f1f; }
+.phase5-row { margin: 4px 0; line-height: 1.5; word-break: break-word; }
+.phase5-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
+.phase5-actions button { border: 1px solid rgba(120, 100, 80, .3); border-radius: 8px; padding: 3px 10px; background: #fff; cursor: pointer; font-size: 12px; }
+.phase5-actions input, .phase5-actions textarea { border: 1px solid rgba(120, 100, 80, .3); border-radius: 8px; padding: 3px 8px; font-size: 12px; min-width: 220px; }
+.phase5-children { margin: 6px 0 0 14px; padding-left: 8px; border-left: 2px solid rgba(120, 100, 80, .16); }
+.phase5-timeline { margin: 6px 0 0; padding-left: 18px; max-height: 180px; overflow: auto; color: #6b6259; font-size: 12px; }
+.phase5-timeline li { margin: 2px 0; }

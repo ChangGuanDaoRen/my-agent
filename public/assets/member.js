@@ -553,6 +553,7 @@ async function load({ transcript = true, state: refreshState = true, toBottom = 
   if (!streaming) restorePendingIfIdle();
   paintSetupNotice();
   await loadQueue();
+  scheduleRunPanelRefresh();
   if (!streaming && !live) setStatus(member.status === 'running' ? 'run' : 'idle', member.status === 'running' ? '运行中' : '空闲');
   // 轮次结束时只刷新外壳；重画 transcript 会把已展开的工具步骤折回去并闪一下。
   if (transcript) renderTranscript({ toBottom });
@@ -3243,6 +3244,160 @@ function repaintStrip(force = false) {
   paintUsage();
 }
 
+/* ---------------- Phase 5：Run 等待/审批/子任务面板 ---------------- */
+let runPanelLoading = false;
+let runPanelTimer = null;
+let runPanelSignature = '';
+function scheduleRunPanelRefresh(delay = 120) {
+  if (runPanelTimer) clearTimeout(runPanelTimer);
+  runPanelTimer = setTimeout(() => { runPanelTimer = null; loadRunPanel().catch(() => {}); }, delay);
+}
+
+async function loadRunPanel() {
+  const box = $('phase5Panel');
+  if (!box || !member || !currentSession || runPanelLoading) return;
+  runPanelLoading = true;
+  try {
+    const data = await api(`/api/members/${member.id}/sessions/${currentSession.id}/runs`);
+    if (!currentSession || currentSession.id !== (data?.sessionId ?? currentSession.id)) return;
+    const runs = Array.isArray(data?.runs) ? data.runs : [];
+    if (runs.length === 0) {
+      box.classList.add('hidden'); box.innerHTML = ''; runPanelSignature = '';
+      return;
+    }
+    const signature = JSON.stringify(runs.map((r) => [r.runId, r.status, r.waitingReason, r.approvals.map((a) => [a.approvalId, a.status]), r.resumeRequests.map((q) => [q.resumeRequestId, q.status]), r.children.map((c) => [c.runId, c.status])]));
+    if (signature === runPanelSignature) return;
+    runPanelSignature = signature;
+    box.innerHTML = '';
+    box.classList.remove('hidden');
+    for (const run of runs) box.append(renderRunPanelCard(run));
+  } finally {
+    runPanelLoading = false;
+  }
+}
+
+function renderRunPanelCard(run) {
+  const card = el('div', `phase5-card${run.status === 'waiting' ? ' waiting' : ''}`);
+  const head = el('div', 'phase5-head');
+  head.append(el('span', 'phase5-title', '运行状态'));
+  head.append(el('span', `phase5-badge${run.status === 'waiting' ? ' waiting' : ''}${['failed', 'cancelled'].includes(run.status) ? ' bad' : ''}`, `${run.status}${run.waitingReason ? ` · ${run.waitingReason}` : ''}`));
+  head.append(el('code', '', run.runId));
+  if (run.kind === 'child') head.append(el('span', 'phase5-badge', `child of ${run.parentRunId ?? ''}`));
+  card.append(head);
+  if (run.request?.text) card.append(el('div', 'phase5-row', `请求：${String(run.request.text).slice(0, 180)}`));
+  const pendingInterruption = (run.interruptions ?? []).find((item) => item.status === 'pending') ?? null;
+  if (pendingInterruption) {
+    card.append(el('div', 'phase5-row', `等待对象：${pendingInterruption.kind} · ${pendingInterruption.reason}（${pendingInterruption.interruptionId}）`));
+    if (pendingInterruption.kind === 'approval') {
+      const approvalId = pendingInterruption.payload?.approvalId;
+      const approval = (run.approvals ?? []).find((a) => a.approvalId === approvalId) ?? null;
+      if (approval) {
+        card.append(el('div', 'phase5-row', `审批：${approval.status} · 工具 ${approval.tool ?? ''} · Action ${approval.actionId} · 指纹 ${String(approval.actionFingerprint ?? '').slice(0, 12)}…`));
+        if (approval.status === 'pending') {
+          const actions = el('div', 'phase5-actions');
+          const approve = el('button', '', '批准一次');
+          const deny = el('button', '', '拒绝');
+          const decide = async (decision) => {
+            approve.disabled = true; deny.disabled = true;
+            try {
+              await api(`/api/members/${member.id}/sessions/${currentSession.id}/approvals/${approval.approvalId}/decision`, { method: 'POST', body: JSON.stringify({ decision, decidedBy: 'user:chair' }) });
+              toast(decision === 'approved' ? '已批准一次，恢复将重新校验权限' : '已拒绝，工具不会派发');
+              runPanelSignature = ''; await loadRunPanel();
+            } catch (error) { toast(`审批失败：${error.message}`); approve.disabled = false; deny.disabled = false; }
+          };
+          approve.onclick = () => decide('approved');
+          deny.onclick = () => decide('denied');
+          actions.append(approve, deny);
+          card.append(actions);
+        }
+      }
+    } else if (pendingInterruption.kind === 'child_run') {
+      const ids = pendingInterruption.payload?.childRequestIds ?? [];
+      card.append(el('div', 'phase5-row', `等待 ${ids.length} 个 Child Run`));
+    } else if (['user_input', 'external_action', 'outcome_reconciliation'].includes(pendingInterruption.kind)) {
+      const actions = el('div', 'phase5-actions');
+      const input = el('input', '', '');
+      input.placeholder = pendingInterruption.kind === 'user_input' ? '输入回复…' : pendingInterruption.kind === 'external_action' ? '外部动作结果…' : '人工核实说明…';
+      const button = el('button', '', pendingInterruption.kind === 'outcome_reconciliation' ? '人工核实并恢复' : '提交恢复');
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const resolution = pendingInterruption.kind === 'outcome_reconciliation'
+            ? { verified: true, outcome: 'failed_confirmed', note: input.value || '人工核实' }
+            : pendingInterruption.kind === 'user_input' ? { answer: input.value } : { text: input.value };
+          await api(`/api/members/${member.id}/sessions/${currentSession.id}/interruptions/${pendingInterruption.interruptionId}/resolve`, {
+            method: 'POST', body: JSON.stringify({
+              resolution,
+              source: pendingInterruption.kind === 'outcome_reconciliation' ? 'manual_reconciliation' : 'user',
+              idempotencyKey: `ui:${pendingInterruption.interruptionId}:${Date.now().toString(36)}`,
+            }),
+          });
+          toast('已提交恢复请求');
+          runPanelSignature = ''; await loadRunPanel();
+        } catch (error) { toast(`恢复失败：${error.message}`); button.disabled = false; }
+      };
+      actions.append(input, button);
+      card.append(actions);
+    }
+  }
+  if (run.status === 'waiting') {
+    const actions = el('div', 'phase5-actions');
+    const cancel = el('button', '', '取消等待中的 Run');
+    cancel.onclick = async () => {
+      cancel.disabled = true;
+      try {
+        await api(`/api/members/${member.id}/sessions/${currentSession.id}/runs/${run.runId}/cancel`, { method: 'POST', body: JSON.stringify({ reason: '用户取消等待中的 Run' }) });
+        toast('已发送取消（活跃 Child Run 会传播取消）');
+        runPanelSignature = ''; await loadRunPanel();
+      } catch (error) { toast(`取消失败：${error.message}`); cancel.disabled = false; }
+    };
+    actions.append(cancel);
+    card.append(actions);
+  }
+  for (const req of run.resumeRequests ?? []) {
+    card.append(el('div', 'phase5-row', `ResumeRequest：${req.status} · ${req.source} · ${req.idempotencyKey}`));
+  }
+  for (const approval of (run.approvals ?? []).filter((a) => a.status !== 'pending')) {
+    card.append(el('div', 'phase5-row', `审批结果：${approval.status}${approval.decidedBy ? ` · ${approval.decidedBy}` : ''}`));
+  }
+  const childBox = el('div', 'phase5-children');
+  const children = run.children ?? [];
+  if (children.length) {
+    card.append(el('div', 'phase5-row', `Child Runs（${children.length}）：`));
+    for (const child of children) {
+      const childRow = el('div', 'phase5-row');
+      childRow.append(el('span', `phase5-badge${child.status === 'waiting' ? ' waiting' : ''}`, `${child.status}${child.waitingReason ? ` · ${child.waitingReason}` : ''}`));
+      childRow.append(document.createTextNode(` ${child.runId} `));
+      const childReq = (run.childRequests ?? []).find((r) => r.requestId === child.childRequestId);
+      if (childReq?.objective) childRow.append(document.createTextNode(`· ${String(childReq.objective).slice(0, 80)}`));
+      if (child.childResult) childRow.append(document.createTextNode(` · ${child.childResult.status}: ${String(child.childResult.summary ?? '').slice(0, 120)}`));
+      if (childReq && !['completed', 'failed', 'cancelled'].includes(childReq.status)) {
+        const btn = el('button', '', '取消此子任务');
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            await api(`/api/members/${member.id}/sessions/${currentSession.id}/runs/${run.runId}/children/${childReq.requestId}/cancel`, { method: 'POST', body: JSON.stringify({ reason: '用户取消单个 Child Run' }) });
+            toast('已发送取消该子任务（不影响兄弟）');
+            runPanelSignature = ''; await loadRunPanel();
+          } catch (error) { toast(`取消失败：${error.message}`); btn.disabled = false; }
+        };
+        childRow.append(document.createTextNode(' '), btn);
+      }
+      childBox.append(childRow);
+    }
+    card.append(childBox);
+  }
+  const timeline = (run.timeline ?? []).slice(-12);
+  if (timeline.length) {
+    const list = el('ol', 'phase5-timeline');
+    for (const item of timeline) {
+      list.append(el('li', '', `${item.type}${item.status ? ` · ${item.status}` : ''}${item.occurredAt ? ` · ${item.occurredAt}` : ''}`));
+    }
+    card.append(list);
+  }
+  return card;
+}
+
 /* 每个会话最后收到的 seq：断线重连时带 afterSeq 向服务端要漏掉的事件。 */
 const seqBySession = new Map();
 function noteSeq(sessionId, seq) {
@@ -3307,6 +3462,10 @@ function revealLive() {
 function handle(event) {
   if (!live) return;
   if (Number.isInteger(event?.seq) && currentSession) noteSeq(currentSession.id, event.seq);
+  if (['approval_requested', 'approval_resolved', 'child_requested', 'child_result', 'child_result_recorded'].includes(event?.type)
+    || (event?.type === 'status' && ['interruption_waiting', 'child_schedule_failed'].includes(event?.phase))) {
+    scheduleRunPanelRefresh();
+  }
   // 内核在回合边界把队列条目取走/开始跑 follow-up 时会发这两个事件：立刻刷新排队条（空则隐藏）。
   if (event.type === 'steer_applied' || event.type === 'followup_started') {
     refreshQueueSoon(true);
@@ -4269,6 +4428,11 @@ function initResizer() {
   narrow();
   window.addEventListener('resize', narrow);
 }
+
+setInterval(() => {
+  if (document.hidden) return;
+  if (currentSession && !streaming) loadRunPanel().catch(() => {});
+}, 5000);
 
 setInterval(async () => {
   if (document.hidden) return;

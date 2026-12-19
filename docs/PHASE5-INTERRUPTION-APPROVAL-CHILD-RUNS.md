@@ -84,9 +84,9 @@
 | Phase 5.1 | 通用 Interruption Runtime + 持久化 | 已完成（Interruption 文件/事件/Projection/Checkpoint/幂等解决/取消/扫描；审批与子任务接入在 5.2/5.4） |
 | Phase 5.2 | Approval 生命周期（策略/指纹/决策/失效） | 已完成（Action awaiting_approval → Approval/Interruption/Run waiting；恢复后重新校验与派发在 5.3） |
 | Phase 5.3 | 统一 Resume Coordinator 与崩溃恢复 | 已完成（resolve/幂等/拒绝/应用/崩溃窗口扫描；Host 等待恢复经 Scheduler/Actor；待审批无决策保持等待） |
-| Phase 5.4 | 单 Child Run 生命周期 | 待实施 |
-| Phase 5.5 | 多 Child Run 聚合、取消、恢复 | 待实施 |
-| Phase 5.6 | API / UI / Trace 与全量验收 | 待实施 |
+| Phase 5.4 | 单 Child Run 生命周期 | 已完成（显式委派、独立子 Session/Run/Owner/Event/Checkpoint、能力白名单、结果交付；未默认创建） |
+| Phase 5.5 | 多 Child Run 聚合、取消、恢复 | 已完成（并行聚合、部分失败、子审批、父/子崩溃恢复、父取消传播、兄弟取消隔离、迟到结果、重复幂等、未知副作用阻断） |
+| Phase 5.6 | API / UI / Trace 与全量验收 | 已完成（Run 树/审批/恢复/取消 API、面板等待/审批/子任务展示与操作、Trace spans/timeline、真实子进程崩溃恢复测试；全量 npm test 与 ui:check 见最终报告） |
 
 每阶段单独提交并补充测试；所有阶段完成后才更新「已完成」。
 

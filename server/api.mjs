@@ -11,7 +11,7 @@ import {
   searchSessions, exportSessionMarkdown, memberSummary, sessionReadView,
 } from './store.mjs';
 
-import { runTurn, streamTurn, stopSession, isRunning, isQueued, normalizeSubmissionId, resetMemberHost } from './runner.mjs';
+import { runTurn, streamTurn, stopSession, isRunning, isQueued, normalizeSubmissionId, resetMemberHost, wakeMemberHost, sendMemberHostControl } from './runner.mjs';
 import { switchMemberPermission, startElevatedWorker, elevationStatus } from './elevation.mjs';
 import { appendQueue, readQueue, removeQueueItem, queueFileOf } from '../kernel/queue.mjs';
 import { collectStats } from './stats.mjs';
@@ -40,7 +40,9 @@ import {
   loadConversation, loadActiveLine, truncateLine, deleteLastTurn, createBranch, switchLine, deleteLine,
   describeLines, readControls,
 } from '../kernel/conversation.mjs';
-import { buildTrace, readPersistedTurnEvents, lastTurnEvents } from './trace.mjs';
+import { buildTrace, readPersistedTurnEvents, lastTurnEvents, buildRunTree } from './trace.mjs';
+import { decideApproval } from '../kernel/runtime/approval-manager.mjs';
+import { resolveRunInterruption } from '../kernel/runtime/resume-coordinator.mjs';
 import { readJournal } from './turn-journal.mjs';
 
 const execFileP = promisify(execFile);
@@ -134,6 +136,36 @@ export function redactMcpCatalog(catalog) {
     out[name] = { ...rest, envKeys: Object.keys(env), ...(Object.keys(env).length > 0 ? { envMasked: true } : {}) };
   }
   return out;
+}
+
+function runTreeForSession(memberDirPath, sessionId) {
+  const tree = buildRunTree({ memberDir: memberDirPath });
+  const roots = tree.roots.filter((node) => node.sessionId === sessionId && node.kind !== 'child');
+  const all = [];
+  const walk = (node) => { all.push(node); for (const child of node.children ?? []) walk(child); };
+  for (const root of roots) walk(root);
+  // 若该会话只有 child 运行（正常不会），也把它当作根，避免 API 看不到。
+  for (const node of tree.roots) if (node.sessionId === sessionId && !all.some((item) => item.runId === node.runId)) walk(node);
+  return { roots, all, diagnostics: tree.diagnostics ?? [] };
+}
+
+function runPanelSummary(node) {
+  return {
+    runId: node.runId, sessionId: node.sessionId, status: node.status, waitingReason: node.waitingReason,
+    kind: node.kind, parentRunId: node.parentRunId, parentStepId: node.parentStepId, childRequestId: node.childRequestId,
+    run: node.run, createdAt: node.createdAt, updatedAt: node.updatedAt,
+    request: node.request ? { text: node.request.text ?? '', mode: node.request.mode ?? 'normal', objective: node.request.objective ?? null } : null,
+    interruptions: node.interruptions, approvals: node.approvals, resumeRequests: node.resumeRequests,
+    childRequests: node.childRequests, childResults: node.childResults,
+    observations: node.observations.map((obs) => ({ observationId: obs.observationId, kind: obs.kind, actionId: obs.actionId ?? null, stepId: obs.stepId ?? null, payload: obs.payload, summary: obs.summary, createdAt: obs.createdAt })),
+    children: (node.children ?? []).map((child) => ({
+      runId: child.runId, sessionId: child.sessionId, status: child.status, waitingReason: child.waitingReason,
+      childRequestId: child.childRequestId, kind: child.kind,
+      childResult: child.childResults?.[0] ?? null,
+      interruptions: child.interruptions, approvals: child.approvals,
+    })),
+    spans: node.spans, timeline: node.timeline.slice(-80),
+  };
 }
 
 function sendJson(res, code, value) {
@@ -1465,6 +1497,122 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
+      /* ---------------- Phase 5：Run / Interruption / Approval / Resume / Child Run API ---------------- */
+      if (parts[3] === 'sessions' && parts[4] && parts[5] === 'runs') {
+        const session = member.sessions.find((item) => item.id === parts[4]);
+        const dir = memberDir(member.id);
+        if (req.method === 'GET' && parts.length === 6) {
+          if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
+          const tree = runTreeForSession(dir, session.id);
+          sendJson(res, 200, { sessionId: session.id, runs: tree.roots.map(runPanelSummary), diagnostics: tree.diagnostics });
+          return true;
+        }
+        if (req.method === 'GET' && parts[6] && parts.length === 7) {
+          const targetRunId = decodeURIComponent(parts[6]);
+          const tree = runTreeForSession(dir, session?.id ?? parts[4]);
+          const node = tree.all.find((item) => item.runId === targetRunId);
+          if (!node) { sendJson(res, 404, { error: 'Run 不存在', code: 'RUN_NOT_FOUND' }); return true; }
+          sendJson(res, 200, { sessionId: parts[4], run: runPanelSummary(node), trace: { spans: node.spans, timeline: node.timeline }, tree: node });
+          return true;
+        }
+        if (req.method === 'POST' && parts[6] && parts[7] === 'cancel' && parts.length === 8) {
+          const body = await readBody(req);
+          const targetRunId = decodeURIComponent(parts[6]);
+          const tree = runTreeForSession(dir, parts[4]);
+          const node = tree.all.find((item) => item.runId === targetRunId);
+          if (!node) { sendJson(res, 404, { error: 'Run 不存在', code: 'RUN_NOT_FOUND' }); return true; }
+          const accepted = sendMemberHostControl(member, { action: 'cancel_run', sessionId: node.sessionId, runId: node.runId, reason: String(body.reason ?? 'cancelled') });
+          sendJson(res, 200, { ok: true, accepted, runId: node.runId, sessionId: node.sessionId });
+          return true;
+        }
+        if (req.method === 'POST' && parts[6] && parts[7] === 'children' && parts[8] && parts[9] === 'cancel' && parts.length === 10) {
+          const body = await readBody(req);
+          const targetRunId = decodeURIComponent(parts[6]);
+          const childRequestId = decodeURIComponent(parts[8]);
+          const tree = runTreeForSession(dir, parts[4]);
+          const node = tree.all.find((item) => item.runId === targetRunId);
+          if (!node) { sendJson(res, 404, { error: 'Run 不存在', code: 'RUN_NOT_FOUND' }); return true; }
+          const childReq = node.childRequests.find((item) => item.requestId === childRequestId);
+          if (!childReq) { sendJson(res, 404, { error: 'ChildRunRequest 不存在', code: 'CHILD_REQUEST_NOT_FOUND' }); return true; }
+          const accepted = sendMemberHostControl(member, { action: 'cancel_child', sessionId: node.sessionId, runId: node.runId, childRequestId, reason: String(body.reason ?? 'child_cancelled') });
+          sendJson(res, 200, { ok: true, accepted, runId: node.runId, childRequestId });
+          return true;
+        }
+      }
+
+      if (req.method === 'POST' && parts[3] === 'sessions' && parts[4] && parts[5] === 'approvals' && parts[6] && parts[7] === 'decision' && parts.length === 8) {
+        const dir = memberDir(member.id);
+        const approvalId = decodeURIComponent(parts[6]);
+        const tree = runTreeForSession(dir, parts[4]);
+        let node = null; let approval = null;
+        for (const item of tree.all) {
+          const found = item.approvals.find((a) => a.approvalId === approvalId);
+          if (found) { node = item; approval = found; break; }
+        }
+        if (!node || !approval) { sendJson(res, 404, { error: 'Approval 不存在', code: 'APPROVAL_NOT_FOUND' }); return true; }
+        const body = await readBody(req);
+        const decision = String(body.decision ?? '');
+        if (!['approved', 'denied'].includes(decision)) { sendJson(res, 400, { error: 'decision 必须是 approved 或 denied', code: 'APPROVAL_DECISION_INVALID' }); return true; }
+        try {
+          const decided = await decideApproval({
+            memberDir: dir, sessionId: node.sessionId, runId: node.runId, approvalId,
+            decision, decidedBy: String(body.decidedBy ?? 'user:chair'), note: String(body.note ?? ''),
+          });
+          const interruption = node.interruptions.find((item) => item.kind === 'approval' && item.payload?.approvalId === approvalId)
+            ?? node.interruptions.find((item) => item.kind === 'approval') ?? null;
+          let resolved = null;
+          if (interruption) {
+            resolved = await resolveRunInterruption({
+              memberDir: dir, sessionId: node.sessionId, runId: node.runId,
+              interruptionId: interruption.interruptionId,
+              resolution: { approvalId, decision },
+              source: 'approval',
+              idempotencyKey: String(body.idempotencyKey ?? `approval:${approvalId}:${decision}`),
+            });
+          }
+          const woke = wakeMemberHost(member);
+          sendJson(res, 200, { ok: true, approval: decided.approval, duplicate: decided.duplicate === true, resumeRequest: resolved?.resumeRequest ?? null, accepted: woke });
+        } catch (error) {
+          const code = error?.code ?? /^([A-Z0-9_]+):/.exec(String(error?.message ?? ''))?.[1] ?? 'APPROVAL_FAILED';
+          sendJson(res, ['APPROVAL_ALREADY_DECIDED', 'APPROVAL_NO_LONGER_APPLICABLE', 'APPROVAL_STALE', 'RUN_TERMINAL'].includes(code) ? 409 : 400, { error: String(error?.message ?? error), code });
+        }
+        return true;
+      }
+
+      if (req.method === 'POST' && parts[3] === 'sessions' && parts[4] && parts[5] === 'interruptions' && parts[6] && parts[7] === 'resolve' && parts.length === 8) {
+        const dir = memberDir(member.id);
+        const interruptionId = decodeURIComponent(parts[6]);
+        const tree = runTreeForSession(dir, parts[4]);
+        let node = null; let interruption = null;
+        for (const item of tree.all) {
+          const found = item.interruptions.find((i) => i.interruptionId === interruptionId);
+          if (found) { node = item; interruption = found; break; }
+        }
+        if (!node || !interruption) { sendJson(res, 404, { error: 'Interruption 不存在', code: 'INTERRUPTION_NOT_FOUND' }); return true; }
+        if (interruption.kind === 'approval') { sendJson(res, 400, { error: '审批等待请使用审批决策接口', code: 'USE_APPROVAL_API' }); return true; }
+        const body = await readBody(req);
+        const resolution = body.resolution && typeof body.resolution === 'object' && !Array.isArray(body.resolution) ? body.resolution : {};
+        const source = String(body.source ?? 'user');
+        if (interruption.kind === 'outcome_reconciliation' && !(source === 'manual_reconciliation' && resolution.verified === true)) {
+          sendJson(res, 400, { error: 'outcome_reconciliation 必须显式人工核实（source=manual_reconciliation 且 resolution.verified=true）', code: 'OUTCOME_RECONCILIATION_REQUIRES_MANUAL_VERIFICATION' });
+          return true;
+        }
+        try {
+          const resolved = await resolveRunInterruption({
+            memberDir: dir, sessionId: node.sessionId, runId: node.runId,
+            interruptionId, resolution, source,
+            idempotencyKey: String(body.idempotencyKey ?? `resolve:${interruptionId}:${Date.now().toString(36)}`),
+            allowOutcomeReconciliation: interruption.kind === 'outcome_reconciliation' && resolution.verified === true && source === 'manual_reconciliation',
+          });
+          const woke = wakeMemberHost(member);
+          sendJson(res, 200, { ok: true, interruption: resolved.interruption, resumeRequest: resolved.resumeRequest, duplicate: resolved.duplicate === true, accepted: woke });
+        } catch (error) {
+          const code = error?.code ?? /^([A-Z0-9_]+):/.exec(String(error?.message ?? ''))?.[1] ?? 'RESOLVE_FAILED';
+          sendJson(res, ['RUN_TERMINAL', 'RUN_NOT_WAITING', 'INTERRUPTION_ALREADY_RESOLVED', 'INTERRUPTION_TERMINAL', 'RESUME_IDEMPOTENCY_CONFLICT'].includes(code) ? 409 : 400, { error: String(error?.message ?? error), code });
+        }
+        return true;
+      }
+
       /* ---------------- 单轮 Trace 摘要（只读；来自事件日志 + Turn Journal） ---------------- */
       if (req.method === 'GET' && parts[3] === 'sessions' && parts[4] && parts[5] === 'trace') {
         const session = member.sessions.find((item) => item.id === parts[4]);
@@ -1473,7 +1621,11 @@ export async function handleApi(req, res, url) {
         const events = lastTurnEvents(readPersistedTurnEvents(dir, session.id, 2000));
         let journal = null;
         try { journal = readJournal(dir, session.id); } catch { journal = null; }
-        sendJson(res, 200, { sessionId: session.id, running: isRunning(member.id, session.id), ...buildTrace({ events, journal }) });
+        const runTree = runTreeForSession(dir, session.id);
+        sendJson(res, 200, {
+          sessionId: session.id, running: isRunning(member.id, session.id), ...buildTrace({ events, journal }),
+          runTree: runTree.roots.map(runPanelSummary), runDiagnostics: runTree.diagnostics,
+        });
         return true;
       }
 

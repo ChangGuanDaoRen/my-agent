@@ -854,6 +854,27 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
   });
 }
 
+/** 向常驻 Host 发一条无 pending 的控制指令（如 run_bootstrap / cancel_run / cancel_child）；Host 不存在时按需拉起。 */
+export function sendMemberHostControl(member, payload = {}) {
+  // 测试/离线 API 场景不需要拉起真实常驻 Host（否则会为一个控制指令 spawn 一个进程并挂住）。
+  if (process.env.MY_AGENT_NO_HOST_CONTROL === '1') return false;
+  try {
+    const host = ensureHost(member);
+    if (!host || host.dead) return false;
+    if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
+    const id = `control-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    host.child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** API 解决等待对象后唤醒 Host Recovery Bootstrap（不直接调用模型/工具，仍走 Host Scheduler）。 */
+export function wakeMemberHost(member) {
+  return sendMemberHostControl(member, { action: 'run_bootstrap' });
+}
+
 // 只给测试用：把三张表暴露出来，好在不启动真内核的情况下断言「停谁、状态怎么报」。
 // 生产代码不读取它，也不会写它；正常运行时它与 hosts/children/running 是同一份对象。
 export function resetMemberHost(memberId) {
