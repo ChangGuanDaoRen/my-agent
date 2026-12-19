@@ -17,7 +17,7 @@ function jsonSafe(value, fallback) {
   } catch { return fallback; }
 }
 
-export function normalizeAdmissionRequest({ text = '', attachments = [], mode = '', researchStage = 'research', requestId = null, submissionId = '', admittedAt = null, admissionOrder = null } = {}) {
+export function normalizeAdmissionRequest({ text = '', attachments = [], mode = '', researchStage = 'research', requestId = null, submissionId = '', admittedAt = null, admissionOrder = null, extra = null } = {}) {
   const planMode = mode === 'plan' || mode === 'research_plan';
   const stage = planMode ? (researchStage === 'planning' ? 'planning' : 'research') : null;
   return {
@@ -30,6 +30,7 @@ export function normalizeAdmissionRequest({ text = '', attachments = [], mode = 
     attachmentCount: Array.isArray(attachments) ? attachments.length : 0,
     ...(requestId !== null && requestId !== undefined && String(requestId) !== '' ? { clientRequestId: String(requestId) } : {}),
     ...(submissionId ? { submissionId: String(submissionId) } : {}),
+    ...(extra && typeof extra === 'object' && !Array.isArray(extra) ? jsonSafe(extra, {}) : {}),
   };
 }
 
@@ -37,12 +38,16 @@ export function normalizeAdmissionRequest({ text = '', attachments = [], mode = 
 export async function admitRun({
   memberDir, memberId, sessionId, text = '', attachments = [], mode = '', researchStage = 'research',
   taskId = null, requestId = null, submissionId = '', owner = null, turnId = null, now = null,
+  kind = 'primary', parentRunId = null, parentStepId = null, childRequestId = null, extraRequest = null,
 } = {}) {
   const createdAt = now ?? nowIso();
   const resolvedTurnId = turnId ?? `turn-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
   let run = createRun({
-    memberId, sessionId, turnId: resolvedTurnId, kind: 'primary', status: 'created', createdAt,
+    memberId, sessionId, turnId: resolvedTurnId, kind, status: 'created', createdAt,
     ...(taskId ? { taskId } : {}),
+    ...(parentRunId ? { parentRunId } : {}),
+    ...(parentStepId ? { parentStepId } : {}),
+    ...(childRequestId ? { childRequestId } : {}),
   }, { now: createdAt });
   if (owner) {
     const claimed = await claimRunOwnership({ memberDir, sessionId, runId: run.runId, owner, allowCreate: true });
@@ -51,7 +56,7 @@ export async function admitRun({
     }
   }
   const persistence = createRunPersistence({ memberDir, memberId, sessionId, runId: run.runId, turnId: resolvedTurnId, taskId: taskId ?? null });
-  const request = normalizeAdmissionRequest({ text, attachments, mode, researchStage, requestId, submissionId, admittedAt: createdAt });
+  const request = normalizeAdmissionRequest({ text, attachments, mode, researchStage, requestId, submissionId, admittedAt: createdAt, extra: extraRequest });
   await persistence.append('run/created', {
     run,
     request,

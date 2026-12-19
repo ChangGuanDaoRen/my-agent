@@ -8,7 +8,7 @@ import {
   transitionInterruption, validateInterruption,
 } from '../domain/interruptions.mjs';
 import { newResumeRequestId } from '../domain/ids.mjs';
-import { loadRunState, isTerminalRun } from './run-state.mjs';
+import { loadRunState, isTerminalRun, withRunPhase5Lock } from './run-state.mjs';
 import {
   resolveInterruptionWait, scanPendingInterruptions,
 } from './interruption-runtime.mjs';
@@ -86,7 +86,13 @@ export function validateResolutionForInterruption({ state, interruption, resolut
  * 统一解决入口：验证 waiting / Interruption / resolution / 幂等键后持久化 resolved + ResumeRequest。
  * 不直接调用模型或工具；由 Host 调度 resumeWaitingRun。
  */
-export async function resolveRunInterruption({
+export async function resolveRunInterruption(options = {}) {
+  if (options._locked === true) return resolveRunInterruptionCore(options);
+  const { memberDir, sessionId, runId } = options;
+  return withRunPhase5Lock({ memberDir, sessionId, runId }, () => resolveRunInterruptionCore(options));
+}
+
+async function resolveRunInterruptionCore({
   memberDir, sessionId, runId, interruptionId = null, resolution,
   source = 'user', idempotencyKey = null, requestedBy = 'runtime',
   allowOutcomeReconciliation = false, now = null,
@@ -159,6 +165,11 @@ export async function resolveRunInterruption({
 export async function rejectResumeRequest({
   memberDir, sessionId, runId, resumeRequestId, error = 'RESUME_REJECTED', now = null,
 } = {}) {
+  return withRunPhase5Lock({ memberDir, sessionId, runId }, () => rejectResumeRequestCore({ memberDir, sessionId, runId, resumeRequestId, error, now }));
+}
+async function rejectResumeRequestCore({
+  memberDir, sessionId, runId, resumeRequestId, error = 'RESUME_REJECTED', now = null,
+} = {}) {
   const state = loadRunState({ memberDir, sessionId, runId });
   if (!state.ok) throw runtimeError(state.code ?? 'RUN_LOAD_FAILED', state.error ?? state.code);
   const existing = state.projection.resumeRequests?.[resumeRequestId];
@@ -174,6 +185,11 @@ export async function rejectResumeRequest({
 
 /** 标记 ResumeRequest 已被调度器接受（开始恢复）；之后崩溃由 Run Recovery 接管，不重复派发。 */
 export async function markResumeRequestApplied({
+  memberDir, sessionId, runId, resumeRequestId, now = null,
+} = {}) {
+  return withRunPhase5Lock({ memberDir, sessionId, runId }, () => markResumeRequestAppliedCore({ memberDir, sessionId, runId, resumeRequestId, now }));
+}
+async function markResumeRequestAppliedCore({
   memberDir, sessionId, runId, resumeRequestId, now = null,
 } = {}) {
   const state = loadRunState({ memberDir, sessionId, runId });
@@ -330,6 +346,7 @@ export async function resumeWaitingRun({
       attachments: Array.isArray(requestPayload.attachments) ? requestPayload.attachments : [],
       mode, researchStage: requestPayload.researchStage ?? 'research',
       emit, signal, llm: modelConfig, runtime, resumeState, requestId: options.requestId ?? null,
+      ...(requestPayload.kind === 'child' ? { allowedCapabilities: Array.isArray(requestPayload.allowedCapabilities) ? requestPayload.allowedCapabilities : [] } : {}),
       ...options,
     });
     return { ...result, ok: true, resumed: result.waiting ? false : true, resumeRequest: request };

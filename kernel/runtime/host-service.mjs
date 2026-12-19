@@ -13,6 +13,8 @@ import { createInvocationContext, runWithInvocationContext } from './run-context
 import { runCoordinator } from './run-coordinator.mjs';
 import { resumeRun } from './run-recovery.mjs';
 import { resumeWaitingRun, recoverPendingWaitingJobs } from './resume-coordinator.mjs';
+import { createChildRunManager } from './child-run-manager.mjs';
+import { cancelWaitingRun } from './run-cancel.mjs';
 import { sessionExecutionContext, executionCwd } from '../execution-context.mjs';
 import { buildMcpServers } from '../mcp-servers.mjs';
 
@@ -189,6 +191,7 @@ export function createHostService({
         lease = await pool.acquire({ member: turnMember, memberDir, root });
         emitTurnForRequest({ type: 'session', sessionId, cwd: executionCwd({ member: turnMember, executionContext }) });
         coordinatorStarted = true;
+        const isChild = admitted.run.kind === 'child' || admitted.request?.kind === 'child';
         const result = await runCoordinator({
           member: turnMember, memberDir, sessionId,
           text: admitted.request.text ?? '',
@@ -197,7 +200,8 @@ export function createHostService({
           mode: admitted.request.mode === 'research_plan' ? 'plan' : '',
           researchStage: admitted.request.researchStage ?? 'research',
           admittedRun: { run: admitted.run, projection: admitted.projection },
-          requestId: item.eventId,
+          requestId: item.eventId, childRunManager,
+          ...(isChild ? { allowedCapabilities: Array.isArray(admitted.request.allowedCapabilities) ? admitted.request.allowedCapabilities : [] } : {}),
         });
         return result;
       } catch (error) {
@@ -240,9 +244,11 @@ export function createHostService({
         inv.executionContext = executionContext;
         inv.model = model;
         lease = await pool.acquire({ member: turnMember, memberDir, root });
+        const isChildResume = item.request?.kind === 'child';
         const result = await resumeRun({
           memberDir, sessionId, runId, member: turnMember, llm: model,
           runtime: lease.runtime, emit: emitTurnForRequest, signal,
+          options: isChildResume ? { allowedCapabilities: Array.isArray(item.request.allowedCapabilities) ? item.request.allowedCapabilities : [] } : {},
         });
         if (!result?.ok || result.resumed === false || result.outcome === 'blocked' || result.outcome === 'error' || result.outcome === 'waiting') {
           const detail = result?.error ?? result?.code ?? result?.reason ?? `RESUME_${result?.outcome ?? 'FAILED'}`;
@@ -290,7 +296,7 @@ export function createHostService({
         const result = await resumeWaitingRun({
           memberDir, sessionId, runId, resumeRequestId: item.resumeRequestId ?? null,
           member: turnMember, llm: model, runtime: lease.runtime, emit: emitTurnForRequest, signal,
-          options: { requestId: item.eventId },
+          options: { requestId: item.eventId, childRunManager },
         });
         if (result?.waiting) {
           notifyWaiting(item, result, sessionId);
@@ -321,6 +327,96 @@ export function createHostService({
     });
   }
 
+  async function enqueueChild(job) {
+    if (!job || !job.sessionId || !job.runId) return false;
+    if (!SESSION_ID_RE.test(job.sessionId)) {
+      reportDiagnostic({ code: 'CHILD_BAD_SESSION_ID', sessionId: job.sessionId, runId: job.runId });
+      return false;
+    }
+    const actor = getOrCreateActor(job.sessionId, job.memberId ?? null);
+    const eventId = `child-${job.childRequestId ?? job.runId}`;
+    const item = {
+      requestId: eventId, eventId, sessionId: job.sessionId, kind: 'child_run',
+      ready: true, canceled: false, admitting: false,
+      memberId: job.memberId ?? null, admittedRun: job.admittedRun ?? null,
+      request: job.request ?? null, runId: job.runId,
+      childRequestId: job.childRequestId ?? null, parentSessionId: job.parentSessionId ?? null,
+      parentRunId: job.parentRunId ?? null, parentStepId: job.parentStepId ?? null,
+      providerCallId: job.providerCallId ?? null,
+      childRunId: job.runId,
+    };
+    actor.enqueue(item);
+    return true;
+  }
+
+  async function onParentResumeReady({ parentSessionId, parentRunId, resumeRequestId } = {}) {
+    if (!parentSessionId || !parentRunId || !resumeRequestId) return false;
+    return enqueueRecovered({ kind: 'waiting_resume', sessionId: parentSessionId, runId: parentRunId, resumeRequestId, request: null, memberId: null });
+  }
+
+  async function stopChild({ childSessionId, childRunId, parentSessionId, parentRunId, childRequestId, reason = 'cancelled' } = {}) {
+    const actor = actors.get(childSessionId);
+    if (!actor) return false;
+    const res = actor.stop({ sessionId: childSessionId, reason });
+    if (res?.action === 'abort-active' || res?.action === 'cancel-queued') return { action: res.action, runId: childRunId };
+    return false;
+  }
+
+  const childRunManager = createChildRunManager({
+    memberDir, owner: resolvedOwner, enqueueChild,
+    onParentResumeReady: async (info) => { try { return await onParentResumeReady(info); } catch { return false; } },
+    stopChild,
+    onDiagnostic: (entry) => reportDiagnostic({ code: entry?.code ?? 'CHILD_DIAGNOSTIC', ...entry }),
+  });
+  service.childRunManager = childRunManager;
+
+  async function maybeRecordChildResult(item, result, error = null) {
+    const req = item?.request ?? null;
+    const isChild = item?.childRequestId || item?.kind === 'child_run' || req?.kind === 'child' || result?.run?.kind === 'child';
+    if (!isChild) return null;
+    const childRunId = result?.run?.runId ?? item?.childRunId ?? item?.runId ?? null;
+    if (!childRunId) return null;
+    const childSessionId = item.sessionId;
+    const parentSessionId = item.parentSessionId ?? req?.parentSessionId ?? null;
+    const parentRunId = item.parentRunId ?? req?.parentRunId ?? null;
+    const childRequestId = item.childRequestId ?? req?.childRequestId ?? null;
+    const providerCallId = item.providerCallId ?? req?.providerCallId ?? null;
+    if (result?.waiting) {
+      if (result.waitingReason === 'outcome_reconciliation') {
+        return childRunManager.recordChildOutcome({
+          childRunId, childSessionId, parentSessionId, parentRunId, childRequestId, providerCallId,
+          status: 'outcome_unknown', summary: 'Child Run 存在未知副作用，等待人工核实；不自动重试',
+          output: null, error: { code: 'TOOL_OUTCOME_UNKNOWN', waitingReason: 'outcome_reconciliation' },
+        });
+      }
+      // Child 自己等待审批/输入/外部动作：保留等待，不向 Parent 交付最终结果。
+      return null;
+    }
+    if (error || result?.ok === false || result?.outcome === 'error') {
+      const aborted = error?.name === 'AbortError' || result?.code === 'ABORTED' || /ABORTED|停止/.test(String(error?.message ?? result?.error ?? ''));
+      const errorCode = error?.code ?? result?.code ?? 'CHILD_RUN_FAILED';
+      const outcomeUnknown = errorCode === 'TOOL_OUTCOME_UNKNOWN' || /TOOL_OUTCOME_UNKNOWN/.test(String(error?.message ?? result?.error ?? ''));
+      const status = aborted ? 'cancelled' : outcomeUnknown ? 'outcome_unknown' : 'failed';
+      return childRunManager.recordChildOutcome({
+        childRunId, childSessionId, parentSessionId, parentRunId, childRequestId, providerCallId,
+        status,
+        summary: status === 'cancelled' ? '子任务已取消' : outcomeUnknown ? '子任务存在未知副作用，等待人工核实；不自动重试' : `子任务失败：${String(error?.message ?? result?.error ?? result?.code ?? 'unknown').slice(0, 500)}`,
+        output: null,
+        error: { code: outcomeUnknown ? 'TOOL_OUTCOME_UNKNOWN' : errorCode, message: String(error?.message ?? result?.error ?? result?.code ?? 'failed').slice(0, 2000) },
+      });
+    }
+    const runStatus = result?.run?.status ?? (result?.ok ? 'completed' : 'failed');
+    const status = runStatus === 'completed' ? 'completed' : runStatus === 'cancelled' ? 'cancelled' : 'failed';
+    const answer = result?.answer ?? '';
+    return childRunManager.recordChildOutcome({
+      childRunId, childSessionId, parentSessionId, parentRunId, childRequestId, providerCallId,
+      status,
+      summary: status === 'completed' ? String(answer || '子任务完成').slice(0, 8000) : `子任务失败：${String(result?.error ?? runStatus).slice(0, 500)}`,
+      output: { text: String(answer ?? ''), runStatus, runId: childRunId },
+      error: status === 'completed' ? null : { code: 'CHILD_RUN_' + String(runStatus).toUpperCase(), message: String(result?.error ?? runStatus) },
+    });
+  }
+
   async function executeItem(actor, item, { signal }) {
     const emitTurnForRequest = (event) => emitTurn(item.eventId, event);
     try {
@@ -332,18 +428,22 @@ export function createHostService({
       emitTurnForRequest({ type: 'status', phase: 'running', sessionId: item.sessionId });
       if (item.kind === 'waiting_resume') {
         const result = await executeUnifiedResume(actor, item, { signal });
+        await maybeRecordChildResult(item, result, null);
         if (result?.waiting) notifyWaiting(item, result, item.sessionId);
         return result;
       }
       if (item.kind === 'resume') {
         const result = await executeResume(actor, item, { signal });
+        await maybeRecordChildResult(item, result, null);
         if (result?.waiting) notifyWaiting(item, result, item.sessionId);
         return result;
       }
       const result = await executeAdmitted(actor, item, { signal });
+      await maybeRecordChildResult(item, result, null);
       if (result?.waiting) notifyWaiting(item, result, item.sessionId);
       return result;
     } catch (error) {
+      try { await maybeRecordChildResult(item, null, error); } catch { /* 子结果记录失败不覆盖原错误 */ }
       if (!item.finalEmitted) notifyError(item, error);
       else emitTurnDoneOnce(item);
       return { ok: false, error: String(error?.message ?? error) };
@@ -371,12 +471,18 @@ export function createHostService({
       recoverySubmitted.add(key);
       const actor = getOrCreateActor(job.sessionId, job.memberId ?? null);
       const eventId = `resume-${job.resumeRequestId}`;
+      const req = job.request ?? null;
       const item = {
         requestId: eventId, eventId, sessionId: job.sessionId,
         kind: 'waiting_resume', runId: job.runId, resumeRequestId: job.resumeRequestId,
         ready: true, canceled: false, admitting: false,
-        memberId: job.memberId ?? null, request: job.request ?? null,
+        memberId: job.memberId ?? null, request: req,
         addedForRecovery: true, admittedRun: null, recovery: null,
+        ...(req?.kind === 'child' ? {
+          childRequestId: req.childRequestId ?? null, parentSessionId: req.parentSessionId ?? null,
+          parentRunId: req.parentRunId ?? null, parentStepId: req.parentStepId ?? null,
+          providerCallId: req.providerCallId ?? null, childRunId: job.runId,
+        } : {}),
       };
       actor.enqueue(item);
       return true;
@@ -389,6 +495,7 @@ export function createHostService({
     recoverySubmitted.add(job.runId);
     const actor = getOrCreateActor(job.sessionId, job.memberId ?? null);
     const eventId = `recovered-${job.runId}`;
+    const req = job.request ?? null;
     const item = {
       requestId: eventId, eventId, sessionId: job.sessionId,
       kind: job.kind === 'queued' ? 'queued' : 'resume',
@@ -396,8 +503,13 @@ export function createHostService({
       runId: job.runId, memberId: job.memberId ?? null,
       addedForRecovery: true,
       admittedRun: job.kind === 'queued' ? { run: job.run, projection: job.projection, request: job.request } : null,
-      request: job.request ?? null,
+      request: req,
       recovery: job.recovery ?? null,
+      ...(req?.kind === 'child' ? {
+        childRequestId: req.childRequestId ?? null, parentSessionId: req.parentSessionId ?? null,
+        parentRunId: req.parentRunId ?? null, parentStepId: req.parentStepId ?? null,
+        providerCallId: req.providerCallId ?? null, childRunId: job.runId,
+      } : {}),
     };
     actor.enqueue(item);
     return true;
@@ -419,6 +531,13 @@ export function createHostService({
           if (await enqueueRecovered(job)) waitingEnqueued += 1;
         }
         result.waitingRecovery = { jobs: (waiting.jobs ?? []).length, enqueued: waitingEnqueued, diagnostics: waiting.diagnostics ?? [] };
+        try {
+          const childRecovery = await childRunManager.recoverPendingChildWaits();
+          for (const diag of childRecovery.diagnostics ?? []) reportDiagnostic({ code: diag.code ?? 'CHILD_RECOVERY_DIAGNOSTIC', ...diag });
+          result.childRecovery = { recovered: childRecovery.recovered?.length ?? 0, diagnostics: childRecovery.diagnostics ?? [] };
+        } catch (error) {
+          reportDiagnostic({ code: 'CHILD_RECOVERY_FAILED', error: String(error?.message ?? error) });
+        }
         service.lastBootstrap = result;
         service.bootstrapError = null;
         return result;
@@ -533,9 +652,40 @@ export function createHostService({
     }
   }
 
+  service.cancelWaitingRun = async ({ sessionId, runId, reason = 'cancelled' } = {}) => {
+    if (!sessionId || !runId) return { ok: false, code: 'CANCEL_ARGS_REQUIRED' };
+    return cancelWaitingRun({
+      memberDir, sessionId, runId, reason, owner: resolvedOwner,
+      onCancelChildren: (info) => childRunManager.cancelChildrenForParent(info),
+    });
+  };
   service.handleRequest = (req) => {
     if (!req || typeof req !== 'object') return;
     if (req.action === 'stop') { handleStop(req); return; }
+    if (req.action === 'cancel_run') { void service.cancelWaitingRun({ sessionId: req.sessionId, runId: req.runId, reason: req.reason ?? 'cancelled' }); return; }
+    if (req.action === 'cancel_child') {
+      void childRunManager.cancelChildRequest({
+        parentSessionId: req.sessionId, parentRunId: req.runId, childRequestId: req.childRequestId,
+        reason: req.reason ?? 'cancelled',
+      });
+      return;
+    }
+    if (req.action === 'run_bootstrap') { void runBootstrap(); return; }
+    if (req.action === 'approval_decide') {
+      // 兼容控制指令：API 通常直接持久化决策后唤醒 run_bootstrap；这里只作为可选入口保留。
+      void (async () => {
+        try {
+          const { decideApproval } = await import('./approval-manager.mjs');
+          const { resolveRunInterruption } = await import('./resume-coordinator.mjs');
+          await decideApproval({ memberDir, sessionId: req.sessionId, runId: req.runId, approvalId: req.approvalId, decision: req.decision, decidedBy: req.decidedBy ?? 'user:chair', note: req.note ?? '' });
+          await resolveRunInterruption({ memberDir, sessionId: req.sessionId, runId: req.runId, interruptionId: req.interruptionId ?? null, resolution: { approvalId: req.approvalId, decision: req.decision }, source: 'approval', idempotencyKey: req.idempotencyKey ?? `approval:${req.approvalId}:${req.decision}` });
+          await runBootstrap();
+        } catch (error) {
+          reportDiagnostic({ code: 'APPROVAL_CONTROL_FAILED', error: String(error?.message ?? error) });
+        }
+      })();
+      return;
+    }
     void submitRequest(req);
   };
   service.emitTurn = emitTurn;

@@ -342,7 +342,7 @@ export function transitionResumeRequest(entity, to, options = {}) {
 const CHILD_REQUEST_KEYS = new Set([
   'requestId', 'parentRunId', 'parentStepId', 'objective', 'input', 'contextRefs',
   'expectedOutput', 'allowedCapabilities', 'createdAt', 'schemaVersion',
-  'parentSessionId', 'memberId', 'childSessionId', 'status', 'updatedAt', 'metadata',
+  'parentSessionId', 'memberId', 'childSessionId', 'childRunId', 'status', 'updatedAt', 'metadata',
 ]);
 
 function stringList(value, entity, field) {
@@ -373,6 +373,7 @@ function normalizeChildRunRequest(raw) {
   if (raw.parentSessionId !== undefined && raw.parentSessionId !== null) out.parentSessionId = assertSessionId(raw.parentSessionId);
   if (raw.memberId !== undefined && raw.memberId !== null) out.memberId = assertMemberId(raw.memberId);
   if (raw.childSessionId !== undefined && raw.childSessionId !== null) out.childSessionId = assertSessionId(raw.childSessionId);
+  if (raw.childRunId !== undefined && raw.childRunId !== null) out.childRunId = assertDomainId('run', raw.childRunId);
   if (raw.metadata !== undefined) out.metadata = jsonObj(raw.metadata, 'ChildRunRequest', 'metadata', { fallback: {} });
   return copyExtras(out, raw, CHILD_REQUEST_KEYS, 'ChildRunRequest');
 }

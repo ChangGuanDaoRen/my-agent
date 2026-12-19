@@ -499,6 +499,13 @@ export function applyRunEvent(projectionInput, rawEvent) {
     if (projection.childResults[result.childRunId]) throw fail('RUN_PROJECTION_CHILD_RESULT_DUPLICATE', `ChildResult 已存在：${result.childRunId}`);
     projection.childResults[result.childRunId] = clone(result);
     projection.childResultOrder.push(result.childRunId);
+    if (result.requestId && projection.childRequests[result.requestId]) {
+      const old = projection.childRequests[result.requestId];
+      if (!['completed', 'failed', 'cancelled'].includes(old.status)) {
+        const target = result.status === 'completed' ? 'completed' : result.status === 'cancelled' ? 'cancelled' : 'failed';
+        projection.childRequests[result.requestId] = clone(transitionChildRunRequest(old, target, { at: event.occurredAt }));
+      }
+    }
   } else if (event.type === 'child/cancelled') {
     if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'child/cancelled 之前必须有 Run');
     const requestId = payload.requestId;

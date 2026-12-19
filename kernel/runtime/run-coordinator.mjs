@@ -74,6 +74,7 @@ export async function runCoordinator(options = {}) {
   const {
     member = {}, memberDir = '', sessionId, text, attachments, emit, signal, llm, runtime, mode, researchStage,
     taskId = null, onObservation = null, resumeState = null, admittedRun = null, requestId = null,
+    childRunManager = null, allowedCapabilities = null,
   } = options;
   const resumeMode = Boolean(resumeState);
   const memberId = typeof member?.id === 'string' && member.id ? member.id : 'unknown';
@@ -308,10 +309,33 @@ export async function runCoordinator(options = {}) {
         adapter.emit({ type: 'status', phase: 'mcp_tools_refresh_failed', runId: run.runId, turnId, error: String(error?.message ?? error).slice(0, 200) });
       }
     }
-    const tools = active.tools;
+    const tools = Array.isArray(active.tools) ? [...active.tools] : [];
+    // Phase 5.4：只有显式传入 ChildRunManager 且非 Child Run 时才向模型暴露 child_run 委派工具。
+    if (childRunManager && run.kind !== 'child' && !tools.some((tool) => tool?.name === 'child_run')) {
+      tools.push({
+        name: 'child_run',
+        description: '明确委派一个独立 Child Run（可选能力，不默认使用）。父 Run 会进入 waiting/child_run 并释放槽位，子 Run 完成后结果作为 Observation 回到父 Run。',
+        parameters: {
+          type: 'object', required: ['objective'],
+          properties: {
+            objective: { type: 'string', description: '独立、可验收的子任务目标' },
+            input: { type: 'object', description: '显式传入子任务的输入数据（不会复制父 Session 历史）' },
+            contextRefs: { type: 'array', items: { type: 'string' }, description: '允许引用的持久化上下文/Artifact 引用' },
+            expectedOutput: { type: 'object', description: '期望输出格式' },
+            allowedCapabilities: { type: 'array', items: { type: 'string' }, description: '子 Run 允许使用的工具能力白名单' },
+          },
+        },
+        execute: async () => { throw new Error('CHILD_RUN_HANDLED_BY_RUNTIME'); },
+      });
+    }
     allTools.push(...tools);
     const roleAllowed = tools.filter((tool) => isToolAllowedForMember(tool, turnMember));
     availableTools = planMode ? roleAllowed.filter((tool) => isPlanAllowed(tool, { stage: planStage })) : roleAllowed;
+    // Child Run 能力白名单只收窄当前权限/模式，不提升权限；空数组表示无工具能力（只能直接回答/继续文本）。
+    if (run.kind === 'child' && Array.isArray(allowedCapabilities)) {
+      const allowSet = new Set(allowedCapabilities.map(String));
+      availableTools = availableTools.filter((tool) => allowSet.has(String(tool?.name ?? '')));
+    }
 
     activeLine = loadActiveLine(memberDir, sessionId);
     lineId = resumeMode && resumeState.lineId ? resumeState.lineId : activeLine.lineId;
@@ -336,8 +360,11 @@ export async function runCoordinator(options = {}) {
       const storedFingerprints = rs.promptFingerprints ?? snap?.promptFingerprints ?? null;
       if (storedFingerprints?.toolSchemaHashes && typeof storedFingerprints.toolSchemaHashes === 'object') {
         const stored = storedFingerprints.toolSchemaHashes;
+        // 同一工具定义变化才是真不匹配；Phase 5 child_run 是「可选委派能力」，崩溃前后 Host 是否注入它
+        // 只代表当前 Runtime 是否提供该能力，不当成既有工具的 schema 漂移。缺能力时该工具在恢复后不会被模型继续调用。
         const keys = new Set([...Object.keys(stored), ...Object.keys(currentToolSchemaHashes)]);
         for (const key of keys) {
+          if (key === 'child_run' && (stored[key] === undefined || currentToolSchemaHashes[key] === undefined)) continue;
           if (stored[key] !== currentToolSchemaHashes[key]) {
             throw Object.assign(new Error(`RESUME_TOOL_SCHEMA_MISMATCH:${key}`), { code: 'RESUME_TOOL_SCHEMA_MISMATCH', tool: key });
           }
@@ -783,6 +810,50 @@ export async function runCoordinator(options = {}) {
         await maybeCheckpoint('after_actions', { resumeInfo: { kind: 'model_loop' } });
       }
 
+      if (waitingResume && resumeState?.interruption?.kind === 'child_run') {
+        const interruption = resumeState.interruption;
+        const requestIds = Array.isArray(interruption.payload?.childRequestIds) ? interruption.payload.childRequestIds : [];
+        const projection = resumeState.projection;
+        for (const requestId of requestIds) {
+          const childReq = projection.childRequests?.[requestId] ?? null;
+          if (!childReq) throw Object.assign(new Error(`CHILD_REQUEST_MISSING:${requestId}`), { code: 'CHILD_REQUEST_MISSING' });
+          const childRunId = childReq.childRunId ?? null;
+          const result = (childRunId && projection.childResults?.[childRunId]) || Object.values(projection.childResults ?? {}).find((item) => item.requestId === requestId) || null;
+          if (!result) throw Object.assign(new Error(`CHILD_RESULT_MISSING:${requestId}`), { code: 'CHILD_RESULT_MISSING' });
+          const providerCallId = childReq.metadata?.providerCallId ?? childReq.providerCallId ?? null;
+          const note = JSON.stringify({
+            childRunId: result.childRunId, requestId, status: result.status, summary: result.summary,
+            output: result.output, artifactRefs: result.artifactRefs, error: result.error,
+          });
+          if (providerCallId) await appendToolMessageIdempotent(providerCallId, note);
+          const observation = createObservation({
+            runId: run.runId, actionId: null, stepId: childReq.parentStepId ?? null,
+            kind: 'child_result',
+            payload: {
+              status: result.status === 'completed' ? 'completed' : 'error',
+              childRunId: result.childRunId, childRequestId: requestId, resultStatus: result.status,
+              summary: result.summary, output: result.output, artifactRefs: result.artifactRefs,
+              error: result.error, text: note, historyPersisted: true, dispatched: true,
+            },
+            summary: String(result.summary ?? '').slice(0, 200), createdAt: nowIso(),
+            metadata: { providerCallId, modelStepId: childReq.metadata?.modelStepId ?? null, childRunId: result.childRunId },
+          });
+          await persistObservationEvent(observation, null);
+          collectObservation(observation);
+          adapter.emit({
+            type: 'child_result', childRunId: result.childRunId, childRequestId: requestId,
+            status: result.status, summary: result.summary, runId: run.runId, turnId, observationId: observation.observationId,
+          });
+        }
+        const waitStep = interruption.stepId ? steps.find((item) => item.stepId === interruption.stepId) : null;
+        if (waitStep && waitStep.status === 'waiting') {
+          const completed = transitionStep(waitStep, 'completed', { at: nowIso() });
+          const idx = steps.findIndex((item) => item.stepId === waitStep.stepId);
+          if (idx >= 0) steps[idx] = completed;
+          await persistStepEvent(completed, 'step/completed');
+        }
+      }
+
       if (waitingResume && resumeState?.interruption && !['approval', 'child_run'].includes(resumeState.interruption.kind)) {
         const resolution = resumeState.resolution ?? resumeState.resumeRequest?.resolution ?? {};
         const rawValue = resolution.answer ?? resolution.text ?? resolution.content ?? resolution.input ?? resolution;
@@ -879,7 +950,12 @@ export async function runCoordinator(options = {}) {
         await appendHistoryIdempotentLocked(memberDir, sessionId, [result.assistantMessage], { lineId });
         pendingRecords = new Map();
         const records = [];
+        const childDelegations = [];
         for (const request of result.actionRequests) {
+          if (request.tool === 'child_run' && childRunManager && run.kind !== 'child') {
+            childDelegations.push(request);
+            continue;
+          }
           const actionStepCreated = await createRunStep('action_execution');
           const actionStep = actionStepCreated.step;
           const createdAction = actionExecutor.createActionForRequest({
@@ -932,6 +1008,17 @@ export async function runCoordinator(options = {}) {
             input: JSON.stringify(safeArgs).slice(0, 600),
           });
         }
+        for (const request of childDelegations) {
+          const safeArgs = scrubToolInput(request.argsError ? {} : (request.args ?? {}));
+          adapter.emit({
+            type: 'tool_call', providerCallId: request.providerCallId, tool: 'child_run',
+            input: safeArgs, at: Date.now(), turnId, runId: run.runId,
+          });
+          appendEvent(memberDir, sessionId, {
+            type: 'tool/call', callId: request.providerCallId, providerCallId: request.providerCallId,
+            tool: 'child_run', turnId, runId: run.runId, input: JSON.stringify(safeArgs).slice(0, 600),
+          });
+        }
         await maybeCheckpoint('before_actions', { resumeInfo: { kind: 'action_batch' } });
 
         const finishRecord = finishActionRecord;
@@ -951,6 +1038,79 @@ export async function runCoordinator(options = {}) {
           }
         }
         await maybeCheckpoint('after_actions', { resumeInfo: { kind: 'model_loop' } });
+
+        if (childDelegations.length > 0) {
+          // 显式 Child Run 委派：先持久化 ChildRunRequest/子 Run，再让父 Run 进入 waiting/child_run。
+          const waitStepCreated = await createRunStep('waiting');
+          const waitStep = waitStepCreated.step;
+          const delegated = [];
+          for (const request of childDelegations) {
+            if (request.argsError) {
+              const note = `CHILD_RUN_REQUEST_INVALID:参数解析失败：${request.argsError}`;
+              await appendToolMessageIdempotent(request.providerCallId, note);
+              adapter.emit({ type: 'tool_result', providerCallId: request.providerCallId, status: 'error', result: note, outcome: 'not_dispatched', turnId, runId: run.runId, stepId: waitStep.stepId });
+              continue;
+            }
+            const args = request.args && typeof request.args === 'object' && !Array.isArray(request.args) ? request.args : {};
+            try {
+              const made = await childRunManager.requestChildRun({
+                parentSessionId: sessionId, parentRunId: run.runId, parentStepId: waitStep.stepId,
+                objective: args.objective, input: args.input ?? {}, contextRefs: args.contextRefs ?? [],
+                expectedOutput: args.expectedOutput ?? null, allowedCapabilities: args.allowedCapabilities ?? [],
+                providerCallId: request.providerCallId ?? null, modelStepId: modelStep.stepId ?? null,
+                memberId, persistence, schedule: false, now: nowIso(),
+              });
+              persistence = made.persistence ?? persistence;
+              delegated.push({ request: made.childRequest, providerCallId: request.providerCallId });
+              adapter.emit({
+                type: 'child_requested', childRequest: made.childRequest, childRunId: made.childRunId,
+                providerCallId: request.providerCallId, runId: run.runId, turnId, stepId: waitStep.stepId,
+              });
+            } catch (error) {
+              const note = `CHILD_RUN_REQUEST_REJECTED:${error?.code ?? 'CHILD_REQUEST_FAILED'}:${String(error?.message ?? error)}`;
+              await appendToolMessageIdempotent(request.providerCallId, note);
+              adapter.emit({ type: 'tool_result', providerCallId: request.providerCallId, status: 'error', result: note, outcome: 'not_dispatched', turnId, runId: run.runId, stepId: waitStep.stepId });
+            }
+          }
+          if (delegated.length > 0) {
+            const requestIds = delegated.map((item) => item.request.requestId).filter((id) => id);
+            const waited = await createInterruptionWait({
+              memberDir, sessionId, runId: run.runId, memberId, stepId: waitStep.stepId,
+              kind: 'child_run', reason: `等待 ${delegated.length} 个 Child Run`, requestedBy: 'model',
+              payload: {
+                childRequestIds: requestIds,
+                providerCallIds: delegated.map((item) => item.providerCallId).filter(Boolean),
+              },
+              now: nowIso(),
+            });
+            persistence = waited.persistence;
+            run = waited.run;
+            waitingReason = 'child_run';
+            await maybeCheckpoint('waiting', {
+              resumeInfo: {
+                kind: 'interruption', interruptionKind: 'child_run',
+                interruptionId: waited.interruption.interruptionId,
+                childRequestIds: requestIds,
+              },
+            });
+            if (toolJournal && !toolJournalFinished) { toolJournalFinished = true; try { toolJournal.finish('waiting'); } catch { /* ignore */ } }
+            adapter.emit({
+              type: 'status', phase: 'interruption_waiting', waitingReason: 'child_run',
+              interruptionId: waited.interruption.interruptionId, runId: run.runId, turnId,
+              stepId: waitStep.stepId, childRequestIds: requestIds,
+            });
+            // 父 Run 等待与 Checkpoint 已落盘，再调度子 Run（独立子 Session Actor + 同一 Scheduler 容量）。
+            try { await childRunManager.scheduleChildRequests(requestIds, { parentSessionId: sessionId, parentRunId: run.runId }); }
+            catch (error) { adapter.emit({ type: 'status', phase: 'child_schedule_failed', error: String(error?.message ?? error).slice(0, 200), runId: run.runId }); }
+            return {
+              ok: true, waiting: true, waitingReason: 'child_run', answer: '',
+              run, interruption: waited.interruption, childRequests: delegated.map((item) => item.request),
+              steps, actions: actionRecords.map((record) => record.action), observations,
+              runContext: context, context: null,
+            };
+          }
+          // 所有委派请求都被 runtime 拒绝：继续普通模型循环（错误已作为 tool message 回填）。
+        }
       }
     } catch (error) {
       if (error?.code === 'ACTION_AWAITING_APPROVAL' && error.approval && error.record) {
