@@ -160,3 +160,7 @@ my-agent（Agent Host）
 - Host 生命周期为 Generation + Drain：代码指纹变化时旧 generation 进入 draining（不接新请求、不杀在途任务），空闲后结束 stdin 优雅退出；新 generation 承担新请求。
 - 权限策略为严格白名单：restricted 只认已知 MCP 精确工具名，并行安全独立使用完全限定名白名单，`browser.launch` 是独立的受控例外；不信任远程 annotations/instructions。文件锁只在确认 owner PID 已退出时回收，并支持 fence 所有权校验；管理员提升进程启动与 taskkill 全异步。
 - MCP Client 支持 tools/list 分页与通知标脏（回合边界刷新）、多模态/嵌入资源/资源链接、outputSchema 基本校验与多工作区 Schema 一致性守卫；Prompt Composer 按 loadPolicy 装载，Trace 以 turnId/runId/stepId/callId 统一关联并仅记录 hash/来源摘要。
+
+## Phase 1 领域模型（2026-12-19）
+
+- 核心领域合同与旧数据兼容规则见 `docs/PHASE1-DOMAIN-MODEL.md`，ADR 见 `docs/adr/`，纯领域模块在 `kernel/domain/`（不依赖存储/模型/MCP/Toolkit）。本阶段只冻结对象/ID/状态机/事件映射，不改变运行路径与持久化方式。

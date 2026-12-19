@@ -2,8 +2,10 @@
 // 区分缺失、JSON 损坏、结构非法与读取错误；写入使用 tmp + fsync + 原子 rename，失败不覆盖原文件。
 import fs from 'node:fs';
 import path from 'node:path';
+import { TURN_STATUSES } from '../kernel/domain/states.mjs';
 
-export const JOURNAL_STATUSES = ['running', 'completed', 'failed', 'cancelled', 'interrupted'];
+// Turn Journal 状态沿用领域合同中的 Turn 状态（不是 Run 状态机）。
+export const JOURNAL_STATUSES = TURN_STATUSES;
 
 function safeId(value, label) {
   const text = String(value ?? '');

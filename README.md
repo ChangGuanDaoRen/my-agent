@@ -234,3 +234,7 @@ npm run ui:check    # 面板界面冒烟：连接共享 Chrome 的 CDP 127.0.0.1
 - **MCP 协议与内容完整性**（`kernel/mcp/client.mjs`、`kernel/mcp/manager.mjs`）：`tools/list` 支持 `nextCursor` 全分页、cursor 循环检测、按名去重保序；识别 JSON-RPC notification（`notifications/tools/list_changed` 标脏），只在回合边界 `refreshTools` 刷新增/改/删，通知不授权。结果支持 text/image/audio/resource_link/embedded resource/structuredContent；图片按魔数校验 MIME、base64 编码长度先检查；音频/二进制资源存 `temp/mcp-results/artifacts` 或明确说明模型不能直接读取；支持 `outputSchema` 基本校验（type/required/properties/items/enum/const/范围/anyOf/oneOf），失败抛 `MCP_OUTPUT_SCHEMA_INVALID`。多工作区执行前比较目标后端工具是否存在与 input/output schema 签名，不一致返回 `WORKSPACE_TOOL_SCHEMA_MISMATCH`。
 - **Prompt loadPolicy 生效与 Trace**：`kernel/prompt/composer.mjs` 按 `always / metadata-only / on-demand / task-match` 装载：MCP 长自述截为概览、Memory 仅在任务相关/规划/显式传入时加载、Handoff/Goals 依会话状态、research-plan 仅 planMode；meta.sections 增加 `loadReason`。`prompt/structure` 与事件携带 `turnId/runId/stepId/callId`、composerVersion、权限档位、researchPlan 与工具 Schema hash；不落 API Key/明文敏感参数。
 - **已知限制**：本地估算不是模型真实 tokenizer 计数；外部 MCP 自身不支持幂等时 Host 不能保证其副作用幂等，`outcome_unknown` 只能核实后继续；MCP `subscriptions/listen` 动态订阅未实现，仅支持工具列表变更通知在回合边界刷新；`outputSchema` 只实现常用 JSON Schema 子集；多工作区不一致工具目前暴露主定义并在调用时明确返回 mismatch（不做静默重路由）；文件工具路径检查仍非 OS 沙箱（TOCTOU 仍存在）；锁机制只覆盖本机文件锁；管理员真实 UAC 弹窗仍仅按 `docs/UAC-MANUAL-ACCEPTANCE.md` 人工验收，自动化使用 Direct 模式。
+
+## 领域模型合同（Phase 1）
+
+- Agent Runtime 2.0 Phase 1 的核心对象、ID、状态机、Event Envelope 与旧数据兼容合同见 `docs/PHASE1-DOMAIN-MODEL.md`；架构决策记录在 `docs/adr/ADR-001..005`；纯领域实现与统一入口为 `kernel/domain/index.mjs`。
