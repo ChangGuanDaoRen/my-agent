@@ -83,7 +83,7 @@
 | Phase 5.0 | 审计、领域对象、状态机、ADR、纯领域测试 | 已完成 |
 | Phase 5.1 | 通用 Interruption Runtime + 持久化 | 已完成（Interruption 文件/事件/Projection/Checkpoint/幂等解决/取消/扫描；审批与子任务接入在 5.2/5.4） |
 | Phase 5.2 | Approval 生命周期（策略/指纹/决策/失效） | 已完成（Action awaiting_approval → Approval/Interruption/Run waiting；恢复后重新校验与派发在 5.3） |
-| Phase 5.3 | 统一 Resume Coordinator 与崩溃恢复 | 待实施 |
+| Phase 5.3 | 统一 Resume Coordinator 与崩溃恢复 | 已完成（resolve/幂等/拒绝/应用/崩溃窗口扫描；Host 等待恢复经 Scheduler/Actor；待审批无决策保持等待） |
 | Phase 5.4 | 单 Child Run 生命周期 | 待实施 |
 | Phase 5.5 | 多 Child Run 聚合、取消、恢复 | 待实施 |
 | Phase 5.6 | API / UI / Trace 与全量验收 | 待实施 |

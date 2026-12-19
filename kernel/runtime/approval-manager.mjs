@@ -138,11 +138,14 @@ export async function decideApproval({
 
 export async function invalidateApproval({
   memberDir, sessionId, runId, approvalId, reason = 'invalidated', now = null,
+  persistence: providedPersistence = null,
 } = {}) {
   assertSessionId(sessionId);
   assertDomainId('run', runId);
   assertDomainId('approval', approvalId);
-  const state = loadRunState({ memberDir, sessionId, runId });
+  const state = providedPersistence
+    ? { ok: true, projection: providedPersistence.projection, run: providedPersistence.projection.run, persistence: providedPersistence }
+    : loadRunState({ memberDir, sessionId, runId });
   if (!state.ok) throw runtimeError(state.code ?? 'RUN_LOAD_FAILED', state.error ?? state.code);
   const current = state.projection.approvals?.[approvalId];
   if (!current) throw runtimeError('APPROVAL_NOT_FOUND', `Approval 不存在：${approvalId}`);

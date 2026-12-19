@@ -34,7 +34,7 @@ export const STEP_TERMINAL_STATES = freezeList(['completed', 'failed', 'cancelle
 export const STEP_TRANSITIONS = freezeMap({
   pending: ['running', 'waiting', 'skipped', 'cancelled'],
   running: ['waiting', 'completed', 'failed', 'cancelled'],
-  waiting: ['running', 'completed', 'failed', 'cancelled'],
+  waiting: ['running', 'completed', 'failed', 'cancelled', 'skipped'],
   completed: [],
   failed: [],
   cancelled: [],

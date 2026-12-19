@@ -73,7 +73,7 @@ export function createRunPersistence({
       'run/completed', 'run/failed', 'run/cancelled', 'checkpoint/created', 'recovery/applied',
       'interruption/created', 'interruption/resolved', 'interruption/cancelled',
       'approval/requested', 'approval/decided', 'approval/invalidated',
-      'run/resume_requested', 'run/resume_rejected', 'child/requested', 'child/result_recorded', 'child/cancelled',
+      'run/resume_requested', 'run/resume_applied', 'run/resume_rejected', 'child/requested', 'child/result_recorded', 'child/cancelled',
     ].includes(type));
     if (!appended.duplicate && milestone) {
       try {

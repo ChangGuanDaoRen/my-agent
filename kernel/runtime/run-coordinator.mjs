@@ -10,7 +10,7 @@ import { isParallelReadOnly, isPlanAllowed, isToolAllowedForMember } from '../mc
 import { permissionLevelOf } from '../permissions.mjs';
 import { composeSystemPrompt } from '../prompt/composer.mjs';
 import { sessionExecutionContext } from '../execution-context.mjs';
-import { appendHistoryIdempotentLocked, appendEvent, loadHistory, historyCounts } from '../session.mjs';
+import { appendHistoryIdempotentLocked, appendEvent, loadHistory, historyCounts, hasToolResult } from '../session.mjs';
 import { loadActiveLine } from '../conversation.mjs';
 import { defaultHookRegistry } from '../hooks.mjs';
 import { queueFileOf, takeQueue, appendQueueMany } from '../queue.mjs';
@@ -20,7 +20,7 @@ import {
   buildContextPlan, partsFromPromptSections, evaluateRequestBudget,
 } from '../context/index.mjs';
 import {
-  createRun, transitionRun, createStep, transitionStep,
+  createRun, transitionRun, createStep, transitionStep, createObservation,
 } from '../domain/index.mjs';
 import { createRunContext, bindRunContextRuntime } from './run-context.mjs';
 import { createLegacyEventAdapter } from './legacy-event-adapter.mjs';
@@ -33,7 +33,8 @@ import { noteToolMessage, journalToolMessage } from './tool-result.mjs';
 import { createRunPersistence } from './run-persistence.mjs';
 import { createCheckpointForRun } from './checkpoint-store.mjs';
 import { createInterruptionWait } from './interruption-runtime.mjs';
-import { createApprovalRequest, invalidateApproval } from './approval-manager.mjs';
+import { createApprovalRequest, invalidateApproval, latestApprovalForAction } from './approval-manager.mjs';
+import { approvalMatchesAction, evaluateActionPolicy } from './action-policy.mjs';
 
 // 保持用户要求：不设全局步数/重复/连续上限（保留常量名便于查阅）。
 export const DEFAULT_MAX_STEPS = Infinity;
@@ -90,6 +91,7 @@ export async function runCoordinator(options = {}) {
   let run;
   let persistence;
   let effectiveTaskId = taskId ?? null;
+  let waitingResume = false;
   if (resumeMode) {
     const rs = resumeState;
     if (!rs?.run || !rs?.projection) throw Object.assign(new Error('RESUME_STATE_INVALID:缺少 run/projection'), { code: 'RESUME_STATE_INVALID' });
@@ -97,7 +99,12 @@ export async function runCoordinator(options = {}) {
     if (run.memberId !== memberId || run.sessionId !== sessionId) {
       throw Object.assign(new Error(`RESUME_IDENTITY_MISMATCH:${run.memberId}/${run.sessionId}`), { code: 'RESUME_IDENTITY_MISMATCH' });
     }
-    if (run.status !== 'interrupted') {
+    waitingResume = rs.waitingResume === true || run.status === 'waiting';
+    if (waitingResume) {
+      if (run.status !== 'waiting') {
+        throw Object.assign(new Error(`RUN_NOT_WAITING:${run.status}`), { code: 'RUN_NOT_WAITING', status: run.status });
+      }
+    } else if (run.status !== 'interrupted') {
       throw Object.assign(new Error(`RUN_NOT_RESUMABLE:${run.status}`), { code: 'RUN_NOT_RESUMABLE' });
     }
     turnId = run.turnId;
@@ -191,6 +198,7 @@ export async function runCoordinator(options = {}) {
   let consecutiveSameTool = 0;
   const steps = [];
   const actionRecords = [];
+  const pendingResumeActions = [];
   const observations = [];
   const persistedStepEvents = new Set();
   const recordedObservations = new Set();
@@ -386,7 +394,8 @@ export async function runCoordinator(options = {}) {
         const requestText = typeof text === 'string' ? text : '';
         if (requestText !== '') {
           const last = activeLine.messages[activeLine.messages.length - 1];
-          const already = last?.role === 'user' && JSON.stringify(last.content) === JSON.stringify(requestText);
+          const alreadyInHistory = waitingResume && contextHistory.some((m) => m?.role === 'user' && JSON.stringify(m.content ?? '').includes(requestText));
+          const already = alreadyInHistory || (last?.role === 'user' && JSON.stringify(last.content) === JSON.stringify(requestText));
           if (!already) {
             const vision = withVision(requestText, llm.model, attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
             const userMessage = { role: 'user', content: vision?.parts ?? vision?.text ?? requestText };
@@ -403,12 +412,17 @@ export async function runCoordinator(options = {}) {
       for (const actionId of rs.projection.actionOrder ?? Object.keys(rs.projection.actions ?? {})) {
         const action = rs.projection.actions?.[actionId];
         if (!action) continue;
-        if (!['succeeded', 'failed_confirmed', 'not_dispatched', 'cancelled'].includes(action.status)) {
+        const terminalAction = ['succeeded', 'failed_confirmed', 'not_dispatched', 'cancelled'].includes(action.status);
+        const resumablePending = waitingResume && ['awaiting_approval', 'proposed'].includes(action.status);
+        if (!terminalAction && !resumablePending) {
           throw Object.assign(new Error(`RESUME_PENDING_ACTION:${actionId}:${action.status}`), { code: 'RESUME_PENDING_ACTION', actionId, status: action.status });
         }
         const stepInfo = restoredStepById.get(action.stepId) ?? { item: null, index: -1 };
         const observation = rs.projection.observationOrder?.map((id) => rs.projection.observations[id]).find((item) => item?.actionId === actionId) ?? null;
-        actionRecords.push({
+        const approval = resumablePending
+          ? (latestApprovalForAction({ state: { projection: rs.projection }, actionId }) ?? null)
+          : null;
+        const record = {
           request: { providerCallId: action.providerCallId, tool: action.name, args: action.input ?? {}, argumentsText: JSON.stringify(action.input ?? {}), argsError: null },
           providerCallId: action.providerCallId,
           toolName: action.name,
@@ -419,9 +433,12 @@ export async function runCoordinator(options = {}) {
           stepIndex: stepInfo.index,
           modelStepId: action.metadata?.modelStepId ?? null,
           observation,
-          finalized: true,
+          ...(approval ? { approval, approvalId: approval.approvalId } : {}),
+          finalized: terminalAction,
           persistedActionEvents: new Set(['action/proposed']),
-        });
+        };
+        actionRecords.push(record);
+        if (resumablePending) pendingResumeActions.push(record);
       }
       for (const observationId of rs.projection.observationOrder ?? Object.keys(rs.projection.observations ?? {})) {
         const observation = rs.projection.observations?.[observationId];
@@ -637,15 +654,150 @@ export async function runCoordinator(options = {}) {
       onApprovalInvalidated: async ({ record, approval, reason }) => {
         if (!approval?.approvalId) return;
         try {
-          const result = await invalidateApproval({ memberDir, sessionId, runId: run.runId, approvalId: approval.approvalId, reason: reason ?? 'invalidated' });
+          const result = await invalidateApproval({ memberDir, sessionId, runId: run.runId, approvalId: approval.approvalId, reason: reason ?? 'invalidated', persistence });
           record.approval = result.approval;
         } catch { /* 审批失效事件失败不掩盖当前拒绝 */ }
       },
     });
 
+    const finishActionRecord = async (outcome) => {
+      const record = outcome.record;
+      const result = await actionExecutor.finalize(outcome);
+      collectObservation(result.observation);
+      record.step = actionExecutor.finalizeStep(record);
+      replaceStep(record.stepIndex, record.step);
+      await persistStepTerminal(record.step);
+      pendingRecords.delete(record.providerCallId);
+      return result;
+    };
+
+    const appendToolMessageIdempotent = async (callId, note) => {
+      const toolMessage = { role: 'tool', tool_call_id: callId, content: note };
+      const inMessages = messages.some((m) => m?.role === 'tool' && String(m.tool_call_id) === String(callId));
+      if (!inMessages && !hasToolResult(memberDir, sessionId, callId)) {
+        messages.push(toolMessage);
+        await appendHistoryIdempotentLocked(memberDir, sessionId, [toolMessage], { lineId });
+      } else if (!inMessages) {
+        messages.push(toolMessage);
+      }
+      return toolMessage;
+    };
+
+    const handleApprovalNonDispatch = async (record, { decision, approval, code = '', reason = '', note = '' } = {}) => {
+      const callId = record.providerCallId;
+      const finalNote = note || (decision === 'denied'
+        ? `审批被拒绝：工具未派发（未执行，无副作用）：${record.toolName}`
+        : `审批已失效：工具未派发（未执行，无副作用）：${code || 'APPROVAL_INVALID'}${reason ? `:${reason}` : ''}`);
+      actionExecutor.transitionAction(record, 'not_dispatched', { at: nowIso() });
+      await persistActionEvent('action/not_dispatched', record);
+      record.step = actionExecutor.finalizeStep(record);
+      replaceStep(record.stepIndex, record.step);
+      await persistStepTerminal(record.step);
+      const observation = createObservation({
+        runId: run.runId, actionId: record.action.actionId, stepId: record.step?.stepId ?? null,
+        kind: 'approval_decision',
+        payload: {
+          status: decision === 'denied' ? 'denied' : 'invalidated', decision: decision === 'denied' ? 'denied' : 'invalidated',
+          approvalId: approval?.approvalId ?? record.approval?.approvalId ?? null,
+          actionId: record.action.actionId, tool: record.toolName, text: finalNote,
+          dispatched: false, historyPersisted: true, ...(code ? { code } : {}), ...(reason ? { reason } : {}),
+        },
+        summary: finalNote.slice(0, 200), createdAt: nowIso(),
+        metadata: { providerCallId: callId, modelStepId: record.modelStepId ?? null, approvalId: approval?.approvalId ?? null },
+      });
+      record.observation = observation;
+      await appendToolMessageIdempotent(callId, finalNote);
+      await persistObservationEvent(observation, record);
+      await persistActionEvent('action/result_persisted', record);
+      if (toolJournal) {
+        try {
+          toolJournal.setCall(callId, {
+            turnId: journalTurnId, runId: run.runId, stepId: record.step?.stepId ?? null,
+            modelStepId: record.modelStepId ?? null, callId, providerCallId: callId,
+            actionId: record.action.actionId, tool: record.toolName,
+            state: 'not_dispatched', status: 'error', finishedAt: nowIso(),
+            actionState: record.action.status, approvalId: approval?.approvalId ?? null,
+            resultMessage: journalToolMessage({ content: finalNote }), historyPersisted: true,
+            observationId: observation.observationId, observation,
+          });
+        } catch { /* 日志写失败保留 Observation 事实 */ }
+      }
+      collectObservation(observation);
+      adapter.emit({
+        type: 'approval_resolved', decision: decision === 'denied' ? 'denied' : 'invalidated',
+        approvalId: approval?.approvalId ?? null, actionId: record.action.actionId,
+        tool: record.toolName, dispatched: false, text: finalNote,
+        runId: run.runId, turnId, stepId: record.step?.stepId ?? null, observationId: observation.observationId,
+      });
+      adapter.emit({
+        type: 'tool_result', providerCallId: callId, actionId: record.action.actionId,
+        observationId: observation.observationId, status: 'error', result: finalNote, outcome: 'not_dispatched',
+        turnId, runId: run.runId, stepId: record.step?.stepId ?? null, modelStepId: record.modelStepId ?? null,
+      });
+    };
+
     try {
       // 初始安全边界：用户消息已持久化，尚未创建模型生成 Step。
       await maybeCheckpoint('before_model', { resumeInfo: { kind: 'model_loop' } });
+
+      if (waitingResume && pendingResumeActions.length > 0) {
+        for (const record of pendingResumeActions) {
+          const approval = record.approval ?? latestApprovalForAction({ state: { projection: resumeState.projection }, actionId: record.action.actionId });
+          const resolutionDecision = resumeState?.resolution?.decision ?? null;
+          if (approval && (approval.status === 'denied' || resolutionDecision === 'denied')) {
+            await handleApprovalNonDispatch(record, { decision: 'denied', approval });
+            continue;
+          }
+          if (approval) {
+            const check = approvalMatchesAction(approval, record.action);
+            if (!check.ok) {
+              if (['approved', 'pending'].includes(approval.status)) {
+                try {
+                  const inv = await invalidateApproval({ memberDir, sessionId, runId: run.runId, approvalId: approval.approvalId, reason: check.reason ?? check.code, persistence });
+                  record.approval = inv.approval;
+                } catch { /* 失效记录失败仍绝不派发 */ }
+              }
+              await handleApprovalNonDispatch(record, { decision: 'invalidated', approval, code: check.code, reason: check.reason });
+              continue;
+            }
+            // 恢复/派发前重新执行当前权限、会话模式与工具策略；历史审批不能绕过当前策略。
+            const currentTool = tools.find((item) => item?.name === record.toolName) ?? null;
+            const currentPolicy = evaluateActionPolicy({
+              member: turnMember, tool: currentTool, toolName: record.toolName,
+              allowedTools: chatTools, allTools: tools, planMode, planStage,
+            });
+            if (currentPolicy.effect === 'deny') {
+              if (['approved', 'pending'].includes(approval.status)) {
+                try {
+                  const inv = await invalidateApproval({ memberDir, sessionId, runId: run.runId, approvalId: approval.approvalId, reason: currentPolicy.reason, persistence });
+                  record.approval = inv.approval;
+                } catch { /* ignore */ }
+              }
+              await handleApprovalNonDispatch(record, { decision: 'invalidated', approval, code: currentPolicy.code ?? 'TOOL_POLICY_DENIED', reason: currentPolicy.reason });
+              continue;
+            }
+          }
+          const outcome = await actionExecutor.dispatch(record, { approval: approval?.status === 'approved' ? approval : undefined });
+          await finishActionRecord(outcome);
+        }
+        await maybeCheckpoint('after_actions', { resumeInfo: { kind: 'model_loop' } });
+      }
+
+      if (waitingResume && resumeState?.interruption && !['approval', 'child_run'].includes(resumeState.interruption.kind)) {
+        const resolution = resumeState.resolution ?? resumeState.resumeRequest?.resolution ?? {};
+        const rawValue = resolution.answer ?? resolution.text ?? resolution.content ?? resolution.input ?? resolution;
+        const valueText = typeof rawValue === 'string' ? rawValue : JSON.stringify(rawValue);
+        const content = `（等待${resumeState.interruption.kind}已解决）${valueText}`;
+        const history = loadHistory(memberDir, sessionId);
+        const exists = history.some((m) => m?.role === 'user' && JSON.stringify(m.content ?? '').includes(content));
+        if (!exists) {
+          const msg = { role: 'user', content };
+          messages.push(msg);
+          await appendHistoryIdempotentLocked(memberDir, sessionId, [msg], { lineId });
+        } else if (!messages.some((m) => m?.role === 'user' && JSON.stringify(m.content ?? '').includes(content))) {
+          messages.push({ role: 'user', content });
+        }
+      }
 
       const maxSteps = Number.isInteger(llm.maxSteps) && llm.maxSteps > 0 ? llm.maxSteps : DEFAULT_MAX_STEPS;
       for (step = 1; ; step += 1) {
@@ -782,16 +934,7 @@ export async function runCoordinator(options = {}) {
         }
         await maybeCheckpoint('before_actions', { resumeInfo: { kind: 'action_batch' } });
 
-        const finishRecord = async (outcome) => {
-          const record = outcome.record;
-          const result = await actionExecutor.finalize(outcome);
-          collectObservation(result.observation);
-          record.step = actionExecutor.finalizeStep(record);
-          replaceStep(record.stepIndex, record.step);
-          await persistStepTerminal(record.step);
-          pendingRecords.delete(record.providerCallId);
-          return result;
-        };
+        const finishRecord = finishActionRecord;
 
         if (records.length > 1 && records.every((record) => isParallelReadOnly(record.toolName))) {
           const outcomes = await Promise.allSettled(records.map((record) => actionExecutor.dispatch(record)));

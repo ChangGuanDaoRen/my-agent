@@ -55,6 +55,7 @@ export const RUN_EVENT_TYPES = Object.freeze([
   'approval/decided',
   'approval/invalidated',
   'run/resume_requested',
+  'run/resume_applied',
   'run/resume_rejected',
   'child/requested',
   'child/result_recorded',
@@ -473,13 +474,14 @@ export function applyRunEvent(projectionInput, rawEvent) {
     }
     projection.resumeRequests[request.resumeRequestId] = clone(request);
     projection.resumeRequestOrder.push(request.resumeRequestId);
-  } else if (event.type === 'run/resume_rejected') {
-    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'run/resume_rejected 之前必须有 Run');
+  } else if (event.type === 'run/resume_applied' || event.type === 'run/resume_rejected') {
+    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', `${event.type} 之前必须有 Run`);
     const request = validateResumeRequest(payload.resumeRequest);
     const old = projection.resumeRequests[request.resumeRequestId];
     if (!old) throw fail('RUN_PROJECTION_RESUME_MISSING', `ResumeRequest 不存在：${request.resumeRequestId}`);
     if (request.runId !== projection.runId || old.runId !== request.runId) throw fail('RUN_PROJECTION_RESUME_RUN_MISMATCH', 'ResumeRequest.runId 不一致');
-    if (request.status !== 'rejected') throw fail('RUN_PROJECTION_RESUME_EVENT_MISMATCH', 'run/resume_rejected 必须为 rejected');
+    const target = event.type === 'run/resume_applied' ? 'applied' : 'rejected';
+    if (request.status !== target) throw fail('RUN_PROJECTION_RESUME_EVENT_MISMATCH', `${event.type} 必须为 ${target}`);
     if (old.status !== 'pending') throw fail('RUN_PROJECTION_RESUME_TERMINAL', `ResumeRequest 已处于 ${old.status}`);
     projection.resumeRequests[request.resumeRequestId] = clone(request);
   } else if (event.type === 'child/requested') {

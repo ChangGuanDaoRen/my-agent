@@ -6,12 +6,13 @@ import readline from 'node:readline';
 import { createSessionActor } from './session-actor.mjs';
 import { createScheduler, normalizeMaxConcurrentSessions, DEFAULT_MAX_CONCURRENT_SESSIONS } from './scheduler.mjs';
 import { createRuntimePool } from './runtime-pool.mjs';
-import { ownerFromEnv, releaseRunOwnership } from './run-owner.mjs';
+import { ownerFromEnv, releaseRunOwnership, claimRunOwnership } from './run-owner.mjs';
 import { admitRun, cancelQueuedRun, failQueuedRun } from './run-admission.mjs';
 import { bootstrapRecovery } from './recovery-bootstrap.mjs';
 import { createInvocationContext, runWithInvocationContext } from './run-context.mjs';
 import { runCoordinator } from './run-coordinator.mjs';
 import { resumeRun } from './run-recovery.mjs';
+import { resumeWaitingRun, recoverPendingWaitingJobs } from './resume-coordinator.mjs';
 import { sessionExecutionContext, executionCwd } from '../execution-context.mjs';
 import { buildMcpServers } from '../mcp-servers.mjs';
 
@@ -92,6 +93,20 @@ export function createHostService({
   function notifyError(item, error) {
     const aborted = error?.name === 'AbortError';
     emitFinalOnce(item, { reason: aborted ? 'stopped' : 'error', error: aborted ? '已停止' : String(error?.message ?? error) });
+    emitTurnDoneOnce(item);
+  }
+  function notifyWaiting(item, result, sessionId = item.sessionId) {
+    if (item.finalEmitted) return;
+    const waitingReason = result?.waitingReason ?? result?.interruption?.kind ?? 'interruption';
+    const interruption = result?.interruption ?? null;
+    const approval = result?.approval ?? null;
+    item.finalEmitted = true;
+    emitTurn(item.eventId, {
+      type: 'final', sessionId, reason: { kind: 'waiting', waitingReason }, text: '', error: '',
+      waiting: true, waitingReason, runId: result?.run?.runId ?? item.runId ?? null,
+      interruptionId: interruption?.interruptionId ?? null,
+      approvalId: approval?.approvalId ?? interruption?.payload?.approvalId ?? null,
+    });
     emitTurnDoneOnce(item);
   }
 
@@ -242,6 +257,70 @@ export function createHostService({
     });
   }
 
+  async function executeUnifiedResume(actor, item, { signal }) {
+    const emitTurnForRequest = (event) => emitTurn(item.eventId, event);
+    const sessionId = item.sessionId;
+    const runId = item.runId;
+    const inv = createInvocationContext({
+      memberId: item.memberId ?? null, sessionId, runId, requestId: item.eventId,
+      emit: emitTurnForRequest, signal, memberDir,
+    });
+    return runWithInvocationContext(inv, async () => {
+      let lease = null;
+      let claimed = false;
+      try {
+        const member = readJson(path.join(memberDir, 'member.json'));
+        if (!member) throw new Error(`MEMBER_NOT_FOUND:${memberDir}`);
+        inv.memberId = member.id ?? inv.memberId;
+        const { model, executionContext, turnMember } = await prepareTurnContext({
+          member, sessionId, emitTurnForRequest, signal,
+        });
+        inv.member = turnMember;
+        inv.executionContext = executionContext;
+        inv.model = model;
+        if (resolvedOwner) {
+          const claim = await claimRunOwnership({ memberDir, sessionId, runId, owner: resolvedOwner, allowCreate: false, allowTakeover: true });
+          if (!claim.claimed) {
+            return { ok: false, outcome: 'blocked', code: claim.code ?? 'RUN_OWNER_CLAIM_FAILED', error: claim.error ?? '无法接管等待 Run 的 Owner' };
+          }
+          claimed = true;
+        }
+        lease = await pool.acquire({ member: turnMember, memberDir, root });
+        emitTurnForRequest({ type: 'status', phase: 'running', sessionId });
+        const result = await resumeWaitingRun({
+          memberDir, sessionId, runId, resumeRequestId: item.resumeRequestId ?? null,
+          member: turnMember, llm: model, runtime: lease.runtime, emit: emitTurnForRequest, signal,
+          options: { requestId: item.eventId },
+        });
+        if (result?.waiting) {
+          notifyWaiting(item, result, sessionId);
+          return result;
+        }
+        if (!result?.ok || result?.outcome === 'error' || result?.outcome === 'blocked') {
+          const detail = result?.error ?? result?.code ?? `RESUME_${result?.outcome ?? 'FAILED'}`;
+          if (!item.finalEmitted) emitFinalOnce(item, { reason: 'error', error: String(detail), sessionId });
+          return result;
+        }
+        if (result?.duplicate && result?.outcome === 'terminal') return result;
+        if (result && result.ok) {
+          emitTurn(item.eventId, {
+            type: 'final', sessionId, turnId: result.run?.turnId ?? null, runId: result.run?.runId ?? runId,
+            reason: { kind: 'completed' }, text: result.answer ?? '', resumed: true,
+            ...(result.run?.turnId ? { turnId: result.run.turnId } : {}),
+          });
+          emitTurnDoneOnce(item);
+        }
+        return result;
+      } catch (error) {
+        if (!item.finalEmitted) emitFinalOnce(item, { reason: error?.name === 'AbortError' ? 'stopped' : 'error', error: String(error?.message ?? error), sessionId });
+        return { ok: false, error: String(error?.message ?? error) };
+      } finally {
+        try { lease?.release(); } catch { /* ignore */ }
+        if (claimed) { try { await releaseRunOwnership({ memberDir, sessionId, runId, owner: resolvedOwner }); } catch { /* ignore */ } }
+      }
+    });
+  }
+
   async function executeItem(actor, item, { signal }) {
     const emitTurnForRequest = (event) => emitTurn(item.eventId, event);
     try {
@@ -251,8 +330,19 @@ export function createHostService({
         return { stopped: true };
       }
       emitTurnForRequest({ type: 'status', phase: 'running', sessionId: item.sessionId });
-      if (item.kind === 'resume') return await executeResume(actor, item, { signal });
-      return await executeAdmitted(actor, item, { signal });
+      if (item.kind === 'waiting_resume') {
+        const result = await executeUnifiedResume(actor, item, { signal });
+        if (result?.waiting) notifyWaiting(item, result, item.sessionId);
+        return result;
+      }
+      if (item.kind === 'resume') {
+        const result = await executeResume(actor, item, { signal });
+        if (result?.waiting) notifyWaiting(item, result, item.sessionId);
+        return result;
+      }
+      const result = await executeAdmitted(actor, item, { signal });
+      if (result?.waiting) notifyWaiting(item, result, item.sessionId);
+      return result;
     } catch (error) {
       if (!item.finalEmitted) notifyError(item, error);
       else emitTurnDoneOnce(item);
@@ -261,12 +351,36 @@ export function createHostService({
       if (item.kind === 'queued' || item.kind === 'resume') {
         if (item.runId) recoverySubmitted.delete(item.runId);
       }
+      if (item.kind === 'waiting_resume' && item.runId && item.resumeRequestId) {
+        recoverySubmitted.delete(`resume:${item.runId}:${item.resumeRequestId}`);
+      }
       emitTurnDoneOnce(item);
     }
   }
 
   async function enqueueRecovered(job) {
     if (!job || !job.runId || !job.sessionId) return false;
+    if (job.kind === 'waiting_resume') {
+      if (!job.resumeRequestId) return false;
+      const key = `resume:${job.runId}:${job.resumeRequestId}`;
+      if (recoverySubmitted.has(key)) return true;
+      if (!SESSION_ID_RE.test(job.sessionId)) {
+        reportDiagnostic({ code: 'RECOVERY_BAD_SESSION_ID', sessionId: job.sessionId, runId: job.runId });
+        return false;
+      }
+      recoverySubmitted.add(key);
+      const actor = getOrCreateActor(job.sessionId, job.memberId ?? null);
+      const eventId = `resume-${job.resumeRequestId}`;
+      const item = {
+        requestId: eventId, eventId, sessionId: job.sessionId,
+        kind: 'waiting_resume', runId: job.runId, resumeRequestId: job.resumeRequestId,
+        ready: true, canceled: false, admitting: false,
+        memberId: job.memberId ?? null, request: job.request ?? null,
+        addedForRecovery: true, admittedRun: null, recovery: null,
+      };
+      actor.enqueue(item);
+      return true;
+    }
     if (recoverySubmitted.has(job.runId)) return true;
     if (!SESSION_ID_RE.test(job.sessionId)) {
       reportDiagnostic({ code: 'RECOVERY_BAD_SESSION_ID', sessionId: job.sessionId, runId: job.runId });
@@ -297,6 +411,14 @@ export function createHostService({
           memberDir, owner: resolvedOwner, memberId: resolvedOwner?.memberId ?? null,
           enqueue: enqueueRecovered, onDiagnostic: reportDiagnostic,
         });
+        // Phase 5.3：等待恢复只处理已有持久决策/ResumeRequest；无决策审批与 outcome_reconciliation 继续保持阻断。
+        const waiting = await recoverPendingWaitingJobs({ memberDir });
+        for (const diag of waiting.diagnostics ?? []) reportDiagnostic({ code: diag.code ?? 'WAITING_RECOVERY_DIAGNOSTIC', ...diag });
+        let waitingEnqueued = 0;
+        for (const job of waiting.jobs ?? []) {
+          if (await enqueueRecovered(job)) waitingEnqueued += 1;
+        }
+        result.waitingRecovery = { jobs: (waiting.jobs ?? []).length, enqueued: waitingEnqueued, diagnostics: waiting.diagnostics ?? [] };
         service.lastBootstrap = result;
         service.bootstrapError = null;
         return result;
