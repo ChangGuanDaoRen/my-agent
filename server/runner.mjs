@@ -236,11 +236,19 @@ function finishTurn(member, session, text, answer, error, steps, emit, ok, attac
 
 function spawnHost(member) {
   const cwd = member.cwd ?? member.workspace;
+  const generationId = nextGenerationId++;
+  const hostId = `host-${member.id}-gen-${generationId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const hostEnv = {
+    ...memberEnv(member),
+    MY_AGENT_HOST_GENERATION: String(generationId),
+    MY_AGENT_HOST_ID: hostId,
+    ...(process.env.MY_AGENT_MAX_CONCURRENT_SESSIONS ? { MY_AGENT_MAX_CONCURRENT_SESSIONS: String(process.env.MY_AGENT_MAX_CONCURRENT_SESSIONS) } : {}),
+  };
   let child;
   try {
     child = spawn(process.execPath, [path.join(CODE_ROOT, 'kernel', 'main.mjs'), '--serve'], {
       cwd,
-      env: memberEnv(member),
+      env: hostEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -262,7 +270,8 @@ function spawnHost(member) {
     // Host Generation / Drain 生命周期：active → draining → stopping → dead；draining 不接新请求但不杀在途任务。
     state: 'active',
     acceptingRequests: true,
-    generationId: nextGenerationId++,
+    generationId,
+    hostId,
     drainingReason: null,
     // 启动耗时：从 spawn 到第一个事件，用于「连接慢」的拆分。
     createdAt: Date.now(),
@@ -293,7 +302,7 @@ function spawnHost(member) {
       } catch {
         continue;
       }
-      const waiter = host.pending.get(event.id);
+      const waiter = host.pending.get(event.requestId ?? event.id);
       if (!waiter) continue;
       if (host.readyMs === null) host.readyMs = Date.now() - host.createdAt;
       if (event.type === 'turn_done') {
@@ -329,6 +338,7 @@ function spawnHost(member) {
 
   // 暴露给「让 host 失效」的路径用：写失败/进程崩了之后要一次性结束它身上所有 pending，
   // 不能让别的会话一直挂着等一个已经坏掉的进程。
+  host.owner = { pid: child.pid ?? null, generationId, hostId, memberId: member.id };
   host.rejectAll = rejectAll;
   hosts.set(member.id, host);
   return host;

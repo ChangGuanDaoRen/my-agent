@@ -18,11 +18,14 @@ test('端口占用/无权限提示使用 PORT 常量，不再写死 8788/8790 �
   assert.match(src, /MY_AGENT_PANEL_PORT \?\? 8790/, '默认端口仍是 8790');
 });
 
-test('runtime 源码指纹：main 与 elevated-worker 共用同一函数，runtime key 都纳入指纹', () => {
+test('runtime 源码指纹：Host 入口/常驻 Runtime Pool 与 elevated-worker 共用同一函数，runtime key 都纳入指纹', () => {
   const main = fs.readFileSync(path.join(ROOT, 'kernel', 'main.mjs'), 'utf8');
+  const pool = fs.readFileSync(path.join(ROOT, 'kernel', 'runtime', 'runtime-pool.mjs'), 'utf8');
   const elevated = fs.readFileSync(path.join(ROOT, 'kernel', 'elevated-worker.mjs'), 'utf8');
   assert.match(main, /import \{ runtimeFingerprint \} from '\.\/runtime-fingerprint\.mjs'/);
   assert.match(elevated, /import \{ runtimeFingerprint \} from '\.\/runtime-fingerprint\.mjs'/);
-  assert.match(main, /code: runtimeFingerprint\(\)/, 'main 的 runtime key 必须含源码指纹');
+  assert.match(main, /serveHost\(/, 'main 常驻模式委托 Host Service / Runtime Pool');
+  assert.match(pool, /import \{ runtimeFingerprint as readCodeFingerprint \} from '\.\.\/runtime-fingerprint\.mjs'/);
+  assert.match(pool, /code: codeFingerprint \?\? readCodeFingerprint\(\)/, 'Runtime Pool 的静态 runtime key 必须含源码指纹');
   assert.match(elevated, /code: runtimeFingerprint\(\)/, 'elevated-worker 的 runtime key 必须含源码指纹');
 });

@@ -98,7 +98,10 @@ test('RunContext：显式、独立、捕获 Session ID，不依赖全局 lastSes
 
   const mainSource = fs.readFileSync(path.join(HERE, '..', 'kernel', 'main.mjs'), 'utf8');
   assert.equal(mainSource.includes('lastSessionId'), false, '常驻 Host 不得用 lastSessionId 全局变量取当前 Session');
-  assert.match(mainSource, /getSessionId:\s*\(\)\s*=>\s*sessionId/);
+  assert.equal(/getSessionId:\s*\(\)\s*=>\s*sessionId/.test(mainSource), false, 'Runtime 不得捕获单个请求的 sessionId 闭包');
+  assert.match(mainSource, /serveHost\(/, '常驻 Host 应委托 invocation-scoped Host Service');
+  const poolSource = fs.readFileSync(path.join(HERE, '..', 'kernel', 'runtime', 'runtime-pool.mjs'), 'utf8');
+  assert.match(poolSource, /currentInvocationContext\(\)/, '共享 Runtime 的动态 getter/emitter 必须读取当前调用上下文');
 });
 
 test('Agent Loop：一次模型生成返回结构化 Action Requests，不执行工具、不写 Journal、不创建 Step', async () => {

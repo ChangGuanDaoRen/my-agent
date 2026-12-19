@@ -70,7 +70,7 @@ function domainIsTerminal(status) {
 export async function runCoordinator(options = {}) {
   const {
     member = {}, memberDir = '', sessionId, text, attachments, emit, signal, llm, runtime, mode, researchStage,
-    taskId = null, onObservation = null, resumeState = null,
+    taskId = null, onObservation = null, resumeState = null, admittedRun = null, requestId = null,
   } = options;
   const resumeMode = Boolean(resumeState);
   const memberId = typeof member?.id === 'string' && member.id ? member.id : 'unknown';
@@ -105,6 +105,25 @@ export async function runCoordinator(options = {}) {
     });
     run = transitionRun(run, 'running', { at: nowIso(), resume: true });
     await persistence.recordRun(run, 'run/resumed');
+  } else if (admittedRun) {
+    if (!admittedRun.run || !admittedRun.projection) {
+      throw Object.assign(new Error('ADMITTED_RUN_INVALID:缺少 run/projection'), { code: 'ADMITTED_RUN_INVALID' });
+    }
+    run = admittedRun.run;
+    if (run.memberId !== memberId || run.sessionId !== sessionId) {
+      throw Object.assign(new Error(`ADMITTED_RUN_IDENTITY_MISMATCH:${run.memberId}/${run.sessionId}`), { code: 'ADMITTED_RUN_IDENTITY_MISMATCH' });
+    }
+    if (run.status !== 'queued') {
+      throw Object.assign(new Error(`ADMITTED_RUN_NOT_QUEUED:${run.status}`), { code: 'ADMITTED_RUN_NOT_QUEUED', status: run.status });
+    }
+    turnId = run.turnId;
+    effectiveTaskId = run.taskId ?? null;
+    persistence = createRunPersistence({
+      memberDir, memberId, sessionId, runId: run.runId, turnId, taskId: effectiveTaskId, projection: admittedRun.projection,
+    });
+    // 请求准入时已经写过 run/created + run/queued；调度启动时只做 queued→running，不创建第二个 Run。
+    run = transitionRun(run, 'running', { at: nowIso() });
+    await persistence.recordRun(run, 'run/started');
   } else {
     turnId = `turn-${startedAt.toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
     run = createRun({
@@ -257,7 +276,7 @@ export async function runCoordinator(options = {}) {
     appendEvent(memberDir, sessionId, { type: 'turn/start', turnId, turn: 1, runId: run.runId, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
 
     context = createRunContext({
-      memberId, sessionId, turnId, runId: run.runId, taskId: effectiveTaskId,
+      memberId, sessionId, turnId, runId: run.runId, taskId: effectiveTaskId, requestId,
       permissionLevel, sessionMode: planMode ? 'research_plan' : 'normal',
       researchStage: planMode ? planStage : null,
       executionContext: turnMember.executionContext ?? null,

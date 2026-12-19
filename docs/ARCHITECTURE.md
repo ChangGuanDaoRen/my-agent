@@ -181,3 +181,11 @@ my-agent（Agent Host）
 - 初始化失败也持久化 Run failed/cancelled 并关闭自行创建的 runtime、不关闭外部共享 runtime；成功先持久化 `run/completed` 再发 `final`；未决工具结果使 Run 进入 `waiting(outcome_reconciliation)`。
 - `kernel/runtime/run-recovery.mjs`：扫描非终态 Run、显式备份修复不完整尾部、重建 Projection、校验 Checkpoint、协调 Tool Journal/History（幂等补写）、未知副作用阻断等待核实；`resumeRun` 使用原 Run ID 从有效 Checkpoint 恢复，保留旧 Step 证据并为恢复的模型请求创建新 Step。接口为内部 Runtime API，未进入 Phase 4（无 Session Actor/跨 Session 并发/Child Run/通用 Approval UI）。
 - 旧 Session JSONL、Conversation、Context State、Turn Journal、Tool Journal、Legacy Event Envelope v1 与 `events/<sid>.jsonl` 保持兼容；详见 `docs/PHASE3-DURABLE-RUNTIME.md` 与 ADR-009～011。
+
+
+## Phase 4：Session 隔离调度与可恢复 Host（2026-12-19）
+
+- Host 常驻入口 `kernel/main.mjs --serve` 委托 `kernel/runtime/host-service.mjs`；不再使用单一 `current`/共享捕获 Session 的 Runtime/全局 Promise 队列。模块分工：`session-actor.mjs`（每 Session FIFO/活跃 Run/取消隔离）、`scheduler.mjs`（有界槽位默认 2、可配 1、跨 Actor Round-Robin 公平）、`runtime-pool.mjs`（静态配置 key、Runtime Lease 引用计数、AsyncLocalStorage 动态 getSessionId/emit）、`run-owner.mjs`（owner.json + 锁 + PID 存活，无固定 TTL）、`run-admission.mjs`（准入即 run/created+run/queued，附件/请求持久化）、`recovery-bootstrap.mjs`（启动屏障 + 周期重判）。
+- `kernel/runtime/run-context.mjs` 新增 InvocationContext/`runWithInvocationContext`，RunContext 增加 requestId；Runtime 不捕获动态 Session/emitter；不同 executionContext/Workspace 使用不同 Runtime key，相同静态配置复用 MCP 连接且引用归零前不关闭。
+- Run Ownership：`runs/<sessionId>/<runId>/owner.json` 记录 ownerId/hostId/generationId/pid/releasedAt/previousOwner；`server/runner` 注入 Host Generation。Recovery Bootstrap 在 Owner 存活时跳过旧 Run，Owner 失效后 queued 直接重新进入 Scheduler、running/interrupted 经 `recoverRun` 安全恢复、`waiting outcome_reconciliation` 保持阻断；尾部损坏备份修复，中间损坏/损坏 Owner 不覆盖。
+- 协议兼容：Host 输出外层新增 `requestId`，保留事件旧 `id` 字段；runner 路由 `event.requestId ?? event.id`；旧 Session/Conversation/Context/Goal/Tool Journal/Turn Journal/Run Event Log/Checkpoint/Legacy Event 格式不变。详见 `docs/PHASE4-SESSION-SCHEDULING.md` 与 ADR-012～019。
