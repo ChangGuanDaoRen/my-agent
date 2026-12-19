@@ -238,3 +238,5 @@ npm run ui:check    # 面板界面冒烟：连接共享 Chrome 的 CDP 127.0.0.1
 ## 领域模型合同（Phase 1）
 
 - Agent Runtime 2.0 Phase 1 的核心对象、ID、状态机、Event Envelope 与旧数据兼容合同见 `docs/PHASE1-DOMAIN-MODEL.md`；架构决策记录在 `docs/adr/ADR-001..005`；纯领域实现与统一入口为 `kernel/domain/index.mjs`。
+
+- Durable Run Runtime（Phase 3）：Run Event Store / Projection / Checkpoint / Crash Recovery / Safe Resume — 见 `docs/PHASE3-DURABLE-RUNTIME.md` 与 ADR-009～011。

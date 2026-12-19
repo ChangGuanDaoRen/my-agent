@@ -2,7 +2,7 @@
 // 负责 Action 创建后的权限策略校验、Tool Journal 副作用生命周期、Observation 标准化与取消/未知结果处理。
 // 不请求模型、不推进下一轮 Agent Loop、不修改权限档位，也不对 outcome_unknown 自动重新派发。
 import { createAction, createObservation, transitionAction, transitionStep } from '../domain/index.mjs';
-import { isToolAllowedForMember, isPlanAllowed } from '../mcp/policy.mjs';
+import { isToolAllowedForMember, isPlanAllowed, isParallelReadOnly } from '../mcp/policy.mjs';
 import { defaultHookRegistry } from '../hooks.mjs';
 import { resultDigest } from '../tool-journal.mjs';
 import { redactSensitiveText } from '../execution-context.mjs';
@@ -52,12 +52,37 @@ function safeTransitionStep(record, target, at = nowIso()) {
   return record.step;
 }
 
+/**
+ * 外部副作用确定性分类：
+ * - 只读合同工具（Host 只读白名单或显式 readOnlyContract/sideEffect:'none'）抛普通错误按 failed_confirmed；
+ * - 可能产生副作用的工具在派发后普通异常默认 outcome_unknown，除非错误对象带明确无副作用证据；
+ * - AbortError 始终由调用方按 outcome_unknown 处理。
+ */
+export function toolHasReadOnlyContract(tool = {}, toolName = '') {
+  const name = String(tool?.name ?? toolName ?? '');
+  if (tool?.readOnlyContract === true || tool?.sideEffect === 'none' || tool?.sideEffectFree === true) return true;
+  return isParallelReadOnly(name);
+}
+
+export function classifyPostDispatchError({ record = {}, tool = null, toolName = null, error = null } = {}) {
+  const name = String(tool?.name ?? toolName ?? record.toolName ?? '');
+  if (error?.name === 'AbortError') return { outcome: 'outcome_unknown', reason: 'aborted' };
+  if (error?.sideEffectProvenNone === true || error?.noSideEffect === true || error?.sideEffect === 'none') {
+    return { outcome: 'failed_confirmed', reason: 'explicit_no_side_effect_evidence' };
+  }
+  const readOnly = toolHasReadOnlyContract(tool ?? {}, name);
+  if (readOnly) return { outcome: 'failed_confirmed', reason: 'read_only_contract' };
+  return { outcome: 'outcome_unknown', reason: 'post_dispatch_error_unconfirmed' };
+}
+
 export function createActionExecutor({
-  member = {}, memberDir = '', sessionId = '', turnId = '', runId = '',
+  member = {}, memberDir = '', sessionId = '', turnId = '', journalTurnId = null, runId = '',
   llm = {}, runtime = null, toolJournal, events, allowedTools = null, allTools = null,
   planMode = false, planStage = 'research', signal = null,
   hooks = defaultHookRegistry, onObservationReady,
+  onActionEvent = null, onObservationRecorded = null, onStepEvent = null, onActionResultPersisted = null,
 } = {}) {
+  const journalOwnerTurnId = journalTurnId ?? turnId;
   if (!toolJournal) throw new Error('ACTION_EXECUTOR_NO_JOURNAL');
   if (!events || typeof events.emit !== 'function') throw new Error('ACTION_EXECUTOR_NO_EVENTS');
   const allowed = Array.isArray(allowedTools) ? allowedTools : (Array.isArray(runtime?.tools) ? runtime.tools : []);
@@ -100,7 +125,7 @@ export function createActionExecutor({
     const toolStartedAt = Date.now();
     const startedIso = new Date(toolStartedAt).toISOString();
     const baseJournal = {
-      turnId,
+      turnId: journalOwnerTurnId,
       runId,
       stepId: record.step.stepId,
       modelStepId: record.modelStepId ?? null,
@@ -112,6 +137,13 @@ export function createActionExecutor({
       argsDigest: resultDigest(JSON.stringify(scrubToolInput(record.args ?? {}))),
     };
     const msOf = () => Date.now() - toolStartedAt;
+    // Tool Journal 先落 prepared 记录 Action/工具身份；尚未写 dispatching，不作为已派发证据。
+    toolJournal.setCall(callId, {
+      ...baseJournal,
+      state: 'prepared',
+      status: 'prepared',
+      actionState: record.action.status,
+    });
 
     const preDispatchFailure = (message) => {
       safeTransitionAction(record, 'not_dispatched', { at: nowIso() });
@@ -168,11 +200,16 @@ export function createActionExecutor({
       throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
     }
 
-    // 2) 真正派发：Action authorized → dispatching → dispatched，Tool Journal 保持先记派发、再执行。
+    // 2) 真正派发：Action authorized → dispatching → dispatched；每个阶段先落事件/日志再执行工具。
     safeTransitionAction(record, 'authorized', { at: nowIso() });
-    toolJournal.setCall(callId, { ...baseJournal, state: 'dispatching', actionState: 'dispatching' });
     safeTransitionStep(record, 'running', nowIso());
+    if (typeof onStepEvent === 'function') await onStepEvent('step/started', record);
     safeTransitionAction(record, 'dispatching', { at: nowIso() });
+    if (typeof onActionEvent === 'function') await onActionEvent('action/dispatch_started', record);
+    toolJournal.setCall(callId, { ...baseJournal, state: 'dispatching', actionState: 'dispatching' });
+    safeTransitionAction(record, 'dispatched', { at: nowIso() });
+    toolJournal.setCall(callId, { ...baseJournal, state: 'dispatched', dispatchedAt: nowIso(), actionState: 'dispatched' });
+    if (typeof onActionEvent === 'function') await onActionEvent('action/dispatched', record);
 
     let status = 'completed';
     let resultText = '';
@@ -181,8 +218,6 @@ export function createActionExecutor({
       const toolArgs = /(?:^|__)(remember|handoff_update|handoff_read)$/.test(tool.name)
         ? { ...(record.args ?? {}), session_id: sessionId }
         : (record.args ?? {});
-      safeTransitionAction(record, 'dispatched', { at: nowIso() });
-      toolJournal.setCall(callId, { ...baseJournal, state: 'dispatched', dispatchedAt: nowIso(), actionState: 'dispatched' });
       const out = await tool.execute(toolArgs, { signal, sessionId, memberDir, member, runId, actionId: record.action.actionId, stepId: record.step.stepId });
       if (typeof out === 'string') resultText = out;
       else if (out && typeof out === 'object' && typeof out.text === 'string') {
@@ -190,20 +225,32 @@ export function createActionExecutor({
         resultImages = Array.isArray(out.images) ? out.images : [];
       } else resultText = out === undefined || out === null ? '' : JSON.stringify(out);
     } catch (error) {
-      if (error?.name === 'AbortError') {
-        // 已派发后取消：绝不写成「未执行」；Action outcome_unknown，等待人工核实，不自动重新派发。
+      if (error?.name === 'AbortError' || classifyPostDispatchError({ record, tool, error }).outcome === 'outcome_unknown') {
+        // 已派发后取消或无法确认副作用：绝不写成「未执行」；Action outcome_unknown，等待人工核实，不自动重新派发。
+        const aborted = error?.name === 'AbortError';
         safeTransitionAction(record, 'outcome_unknown', { at: nowIso() });
-        toolJournal.setCall(callId, { ...baseJournal, state: 'cancel_requested', status: 'cancelled', actionState: 'outcome_unknown' });
-        const note = `工具已派发但结果未知（状态：dispatched）：本轮只停止等待，不能确认操作没有发生；不要自动重试，请先人工核实结果`;
-        const observation = createFailureObservation(record, { unsafe: true, state: 'outcome_unknown', note, error: 'ABORTED' });
+        if (aborted) toolJournal.setCall(callId, { ...baseJournal, state: 'cancel_requested', status: 'cancelled', actionState: 'outcome_unknown' });
+        const note = aborted
+          ? `工具已派发但结果未知（状态：dispatched）：本轮只停止等待，不能确认操作没有发生；不要自动重试，请先人工核实结果`
+          : `工具已派发但结果无法确认（${String(error?.message ?? error).slice(0, 200)}）：可能已产生外部副作用；不要自动重试，请先人工核实结果`;
+        const observation = createFailureObservation(record, {
+          unsafe: true, state: 'outcome_unknown', note, error: aborted ? 'ABORTED' : String(error?.message ?? error),
+        });
         toolJournal.setCall(callId, {
           ...baseJournal,
           state: 'outcome_unknown',
-          status: 'unknown',
+          status: aborted ? 'unknown' : 'error',
           actionState: 'outcome_unknown',
           observationId: observation.observationId,
+          observation,
+          finishedAt: nowIso(),
+          error: String(error?.message ?? error).slice(0, 2000),
         });
-        throw error;
+        if (typeof onActionEvent === 'function') await onActionEvent('action/outcome_unknown', record);
+        if (aborted) throw error;
+        throw Object.assign(new Error(`TOOL_OUTCOME_UNKNOWN:${record.toolName}:${String(error?.message ?? error)}`), {
+          code: 'TOOL_OUTCOME_UNKNOWN', cause: error, observationId: observation.observationId, actionId: record.action.actionId,
+        });
       }
       status = 'error';
       resultText = String(error?.message ?? error);
@@ -267,7 +314,7 @@ export function createActionExecutor({
     const currentCall = toolJournal.getCall(callId) ?? {};
     toolJournal.setCall(callId, {
       ...currentCall,
-      turnId,
+      turnId: journalOwnerTurnId,
       runId,
       stepId: record.step.stepId,
       modelStepId: record.modelStepId ?? null,
@@ -283,10 +330,13 @@ export function createActionExecutor({
       bytes: Buffer.byteLength(String(resultText ?? ''), 'utf8'),
       resultMessage: journalMessage,
       observationId: observation.observationId,
+      observation,
       actionState: record.action.status,
       ...(governed.savedFile ? { resultRef: governed.savedFile } : {}),
     });
 
+    // 8→9→10：先持久化 Observation（事件日志），再幂等追加 Session History。
+    if (typeof onObservationRecorded === 'function') await onObservationRecorded({ observation, record });
     try {
       if (typeof onObservationReady === 'function') {
         await onObservationReady({ observation, toolMessage, record });
@@ -320,6 +370,10 @@ export function createActionExecutor({
       actionState: record.action.status,
       observationId: observation.observationId,
     });
+    // 11→12：历史与 Tool Journal 已完成后，持久化 Action 终态事件，再发旧 UI 事件。
+    if (typeof onActionResultPersisted === 'function') {
+      await onActionResultPersisted({ record, observation: savedObservation, outcome });
+    }
 
     const resultDisplay = governed.text.length > 4000 ? `${governed.text.slice(0, 4000)}…（界面显示截断，全文见文件）` : governed.text;
     emit({

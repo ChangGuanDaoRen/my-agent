@@ -126,6 +126,45 @@ export async function appendHistoryLocked(memberDir, sessionId, items, options =
   });
 }
 
+
+/**
+ * 幂等追加（Phase 3）：在文件锁内检查已有消息；工具结果按 tool_call_id
+ * （即 providerCallId）去重，已被存储的相同结果不会再次追加。返回实际追加与跳过数量。
+ */
+export async function appendHistoryIdempotentLocked(memberDir, sessionId, items, options = {}) {
+  const file = sessionFile(memberDir, sessionId);
+  const lockFile = `${file}.lock`;
+  const list = Array.isArray(items) ? items : [items];
+  return withFileLock(lockFile, () => {
+    const report = loadHistoryReport(memberDir, sessionId);
+    if (report.readError) throw new Error(`HISTORY_READ_FAILED:${report.readError.code}:${report.readError.message}`);
+    const existingToolIds = new Set(report.messages.filter((m) => m?.role === 'tool' && m.tool_call_id).map((m) => String(m.tool_call_id)));
+    const pending = [];
+    let skipped = 0;
+    for (const item of list) {
+      if (item?.role === 'tool' && item.tool_call_id) {
+        const id = String(item.tool_call_id);
+        if (existingToolIds.has(id)) { skipped += 1; continue; }
+        existingToolIds.add(id);
+      }
+      pending.push(item);
+    }
+    if (pending.length > 0) appendHistory(memberDir, sessionId, pending, options);
+    return { appended: pending.length, skipped, existingBefore: report.messages.length };
+  }, {
+    timeoutMs: Number(options.lockTimeoutMs) > 0 ? Number(options.lockTimeoutMs) : 5000,
+    staleMs: 20000,
+    onLocked: () => Object.assign(new Error(`HISTORY_LOCKED:${sessionId}`), { code: 'HISTORY_LOCKED' }),
+  });
+}
+
+/** 当前历史中是否已有指定 providerCallId/tool_call_id 的工具结果消息。 */
+export function hasToolResult(memberDir, sessionId, callId) {
+  const id = String(callId ?? '');
+  if (!id) return false;
+  return loadHistory(memberDir, sessionId).some((m) => m?.role === 'tool' && String(m.tool_call_id ?? '') === id);
+}
+
 /** 读取原始历史里第 N 条（1 起）有 role 的消息的 id 与总数（给 runner 写 transcript 元数据用）。 */
 export function historyCounts(memberDir, sessionId) {
   const file = sessionFile(memberDir, sessionId);

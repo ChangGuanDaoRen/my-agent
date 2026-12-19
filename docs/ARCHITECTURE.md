@@ -172,3 +172,12 @@ my-agent（Agent Host）
 - `action-executor.mjs` 生成规范 `actionId` 并保留 `providerCallId`，绑定 Run/Action Execution Step，执行前复核四档权限与研究规划白名单，调用现有工具实现，用 Tool Journal 记录 `dispatching → dispatched → result_received → result_persisted`（取消/未知 `cancel_requested → outcome_unknown`，禁止自动重派发），把结果/错误/未知结果转换为独立 Observation，并由 Coordinator 回调在 `result_received` 后写模型历史。
 - `run-context.mjs` 提供 invocation-scoped RunContext（显式 member/session/turn/run/permission/mode/stage/executionContext/runtime/model/signal/emitter；`getSessionId` 捕获当前 Session）；`kernel/main.mjs` 不再使用 `lastSessionId` 全局变量。单委员串行队列、Host Drain、Context/Prompt/Budget 与 Gateway 策略保持不变。
 - `legacy-event-adapter.mjs` 保持 NDJSON/SSE 旧字段兼容：旧 `callId` 始终是模型 `providerCallId`，`actionId`/`observationId` 只作新字段；工具 `stepId` 为 Action Execution Step 的规范 ID，旧数字 `step` 继续传给 UI。`kernel/agent.mjs` 成为兼容薄入口，`runTurn()` 委托 `runCoordinator()` 返回答案；详细结果、领域对象与兼容方案见 `docs/PHASE2-IMPLEMENTATION.md` 与 ADR-006～008。
+
+
+## Phase 3：Durable Run Runtime（2026-12-19）
+
+- `runs/<sessionId>/<runId>/events.jsonl` 是 Run 的唯一事实来源：Phase 1 Domain Event schemaVersion=1、文件锁串行追加、严格 sequence、eventId 幂等、单行 fsync；`projection.json` 是纯函数 Reducer 重建的可丢弃缓存；`checkpoints/<id>.json` 是安全边界完整上下文快照（临时文件+fsync+rename、sha256、秘密脱敏、不截断消息）。
+- Coordinator/ActionExecutor 真实生命周期接入事件与 Checkpoint：Run/Step/Action/Observation、Action/Observation 关联、Tool Journal `prepared → dispatching → dispatched → result_received → result_persisted` 与事件顺序协调；派发后副作用工具普通异常默认 `outcome_unknown`（只读合同/明确无副作用证据才 `failed_confirmed`），Abort/未知结果不自动重派发。
+- 初始化失败也持久化 Run failed/cancelled 并关闭自行创建的 runtime、不关闭外部共享 runtime；成功先持久化 `run/completed` 再发 `final`；未决工具结果使 Run 进入 `waiting(outcome_reconciliation)`。
+- `kernel/runtime/run-recovery.mjs`：扫描非终态 Run、显式备份修复不完整尾部、重建 Projection、校验 Checkpoint、协调 Tool Journal/History（幂等补写）、未知副作用阻断等待核实；`resumeRun` 使用原 Run ID 从有效 Checkpoint 恢复，保留旧 Step 证据并为恢复的模型请求创建新 Step。接口为内部 Runtime API，未进入 Phase 4（无 Session Actor/跨 Session 并发/Child Run/通用 Approval UI）。
+- 旧 Session JSONL、Conversation、Context State、Turn Journal、Tool Journal、Legacy Event Envelope v1 与 `events/<sid>.jsonl` 保持兼容；详见 `docs/PHASE3-DURABLE-RUNTIME.md` 与 ADR-009～011。

@@ -1,19 +1,20 @@
-// Run Coordinator：单次 Turn 的主执行路径。
-// 负责 Run/Step/Action/Observation 生命周期编排、Agent Loop 调用、Action Executor 调度、
-// Observation 回填模型上下文、Steering/Context/Budget 门禁与 Run 终态收尾。
-// 不直接实现模型协议、工具实现或 Prompt 内容；这些分别交给 Agent Loop、Action Executor、Prompt Composer。
+// Run Coordinator：单次 Turn 的主执行路径（Phase 3：Durable Run Runtime）。
+// 负责 Run/Step/Action/Observation 生命周期编排、Run Event Log/Projection/Checkpoint 持久化、
+// Agent Loop 调用、Action Executor 调度、Observation 回填模型上下文、Steering/Context/Budget 门禁与 Run 终态收尾。
+// 不直接实现模型协议、工具实现或 Prompt 内容；持久化细节在 event-store/projection/checkpoint-store/run-persistence。
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { loadModel, AUX_MODEL } from '../model.mjs';
 import { createRuntime } from '../mcp/manager.mjs';
 import { isParallelReadOnly, isPlanAllowed, isToolAllowedForMember } from '../mcp/policy.mjs';
 import { permissionLevelOf } from '../permissions.mjs';
 import { composeSystemPrompt } from '../prompt/composer.mjs';
 import { sessionExecutionContext } from '../execution-context.mjs';
-import { appendHistoryLocked, appendEvent, loadHistory } from '../session.mjs';
+import { appendHistoryIdempotentLocked, appendEvent, loadHistory, historyCounts } from '../session.mjs';
 import { loadActiveLine } from '../conversation.mjs';
 import { defaultHookRegistry } from '../hooks.mjs';
 import { queueFileOf, takeQueue, appendQueueMany } from '../queue.mjs';
-import { createToolJournal, resultDigest, UNSAFE_RECOVERY_STATES } from '../tool-journal.mjs';
+import { createToolJournal, UNSAFE_RECOVERY_STATES } from '../tool-journal.mjs';
 import {
   prepareActiveContext, buildContextBreakdown, estimateMessagesTokens,
   buildContextPlan, partsFromPromptSections, evaluateRequestBudget,
@@ -29,6 +30,8 @@ import { createActionExecutor } from './action-executor.mjs';
 import { withVision } from './attachments.mjs';
 import { messagesForWire, scrubToolInput, callFingerprint } from './message-utils.mjs';
 import { noteToolMessage, journalToolMessage } from './tool-result.mjs';
+import { createRunPersistence } from './run-persistence.mjs';
+import { createCheckpointForRun } from './checkpoint-store.mjs';
 
 // 保持用户要求：不设全局步数/重复/连续上限（保留常量名便于查阅）。
 export const DEFAULT_MAX_STEPS = Infinity;
@@ -56,6 +59,10 @@ function addUsage(total, usage) {
 
 function nowIso() { return new Date().toISOString(); }
 
+function domainIsTerminal(status) {
+  return ['completed', 'failed', 'cancelled'].includes(status);
+}
+
 /**
  * 执行一个 Turn 的主 Run。返回详细结果 { answer, run, steps, actions, observations, context }；
  * `kernel/agent.mjs` 的 runTurn() 是对 `.answer` 的兼容包装。
@@ -63,12 +70,12 @@ function nowIso() { return new Date().toISOString(); }
 export async function runCoordinator(options = {}) {
   const {
     member = {}, memberDir = '', sessionId, text, attachments, emit, signal, llm, runtime, mode, researchStage,
-    taskId = null, onObservation = null,
+    taskId = null, onObservation = null, resumeState = null,
   } = options;
+  const resumeMode = Boolean(resumeState);
   const memberId = typeof member?.id === 'string' && member.id ? member.id : 'unknown';
   const startedAt = Date.now();
   const createdAt = new Date(startedAt).toISOString();
-  const turnId = `turn-${startedAt.toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
   const requestedPlan = mode === 'plan' || mode === 'research_plan';
   const planMode = requestedPlan;
   const planStage = researchStage === 'planning' ? 'planning' : 'research';
@@ -76,608 +83,942 @@ export async function runCoordinator(options = {}) {
   const executionContext = member.executionContext ?? sessionExecutionContext(member, sessionId);
   const turnMember = executionContext ? { ...member, executionContext } : member;
   const rawEmit = typeof emit === 'function' ? emit : () => {};
+  const ownRuntime = runtime === undefined;
+  let turnId;
+  let run;
+  let persistence;
+  let effectiveTaskId = taskId ?? null;
+  if (resumeMode) {
+    const rs = resumeState;
+    if (!rs?.run || !rs?.projection) throw Object.assign(new Error('RESUME_STATE_INVALID:缺少 run/projection'), { code: 'RESUME_STATE_INVALID' });
+    run = rs.run;
+    if (run.memberId !== memberId || run.sessionId !== sessionId) {
+      throw Object.assign(new Error(`RESUME_IDENTITY_MISMATCH:${run.memberId}/${run.sessionId}`), { code: 'RESUME_IDENTITY_MISMATCH' });
+    }
+    if (run.status !== 'interrupted') {
+      throw Object.assign(new Error(`RUN_NOT_RESUMABLE:${run.status}`), { code: 'RUN_NOT_RESUMABLE' });
+    }
+    turnId = run.turnId;
+    effectiveTaskId = run.taskId ?? null;
+    persistence = createRunPersistence({
+      memberDir, memberId, sessionId, runId: run.runId, turnId, taskId: effectiveTaskId, projection: rs.projection,
+    });
+    run = transitionRun(run, 'running', { at: nowIso(), resume: true });
+    await persistence.recordRun(run, 'run/resumed');
+  } else {
+    turnId = `turn-${startedAt.toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    run = createRun({
+      memberId, sessionId, turnId, kind: 'primary', status: 'created', createdAt,
+      ...(taskId ? { taskId } : {}),
+    }, { now: createdAt });
+    persistence = createRunPersistence({
+      memberDir, memberId, sessionId, runId: run.runId, turnId, taskId: taskId ?? null,
+    });
+    await persistence.append('run/created', {
+      run,
+      request: {
+        text: typeof text === 'string' ? text : '',
+        mode: planMode ? 'research_plan' : 'normal',
+        researchStage: planMode ? planStage : null,
+        attachmentCount: Array.isArray(attachments) ? attachments.length : 0,
+      },
+    }, { turnId });
+    run = transitionRun(run, 'running', { at: nowIso() });
+    await persistence.recordRun(run, 'run/started');
+  }
+  // Tool Journal 文件使用独立 turn 键：resume 不覆盖旧 turn 的派发证据。
+  const journalTurnId = resumeMode ? `${turnId}-r${startedAt.toString(36)}-${crypto.randomBytes(2).toString('hex')}` : turnId;
 
-  // 每次 Turn 创建一个 Primary Run + 独立的 invocation-scoped RunContext。
-  let run = createRun({
-    memberId, sessionId, turnId, kind: 'primary', status: 'created', createdAt,
-    ...(taskId ? { taskId } : {}),
-  }, { now: createdAt });
-  run = transitionRun(run, 'running', { at: nowIso() });
   const adapter = createLegacyEventAdapter({ emit: rawEmit, runId: run.runId, turnId, sessionId, memberId });
-  const context = createRunContext({
-    memberId, sessionId, turnId, runId: run.runId, taskId: taskId ?? null,
-    permissionLevel, sessionMode: planMode ? 'research_plan' : 'normal',
-    researchStage: planMode ? planStage : null,
-    executionContext: turnMember.executionContext ?? null,
-    runtime: null, model: llm, signal: signal ?? null, emit: adapter.emit,
-    startedAt: createdAt, member: turnMember, memberDir,
-  });
-
   const turnUsage = newUsageTotal();
   const queuePath = queueFileOf(memberDir, sessionId);
-  adapter.emit({ type: 'status', phase: 'turn_start', turnId, turn: 1, at: startedAt, runId: run.runId, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
-  appendEvent(memberDir, sessionId, { type: 'turn/start', turnId, turn: 1, runId: run.runId, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
 
-  const ownRuntime = runtime === undefined;
-  const active = runtime ?? await createRuntime({ member: turnMember, memberDir, emit: adapter.emit, getSessionId: context.getSessionId });
-  bindRunContextRuntime(context, active);
-  context.member = turnMember;
-  if (typeof active.refreshTools === 'function') {
-    try {
-      const changes = await active.refreshTools();
-      if (changes.added?.length || changes.updated?.length || changes.removed?.length) {
-        adapter.emit({ type: 'status', phase: 'mcp_tools_refreshed', runId: run.runId, turnId, added: changes.added.length, updated: changes.updated.length, removed: changes.removed.length });
-      }
-    } catch (error) {
-      adapter.emit({ type: 'status', phase: 'mcp_tools_refresh_failed', runId: run.runId, turnId, error: String(error?.message ?? error).slice(0, 200) });
-    }
-  }
-  const tools = active.tools;
-  const roleAllowed = tools.filter((tool) => isToolAllowedForMember(tool, turnMember));
-  const availableTools = planMode ? roleAllowed.filter((tool) => isPlanAllowed(tool, { stage: planStage })) : roleAllowed;
-
-  let activeLine = loadActiveLine(memberDir, sessionId);
-  const lineId = activeLine.lineId;
-  // 恢复屏障必须先于任何模型请求：已派发未确认结果不允许自动重试/继续。
-  const recoveredJournals = await recoverToolJournals({ memberDir, sessionId, lineId, excludeTurnId: turnId });
-  if (recoveredJournals.recovered.length > 0) activeLine = loadActiveLine(memberDir, sessionId);
-  const toolJournal = createToolJournal({ memberDir, memberId, sessionId, turnId });
-  await defaultHookRegistry.run('turn.started', { memberId, sessionId, lineId, mode: planMode ? 'research_plan' : 'normal' });
-
-  const summaryLlm = (() => { try { return loadModel({ model: { ...AUX_MODEL } }); } catch { return null; } })();
-  const historyTask = prepareActiveContext({
-    memberDir, sessionId, llm, summaryLlm, emit: adapter.emit, signal, branchId: lineId, activeMessages: activeLine.messages,
-    onUsage: (usage) => addUsage(turnUsage, usage),
-  });
-  const [contextResult, composed] = await Promise.all([
-    historyTask,
-    composeSystemPrompt({ member: turnMember, memberDir, sessionId, runtime: active, text, emit: adapter.emit, planMode, researchStage: planStage }),
-  ]);
-  const history = contextResult.messages;
-  if (contextResult.info?.compacted) {
-    await defaultHookRegistry.run('context.compacted', { sessionId, blockId: contextResult.info.blockId ?? null, lineId });
-  }
-  const contextEstimate = {
-    activeTokens: contextResult.info?.activeTokens ?? null,
-    activeMessages: history.length,
-    source: 'estimate',
-    compacted: Boolean(contextResult.info?.compacted),
-    compactReason: contextResult.info?.reason ?? '',
-    blockId: contextResult.info?.blockId ?? null,
-    branchId: contextResult.info?.branchId ?? lineId,
-    lineId,
-    compressedTokens: contextResult.info?.compressedTokens ?? null,
-    recentTokens: contextResult.info?.recentTokens ?? null,
-  };
-  let system = composed.text;
-  try {
-    const toolSchemaHashes = {};
-    for (const tool of availableTools) {
-      const schema = JSON.stringify(tool.parameters ?? {});
-      toolSchemaHashes[tool.name] = crypto.createHash('sha1').update(schema).digest('hex').slice(0, 12);
-    }
-    appendEvent(memberDir, sessionId, {
-      type: 'prompt/structure',
-      turnId,
-      runId: run.runId,
-      composerVersion: composed.meta.version ?? null,
-      permissionLevel: permissionLevelOf(turnMember),
-      researchPlan: composed.meta.researchPlan ?? null,
-      toolSchemaHashes,
-      sections: composed.meta.sections ?? [],
-      totalChars: composed.meta.totalChars ?? system.length,
-      totalTokens: composed.meta.totalTokens ?? null,
-      tokenSource: composed.meta.tokenSource ?? 'estimate',
-      fingerprint: composed.meta.fingerprint ?? null,
-      rulesFiles: composed.meta.rulesFiles ?? [],
-      rulesErrors: (composed.meta.rulesErrors ?? []).map((item) => ({ scope: item.scope, code: item.code })),
-      skills: composed.meta.skills ?? [],
-      mcpServices: composed.meta.mcpServices ?? [],
-      memoryPrefetched: Boolean(composed.meta.memoryPrefetched),
-      handoffLoaded: Boolean(composed.meta.handoffLoaded),
-      goals: (composed.meta.goals ?? []).length,
-    });
-  } catch { /* 诊断记录失败不影响本轮 */ }
-  if (planMode) adapter.emit({ type: 'status', phase: 'plan_mode', mode: 'research_plan', stage: planStage, runId: run.runId, blockedTools: tools.length - availableTools.length });
-  else if (roleAllowed.length < tools.length) adapter.emit({ type: 'status', phase: 'permission_policy', permissionLevel: permissionLevelOf(turnMember), runId: run.runId, blockedTools: tools.length - roleAllowed.length });
-
-  const messages = [
-    ...(typeof system === 'string' && system.trim() !== '' ? [{ role: 'system', content: system }] : []),
-    ...history,
-    { role: 'user', content: text },
-  ];
-  const turnStart = messages.length - 1;
-  const vision = withVision(text, llm.model, attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
-  if (vision) messages[turnStart] = { role: 'user', content: vision.parts ?? vision.text };
-  else if (Array.isArray(attachments) && attachments.length > 0) messages[turnStart] = { role: 'user', content: '（用户附了附件，但没有可以读取的内容）' };
-  await appendHistoryLocked(memberDir, sessionId, [messages[turnStart]], { lineId });
-
-  const hiddenTools = new Set();
-  if (composed.meta?.memoryPrefetched) hiddenTools.add('mcp__memory__memory_context');
-  const chatTools = availableTools.filter((tool) => !hiddenTools.has(tool.name));
-
+  // 跨 setup/loop/catch 共享的可选状态；只有成功/失败收尾后由 finally 统一清理。
+  let context = null;
+  let active = runtime ?? null;
+  let toolJournal = null;
+  let lineId = 'main';
+  let activeLine = null;
+  let composed = null;
+  let contextEstimate = null;
   let budgetBreakdown = null;
-  try {
-    budgetBreakdown = buildContextBreakdown({
-      llm,
-      systemChars: typeof system === 'string' ? system.length : 0,
-      historyTokens: estimateMessagesTokens(history),
-      inputChars: text.length,
-      attachmentChars: (Array.isArray(attachments) ? attachments : []).reduce((sum, item) => sum + (Number.isFinite(Number(item?.size)) ? Number(item.size) : 0), 0),
-      tools: chatTools,
-    });
-  } catch { /* 预算拆分失败不影响本轮 */ }
   let contextPlan = null;
-  try {
-    const parts = partsFromPromptSections(composed.meta?.sections ?? []);
-    parts.recent_history = contextResult.info?.recentTokens ?? estimateMessagesTokens(history);
-    parts.compressed_history = contextResult.info?.compressedTokens ?? 0;
-    parts.tool_schema = (parts.tool_schema ?? 0) + (budgetBreakdown?.sections?.tools?.tokens ?? 0);
-    parts.attachments = (parts.attachments ?? 0) + (budgetBreakdown?.sections?.attachments?.tokens ?? 0);
-    parts.task = (parts.task ?? 0) + (budgetBreakdown?.sections?.input?.tokens ?? 0);
-    contextPlan = buildContextPlan({
-      llm, parts,
-      extra: {
-        sources: {
-          persona: 'member/persona.md + memory/core.md',
-          rules: 'agent-rules + 项目 AGENTS.md',
-          recent_history: 'kernel/<sid>.jsonl（活动投影）',
-          compressed_history: 'Context Manager 压缩块',
-          memory: 'memory MCP 预取（参考资料）',
-          skills: 'agent-skills 索引（按需 skill_load）',
-          tool_schema: 'MCP 工具 Schema + 服务自述',
-          attachments: 'data/uploads',
-        },
-      },
-    });
-    if (contextPlan.overWindow) {
-      adapter.emit({ type: 'status', phase: 'context_over_budget', runId: run.runId, window: contextPlan.window, totalUsed: contextPlan.totalUsed, suggestions: contextPlan.suggestions, source: 'estimate' });
-    }
-  } catch { /* 分区计划失败不影响本轮 */ }
-
+  let lastRequestBudget = null;
+  let promptFingerprints = null;
+  let messages = [];
+  let system = '';
+  let contextHistory = [];
+  let chatTools = [];
+  let availableTools = [];
+  const allTools = [];
   let answer = '';
   let lastUsage = null;
-  let step = 0;
-  let turnError = null;
-  let lastRequestBudget = null;
   let firstTokenAt = null;
-  let completed = false;
+  let turnError = null;
+  let stepSequence = 0;
+  let currentModelStep = null;
+  let pendingRecords = new Map();
+  let step = 0;
+  let toolJournalFinished = false;
+  let legacyTurnEnded = false;
+  let cleanedUp = false;
+  let loopHandled = false;
+  let unresolvedPending = false;
   let signatureCount = new Map();
   let lastToolName = '';
   let consecutiveSameTool = 0;
-  let currentModelStep = null;
-  let stepSequence = 0;
   const steps = [];
   const actionRecords = [];
   const observations = [];
-  let pendingRecords = new Map();
+  const persistedStepEvents = new Set();
+  const recordedObservations = new Set();
 
-  const collectObservation = (observation) => {
-    if (!observation || typeof observation !== 'object') return;
-    if (!observations.some((item) => item.observationId === observation.observationId)) {
-      observations.push(observation);
-      try { onObservation?.(observation); } catch { /* 观察回调失败不影响主流程 */ }
-    }
+  const persistStepEvent = async (stepEntity, type) => {
+    if (!stepEntity || !persistence) return;
+    const key = `${type}:${stepEntity.stepId}:${stepEntity.status}`;
+    if (persistedStepEvents.has(key)) return;
+    await persistence.recordStep(stepEntity, type);
+    persistedStepEvents.add(key);
   };
-
-  const createRunStep = (kind) => {
-    stepSequence += 1;
-    const created = createStep({ runId: run.runId, sequence: stepSequence, kind, status: 'pending' }, { now: nowIso() });
-    const index = steps.length;
-    steps.push(created);
-    return { step: created, index };
+  const persistStepTerminal = async (stepEntity) => {
+    if (!stepEntity) return;
+    const map = { completed: 'step/completed', failed: 'step/failed', cancelled: 'step/cancelled', skipped: 'step/skipped' };
+    const type = map[stepEntity.status];
+    if (type) await persistStepEvent(stepEntity, type);
   };
-  const replaceStep = (index, next) => {
-    if (index >= 0 && index < steps.length) steps[index] = next;
+  const persistActionEvent = async (type, record, extra = {}) => {
+    if (!record?.action || !persistence) return;
+    const key = `${type}:${record.action.actionId}:${record.action.status}`;
+    record.persistedActionEvents ??= new Set();
+    if (record.persistedActionEvents.has(key)) return;
+    await persistence.recordAction(record.action, type, extra);
+    record.persistedActionEvents.add(key);
   };
-
-  const drainSteering = async () => {
-    let items = [];
-    try { items = await takeQueue(queuePath, 'steer'); } catch { return 0; }
-    if (items.length === 0) return 0;
-    for (const item of items) {
-      const label = `（运行中追加的指令）${item.text}`;
-      const visionSteer = withVision(label, llm.model, item.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
-      const message = { role: 'user', content: visionSteer?.parts ?? visionSteer?.text ?? label };
-      messages.push(message);
-      await appendHistoryLocked(memberDir, sessionId, [message], { lineId });
-    }
-    adapter.emit({ type: 'steer_applied', runId: run.runId, count: items.length, ids: items.map((item) => item.id), text: items.map((item) => item.text).join(String.fromCharCode(10)) });
-    appendEvent(memberDir, sessionId, { type: 'steer/applied', runId: run.runId, count: items.length, ids: items.map((item) => item.id) });
-    return items.length;
+  const persistObservationEvent = async (observation, record = null) => {
+    if (!observation || !persistence) return;
+    if (record?.observationRecorded || recordedObservations.has(observation.observationId)) return;
+    await persistence.recordObservation(observation);
+    recordedObservations.add(observation.observationId);
+    if (record) record.observationRecorded = true;
   };
-
-  const enforceRequestBudget = async ({ stepId, legacyStep } = {}) => {
-    let evaluated = evaluateRequestBudget({ llm, messages: messagesForWire(messages, llm), tools: chatTools });
-    lastRequestBudget = evaluated;
-    if (evaluated.ok) return evaluated;
-    adapter.emit({
-      type: 'status', phase: 'context_over_budget', turnId, runId: run.runId, stepId,
-      window: evaluated.window, totalUsed: evaluated.total, overBy: evaluated.overBy, source: evaluated.source,
-    });
+  const maybeCheckpoint = async (reason, opts = {}) => {
+    if (!persistence || !persistence.projection?.run || messages.length === 0) return null;
     try {
-      const compacted = await prepareActiveContext({
-        memberDir, sessionId, llm, summaryLlm, emit: adapter.emit, signal, branchId: lineId, force: true,
-        onUsage: (usage) => addUsage(turnUsage, usage),
+      const cp = await createCheckpointForRun({
+        memberDir, sessionId, runId: run.runId, persistence, reason,
+        snapshotData: {
+          lineId,
+          nextStepSequence: stepSequence + 1,
+          messages,
+          historyCursor: {
+            sessionMessageCount: historyCounts(memberDir, sessionId),
+            messageCount: messages.length,
+            lineId,
+          },
+          promptFingerprints: promptFingerprints ?? {},
+          toolJournalRefs: toolJournal ? [{
+            turnId: journalTurnId,
+            file: path.relative(memberDir, toolJournal.file),
+            callIds: Object.keys(toolJournal.data?.calls ?? {}),
+          }] : [],
+          executionParams: {
+            lineId,
+            taskId: effectiveTaskId,
+            sessionMode: planMode ? 'research_plan' : 'normal',
+            researchStage: planMode ? planStage : null,
+            permissionLevel,
+          },
+          model: llm,
+          sessionMode: planMode ? 'research_plan' : 'normal',
+          researchStage: planMode ? planStage : null,
+          permissionLevel,
+          resumeInfo: opts.resumeInfo ?? null,
+          extra: opts.extra ?? {},
+        },
       });
-      if (compacted.info?.compacted) {
-        messages.splice(0, messages.length, ...(typeof system === 'string' && system.trim() !== '' ? [{ role: 'system', content: system }] : []), ...compacted.messages);
-        contextEstimate.compacted = true;
-        contextEstimate.blockId = compacted.info.blockId ?? null;
-        contextEstimate.compressedTokens = compacted.info.compressedTokens ?? null;
-        contextEstimate.recentTokens = compacted.info.recentTokens ?? null;
-        contextEstimate.activeMessages = messages.length;
-      }
+      adapter.emit({
+        type: 'status', phase: 'checkpoint_created', runId: run.runId, turnId,
+        checkpointId: cp.checkpoint.checkpointId, eventSequence: cp.checkpoint.eventSequence, reason,
+      });
+      return cp;
     } catch (error) {
-      if (error?.name === 'AbortError') throw error;
-      adapter.emit({ type: 'status', phase: 'compact_failed', reason: 'budget_enforcement', error: String(error?.message ?? error).slice(0, 300), turnId, runId: run.runId, stepId });
-    }
-    evaluated = evaluateRequestBudget({ llm, messages: messagesForWire(messages, llm), tools: chatTools });
-    lastRequestBudget = evaluated;
-    if (!evaluated.ok) {
-      appendEvent(memberDir, sessionId, { type: 'context/budget_blocked', turnId, runId: run.runId, stepId, ...evaluated });
-      adapter.emit({ type: 'status', phase: 'context_budget_blocked', turnId, runId: run.runId, stepId, window: evaluated.window, totalUsed: evaluated.total, overBy: evaluated.overBy, source: evaluated.source });
-      throw Object.assign(new Error(`CONTEXT_BUDGET_EXCEEDED:估算输入 ${evaluated.total} tokens 超过窗口 ${evaluated.window}（消息 ${evaluated.messageTokens} + 工具 ${evaluated.toolTokens} + 输出预留 ${evaluated.outputReserve} + 安全余量 ${evaluated.safetyMargin}）；已尝试压缩仍无法容纳`), {
-        code: 'CONTEXT_BUDGET_EXCEEDED', budget: evaluated,
+      // Checkpoint 是恢复加速点，不是 Run 成功前提；失败必须显式诊断，不静默。
+      adapter.emit({
+        type: 'status', phase: 'checkpoint_failed', runId: run.runId, turnId, reason,
+        error: String(error?.message ?? error).slice(0, 260),
+        ...(error?.orphanSnapshot ? { orphanSnapshot: error.orphanSnapshot } : {}),
       });
+      return null;
     }
-    return evaluated;
   };
-
-  // Action Executor 通过该回调把 Observation 交给 Coordinator 回填模型上下文/历史。
-  const onObservationReady = async ({ toolMessage }) => {
-    messages.push(toolMessage);
-    await appendHistoryLocked(memberDir, sessionId, [toolMessage], { lineId });
-  };
-  const actionExecutor = createActionExecutor({
-    member: turnMember, memberDir, sessionId, turnId, runId: run.runId, llm, runtime: active,
-    toolJournal, events: adapter, allowedTools: chatTools, allTools: tools,
-    planMode, planStage, signal, hooks: defaultHookRegistry, onObservationReady,
-  });
 
   try {
-    const maxSteps = Number.isInteger(llm.maxSteps) && llm.maxSteps > 0 ? llm.maxSteps : DEFAULT_MAX_STEPS;
-    for (step = 1; ; step += 1) {
-      if (step > maxSteps) {
-        adapter.emit({ type: 'status', phase: 'step_limit', maxSteps, runId: run.runId, turnId });
-        throw new Error(`STEP_LIMIT:跑满 ${maxSteps} 步还没交回正文；把任务拆小，或直接汇报当前进展`);
-      }
-      if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
-      await drainSteering();
+    adapter.emit({ type: 'status', phase: 'turn_start', turnId, turn: 1, at: startedAt, runId: run.runId, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
+    appendEvent(memberDir, sessionId, { type: 'turn/start', turnId, turn: 1, runId: run.runId, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
 
-      const modelStepCreated = createRunStep('model_generation');
-      let modelStep = transitionStep(modelStepCreated.step, 'running', { at: nowIso() });
-      replaceStep(modelStepCreated.index, modelStep);
-      currentModelStep = { step: modelStep, index: modelStepCreated.index };
-      adapter.emit({ type: 'status', phase: 'step_start', turn: 1, step, turnId, runId: run.runId, stepId: modelStep.stepId });
-      const stepStartedAt = Date.now();
+    context = createRunContext({
+      memberId, sessionId, turnId, runId: run.runId, taskId: effectiveTaskId,
+      permissionLevel, sessionMode: planMode ? 'research_plan' : 'normal',
+      researchStage: planMode ? planStage : null,
+      executionContext: turnMember.executionContext ?? null,
+      runtime: null, model: llm, signal: signal ?? null, emit: adapter.emit,
+      startedAt: createdAt, member: turnMember, memberDir,
+    });
 
-      await defaultHookRegistry.run('beforeModelCall', { step, model: llm.model, messageCount: messages.length, toolCount: chatTools.length });
-      await enforceRequestBudget({ stepId: modelStep.stepId, legacyStep: step });
-
-      const result = await runModelGeneration({
-        run, step: modelStep, stepNumber: step, messages, tools: chatTools, llm, signal,
-        emit: adapter.emit, turnId, startedAt,
-      });
-      if (result.firstTokenAt && !firstTokenAt) firstTokenAt = result.firstTokenAt;
-      if (result.usage) {
-        lastUsage = result.usage;
-        addUsage(turnUsage, result.usage);
-      }
-      adapter.emit({ type: 'status', phase: 'step_end', turn: 1, step, turnId, runId: run.runId, stepId: modelStep.stepId, usage: lastUsage ?? undefined });
-      await defaultHookRegistry.run('afterModelResponse', { step, textChars: result.text.length, hasToolCalls: result.actionRequests.length > 0, usage: lastUsage ?? null });
-      appendEvent(memberDir, sessionId, { type: 'step/end', step, turnId, runId: run.runId, stepId: modelStep.stepId, usage: lastUsage ?? null, ms: Date.now() - stepStartedAt });
-      if (result.text !== '') appendEvent(memberDir, sessionId, { type: 'step/text', step, turnId, runId: run.runId, stepId: modelStep.stepId, text: result.text });
-      modelStep = transitionStep(modelStep, 'completed', { at: nowIso() });
-      replaceStep(modelStepCreated.index, modelStep);
-      currentModelStep = null;
-
-      if (result.actionRequests.length === 0) {
-        if (result.text !== '') {
-          answer = result.text;
-          messages.push(result.assistantMessage);
-          await appendHistoryLocked(memberDir, sessionId, [result.assistantMessage], { lineId });
+    active = runtime ?? await createRuntime({ member: turnMember, memberDir, emit: adapter.emit, getSessionId: context.getSessionId });
+    bindRunContextRuntime(context, active);
+    context.member = turnMember;
+    if (typeof active.refreshTools === 'function') {
+      try {
+        const changes = await active.refreshTools();
+        if (changes.added?.length || changes.updated?.length || changes.removed?.length) {
+          adapter.emit({ type: 'status', phase: 'mcp_tools_refreshed', runId: run.runId, turnId, added: changes.added.length, updated: changes.updated.length, removed: changes.removed.length });
         }
-        const steersApplied = await drainSteering();
-        if (steersApplied > 0) {
-          answer = '';
-          step = 0;
-          continue;
-        }
-        const followups = await takeQueue(queuePath, 'followup').catch(() => []);
-        if (followups.length > 0) {
-          const [next, ...rest] = followups;
-          if (rest.length > 0) await appendQueueMany(queuePath, rest);
-          const visionFollow = withVision(next.text, llm.model, next.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
-          const message = { role: 'user', content: visionFollow?.parts ?? visionFollow?.text ?? next.text };
-          messages.push(message);
-          await appendHistoryLocked(memberDir, sessionId, [message], { lineId });
-          adapter.emit({ type: 'followup_started', id: next.id, text: next.text, runId: run.runId });
-          appendEvent(memberDir, sessionId, { type: 'followup/start', id: next.id, runId: run.runId });
-          answer = '';
-          step = 0;
-          continue;
-        }
-        completed = true;
-        break;
-      }
-
-      // 多工具调用：先把 assistant(tool_calls) 落历史，再逐个建 Action Execution Step + Action。
-      messages.push(result.assistantMessage);
-      await appendHistoryLocked(memberDir, sessionId, [result.assistantMessage], { lineId });
-      pendingRecords = new Map();
-      const records = [];
-      for (const request of result.actionRequests) {
-        const actionStepCreated = createRunStep('action_execution');
-        const actionStep = actionStepCreated.step;
-        const createdAction = actionExecutor.createActionForRequest({
-          request, stepId: actionStep.stepId, modelStepId: modelStep.stepId,
-        });
-        const record = {
-          request,
-          providerCallId: request.providerCallId,
-          toolName: request.tool,
-          args: request.argsError ? {} : (request.args ?? {}),
-          argsError: request.argsError,
-          action: createdAction,
-          step: actionStep,
-          stepIndex: actionStepCreated.index,
-          modelStepId: modelStep.stepId,
-          observation: null,
-          finalized: false,
-        };
-        records.push(record);
-        actionRecords.push(record);
-        pendingRecords.set(request.providerCallId, record);
-      }
-
-      if (!signatureCount) signatureCount = new Map();
-      for (const request of result.actionRequests) {
-        const signature = callFingerprint(request.tool, request.argumentsText);
-        const seen = (signatureCount.get(signature) ?? 0) + 1;
-        signatureCount.set(signature, seen);
-        if (seen > TOOL_REPEAT_LIMIT) {
-          throw new Error(`TOOL_REPEAT:${request.tool} 已经用同样的参数连调 ${seen} 次，停下来换个做法（或直接回答）`);
-        }
-        consecutiveSameTool = request.tool === lastToolName ? consecutiveSameTool + 1 : 1;
-        lastToolName = request.tool;
-        if (consecutiveSameTool > TOOL_CONSECUTIVE_LIMIT) {
-          throw new Error(`TOOL_CONSECUTIVE:${request.tool} 已经连续调用 ${consecutiveSameTool} 次，停下来先汇报进展或换个做法`);
-        }
-      }
-
-      for (const record of records) {
-        const safeArgs = scrubToolInput(record.args);
-        adapter.emit({
-          type: 'tool_call', providerCallId: record.providerCallId, actionId: record.action.actionId,
-          tool: record.toolName, input: safeArgs, at: Date.now(), turnId, runId: run.runId,
-          stepId: record.step.stepId, modelStepId: record.modelStepId,
-        });
-        appendEvent(memberDir, sessionId, {
-          type: 'tool/call', callId: record.providerCallId, providerCallId: record.providerCallId,
-          actionId: record.action.actionId, tool: record.toolName, turnId, runId: run.runId,
-          stepId: record.step.stepId, modelStepId: record.modelStepId,
-          input: JSON.stringify(safeArgs).slice(0, 600),
-        });
-      }
-
-      const finishRecord = async (outcome) => {
-        const record = outcome.record;
-        const result = await actionExecutor.finalize(outcome);
-        collectObservation(result.observation);
-        record.step = actionExecutor.finalizeStep(record);
-        record.action = record.action;
-        replaceStep(record.stepIndex, record.step);
-        pendingRecords.delete(record.providerCallId);
-        return result;
-      };
-
-      if (records.length > 1 && records.every((record) => isParallelReadOnly(record.toolName))) {
-        const outcomes = await Promise.allSettled(records.map((record) => actionExecutor.dispatch(record)));
-        let firstError = null;
-        for (const settled of outcomes) {
-          if (settled.status === 'fulfilled') await finishRecord(settled.value);
-          else if (firstError === null) firstError = settled.reason;
-        }
-        if (firstError !== null) throw firstError;
-      } else {
-        for (const record of records) {
-          const outcome = await actionExecutor.dispatch(record);
-          await finishRecord(outcome);
-        }
+      } catch (error) {
+        adapter.emit({ type: 'status', phase: 'mcp_tools_refresh_failed', runId: run.runId, turnId, error: String(error?.message ?? error).slice(0, 200) });
       }
     }
-  } catch (error) {
-    // 补齐未回填的 tool_call，保持 assistant(tool_calls) 与 tool 结果成对。
-    // 未派发 → not_dispatched；已派发未确认 → outcome_unknown（绝不写成「没有执行」）。
-    let existingHistory = new Set();
-    try {
-      existingHistory = new Set(loadHistory(memberDir, sessionId).filter((m) => m?.role === 'tool' && m.tool_call_id).map((m) => String(m.tool_call_id)));
-    } catch { existingHistory = new Set(); }
-    for (const record of pendingRecords.values()) {
-      const callId = record.providerCallId;
-      const meta = { tool: record.toolName, runId: run.runId, stepId: record.step.stepId, modelStepId: record.modelStepId };
-      let entry = null;
-      try { entry = toolJournal.getCall(callId); } catch { entry = null; }
-      const state = entry?.state ?? 'prepared';
-      const unsafe = UNSAFE_RECOVERY_STATES.has(state);
-      const note = unsafe
-        ? `工具已派发但结果未知（状态：${state}）：本轮只停止等待，不能确认操作没有发生；不要自动重试，请先人工核实结果`
-        : (state === 'result_received' ? '工具结果已收到但历史落盘未完成：已保留恢复日志，不要自动重试' : (state === 'failed_confirmed' ? '工具执行失败（已确认未派发/未产生未决副作用）' : '本轮中止：工具没有派发（未执行，无副作用）'));
-      const stored = entry?.resultMessage && typeof entry.resultMessage.content !== 'undefined'
-        ? { role: 'tool', tool_call_id: callId, content: entry.resultMessage.content }
-        : noteToolMessage(callId, note);
-      const toolMessage = { role: 'tool', tool_call_id: callId, content: stored.content };
-      let historyPersisted = existingHistory.has(callId);
-      if (!historyPersisted) {
-        messages.push(toolMessage);
-        try {
-          await appendHistoryLocked(memberDir, sessionId, [toolMessage], { lineId });
-          historyPersisted = true;
-          existingHistory.add(callId);
-        } catch { historyPersisted = false; }
-      }
-      // Action 状态与 Observation：已派发未知/历史落盘失败/未派发分别处理。
-      let actionStatus = record.action?.status;
-      try {
-        if (['proposed', 'awaiting_approval', 'authorized'].includes(actionStatus)) {
-          actionExecutor.transitionAction(record, 'not_dispatched', { at: nowIso() });
-          actionStatus = record.action?.status;
-        } else if (['dispatching', 'dispatched'].includes(actionStatus)) {
-          if (unsafe) actionExecutor.transitionAction(record, 'outcome_unknown', { at: nowIso() });
-          else if (state !== 'result_received') actionExecutor.transitionAction(record, 'not_dispatched', { at: nowIso() });
-          actionStatus = record.action?.status;
+    const tools = active.tools;
+    allTools.push(...tools);
+    const roleAllowed = tools.filter((tool) => isToolAllowedForMember(tool, turnMember));
+    availableTools = planMode ? roleAllowed.filter((tool) => isPlanAllowed(tool, { stage: planStage })) : roleAllowed;
+
+    activeLine = loadActiveLine(memberDir, sessionId);
+    lineId = resumeMode && resumeState.lineId ? resumeState.lineId : activeLine.lineId;
+    // 恢复屏障必须先于任何模型请求：已派发未确认结果不允许自动重试/继续。
+    const recoveredJournals = await recoverToolJournals({ memberDir, sessionId, lineId, excludeTurnId: journalTurnId });
+    if (recoveredJournals.recovered.length > 0) activeLine = loadActiveLine(memberDir, sessionId);
+    toolJournal = createToolJournal({ memberDir, memberId, sessionId, turnId: journalTurnId });
+    if (!resumeMode) await defaultHookRegistry.run('turn.started', { memberId, sessionId, lineId, mode: planMode ? 'research_plan' : 'normal' });
+
+    const summaryLlm = (() => { try { return loadModel({ model: { ...AUX_MODEL } }); } catch { return null; } })();
+    const currentToolSchemaHashes = {};
+    for (const tool of availableTools) {
+      const schema = JSON.stringify(tool.parameters ?? {});
+      currentToolSchemaHashes[tool.name] = crypto.createHash('sha1').update(schema).digest('hex').slice(0, 12);
+    }
+    if (planMode) adapter.emit({ type: 'status', phase: 'plan_mode', mode: 'research_plan', stage: planStage, runId: run.runId, blockedTools: tools.length - availableTools.length });
+    else if (roleAllowed.length < tools.length) adapter.emit({ type: 'status', phase: 'permission_policy', permissionLevel: permissionLevelOf(turnMember), runId: run.runId, blockedTools: tools.length - roleAllowed.length });
+
+    if (resumeMode) {
+      const rs = resumeState;
+      const snap = rs.snapshot ?? null;
+      const storedFingerprints = rs.promptFingerprints ?? snap?.promptFingerprints ?? null;
+      if (storedFingerprints?.toolSchemaHashes && typeof storedFingerprints.toolSchemaHashes === 'object') {
+        const stored = storedFingerprints.toolSchemaHashes;
+        const keys = new Set([...Object.keys(stored), ...Object.keys(currentToolSchemaHashes)]);
+        for (const key of keys) {
+          if (stored[key] !== currentToolSchemaHashes[key]) {
+            throw Object.assign(new Error(`RESUME_TOOL_SCHEMA_MISMATCH:${key}`), { code: 'RESUME_TOOL_SCHEMA_MISMATCH', tool: key });
+          }
         }
-      } catch { /* 状态收尾冲突不覆盖主异常；Observation/Journal 仍保留 outcome_unknown 安全语义 */ }
-      const observation = record.observation ?? actionExecutor.createFailureObservation(record, { unsafe, state, note, error: turnError ?? '' });
-      record.observation = observation;
+      }
+      promptFingerprints = storedFingerprints ? { ...storedFingerprints } : { toolSchemaHashes: currentToolSchemaHashes };
+      if (Array.isArray(rs.messages) && rs.messages.length > 0) {
+        // 使用 Checkpoint 中保存的完整模型上下文（不假设重装 Prompt 与崩溃前相同）；补入游标之后已落盘的消息。
+        messages = rs.messages.map((message) => JSON.parse(JSON.stringify(message)));
+        system = messages[0]?.role === 'system' && typeof messages[0].content === 'string' ? messages[0].content : '';
+        contextHistory = messages.slice(system ? 1 : 0);
+        const cursor = Number.isInteger(rs.historyCursor?.sessionMessageCount) ? rs.historyCursor.sessionMessageCount : null;
+        if (cursor !== null) {
+          const canonical = loadHistory(memberDir, sessionId);
+          if (canonical.length > cursor) {
+            for (const message of canonical.slice(cursor)) messages.push(JSON.parse(JSON.stringify(message)));
+          }
+        }
+        contextEstimate = {
+          activeTokens: null, activeMessages: messages.length, source: 'checkpoint_restore',
+          compacted: false, compactReason: '', blockId: null, branchId: lineId, lineId,
+          compressedTokens: null, recentTokens: null, restoredFromCheckpoint: rs.checkpoint?.checkpointId ?? null,
+        };
+      } else {
+        // 无有效 Checkpoint（例如初始化阶段崩溃）：从 Session History + 原始请求重建，明确标记为重新组装而非确定性重放。
+        const historyTask = prepareActiveContext({
+          memberDir, sessionId, llm, summaryLlm, emit: adapter.emit, signal, branchId: lineId, activeMessages: activeLine.messages,
+          onUsage: (usage) => addUsage(turnUsage, usage),
+        });
+        const [contextResult, composedResult] = await Promise.all([
+          historyTask,
+          composeSystemPrompt({ member: turnMember, memberDir, sessionId, runtime: active, text, emit: adapter.emit, planMode, researchStage: planStage }),
+        ]);
+        composed = composedResult;
+        system = composed.text;
+        contextHistory = contextResult.messages;
+        contextEstimate = {
+          activeTokens: contextResult.info?.activeTokens ?? null, activeMessages: contextHistory.length, source: 'reassembled_after_crash',
+          compacted: Boolean(contextResult.info?.compacted), compactReason: contextResult.info?.reason ?? '',
+          blockId: contextResult.info?.blockId ?? null, branchId: lineId, lineId,
+          compressedTokens: contextResult.info?.compressedTokens ?? null, recentTokens: contextResult.info?.recentTokens ?? null,
+        };
+        promptFingerprints = {
+          promptFingerprint: composed.meta.fingerprint ?? null,
+          composerVersion: composed.meta.version ?? null,
+          systemChars: system.length,
+          systemSha256: crypto.createHash('sha256').update(String(system), 'utf8').digest('hex'),
+          toolSchemaHashes: currentToolSchemaHashes,
+        };
+        messages = [
+          ...(typeof system === 'string' && system.trim() !== '' ? [{ role: 'system', content: system }] : []),
+          ...contextHistory,
+        ];
+        const requestText = typeof text === 'string' ? text : '';
+        if (requestText !== '') {
+          const last = activeLine.messages[activeLine.messages.length - 1];
+          const already = last?.role === 'user' && JSON.stringify(last.content) === JSON.stringify(requestText);
+          if (!already) {
+            const vision = withVision(requestText, llm.model, attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
+            const userMessage = { role: 'user', content: vision?.parts ?? vision?.text ?? requestText };
+            messages.push(userMessage);
+            await appendHistoryIdempotentLocked(memberDir, sessionId, [userMessage], { lineId });
+          }
+        }
+      }
+      // 恢复已持久化的 Step/Action/Observation 领域对象；已恢复的 Action 均为终态（无未决副作用才会走到这里）。
+      const restoredSteps = Object.values(rs.projection.steps ?? {}).sort((a, b) => a.sequence - b.sequence);
+      steps.push(...restoredSteps);
+      stepSequence = restoredSteps.reduce((max, item) => Math.max(max, item.sequence), 0);
+      const restoredStepById = new Map(restoredSteps.map((item, index) => [item.stepId, { item, index }]));
+      for (const actionId of rs.projection.actionOrder ?? Object.keys(rs.projection.actions ?? {})) {
+        const action = rs.projection.actions?.[actionId];
+        if (!action) continue;
+        if (!['succeeded', 'failed_confirmed', 'not_dispatched', 'cancelled'].includes(action.status)) {
+          throw Object.assign(new Error(`RESUME_PENDING_ACTION:${actionId}:${action.status}`), { code: 'RESUME_PENDING_ACTION', actionId, status: action.status });
+        }
+        const stepInfo = restoredStepById.get(action.stepId) ?? { item: null, index: -1 };
+        const observation = rs.projection.observationOrder?.map((id) => rs.projection.observations[id]).find((item) => item?.actionId === actionId) ?? null;
+        actionRecords.push({
+          request: { providerCallId: action.providerCallId, tool: action.name, args: action.input ?? {}, argumentsText: JSON.stringify(action.input ?? {}), argsError: null },
+          providerCallId: action.providerCallId,
+          toolName: action.name,
+          args: action.input ?? {},
+          argsError: null,
+          action,
+          step: stepInfo.item,
+          stepIndex: stepInfo.index,
+          modelStepId: action.metadata?.modelStepId ?? null,
+          observation,
+          finalized: true,
+          persistedActionEvents: new Set(['action/proposed']),
+        });
+      }
+      for (const observationId of rs.projection.observationOrder ?? Object.keys(rs.projection.observations ?? {})) {
+        const observation = rs.projection.observations?.[observationId];
+        if (observation) { observations.push(observation); recordedObservations.add(observationId); }
+      }
+      for (const stepId of Object.keys(rs.projection.steps ?? {})) {
+        const item = rs.projection.steps[stepId];
+        for (const type of ['step/created', 'step/started', 'step/completed', 'step/failed', 'step/cancelled', 'step/skipped']) persistedStepEvents.add(`${type}:${item.stepId}:${item.status}`);
+      }
+    } else {
+      const historyTask = prepareActiveContext({
+        memberDir, sessionId, llm, summaryLlm, emit: adapter.emit, signal, branchId: lineId, activeMessages: activeLine.messages,
+        onUsage: (usage) => addUsage(turnUsage, usage),
+      });
+      const [contextResult, composedResult] = await Promise.all([
+        historyTask,
+        composeSystemPrompt({ member: turnMember, memberDir, sessionId, runtime: active, text, emit: adapter.emit, planMode, researchStage: planStage }),
+      ]);
+      composed = composedResult;
+      contextHistory = contextResult.messages;
+      if (contextResult.info?.compacted) {
+        await defaultHookRegistry.run('context.compacted', { sessionId, blockId: contextResult.info.blockId ?? null, lineId });
+      }
+      contextEstimate = {
+        activeTokens: contextResult.info?.activeTokens ?? null,
+        activeMessages: contextHistory.length,
+        source: 'estimate',
+        compacted: Boolean(contextResult.info?.compacted),
+        compactReason: contextResult.info?.reason ?? '',
+        blockId: contextResult.info?.blockId ?? null,
+        branchId: contextResult.info?.branchId ?? lineId,
+        lineId,
+        compressedTokens: contextResult.info?.compressedTokens ?? null,
+        recentTokens: contextResult.info?.recentTokens ?? null,
+      };
+      system = composed.text;
+      promptFingerprints = {
+        promptFingerprint: composed.meta.fingerprint ?? null,
+        composerVersion: composed.meta.version ?? null,
+        systemChars: system.length,
+        systemSha256: crypto.createHash('sha256').update(String(system), 'utf8').digest('hex'),
+        toolSchemaHashes: currentToolSchemaHashes,
+      };
       try {
-        if (!entry) {
-          toolJournal.setCall(callId, {
-            turnId, runId: run.runId, stepId: record.step.stepId, modelStepId: record.modelStepId ?? null,
-            callId, providerCallId: callId, actionId: record.action.actionId, tool: record.toolName,
-            state: historyPersisted ? (unsafe ? 'outcome_unknown' : 'not_dispatched') : 'prepared',
-            resultMessage: journalToolMessage({ content: stored.content }), historyPersisted,
-            finishedAt: nowIso(), observationId: observation.observationId, actionState: actionStatus,
+        appendEvent(memberDir, sessionId, {
+          type: 'prompt/structure',
+          turnId,
+          runId: run.runId,
+          composerVersion: composed.meta.version ?? null,
+          permissionLevel: permissionLevelOf(turnMember),
+          researchPlan: composed.meta.researchPlan ?? null,
+          toolSchemaHashes: currentToolSchemaHashes,
+          sections: composed.meta.sections ?? [],
+          totalChars: composed.meta.totalChars ?? system.length,
+          totalTokens: composed.meta.totalTokens ?? null,
+          tokenSource: composed.meta.tokenSource ?? 'estimate',
+          fingerprint: composed.meta.fingerprint ?? null,
+          rulesFiles: composed.meta.rulesFiles ?? [],
+          rulesErrors: (composed.meta.rulesErrors ?? []).map((item) => ({ scope: item.scope, code: item.code })),
+          skills: composed.meta.skills ?? [],
+          mcpServices: composed.meta.mcpServices ?? [],
+          memoryPrefetched: Boolean(composed.meta.memoryPrefetched),
+          handoffLoaded: Boolean(composed.meta.handoffLoaded),
+          goals: (composed.meta.goals ?? []).length,
+        });
+      } catch { /* 诊断记录失败不影响本轮 */ }
+      messages = [
+        ...(typeof system === 'string' && system.trim() !== '' ? [{ role: 'system', content: system }] : []),
+        ...contextHistory,
+        { role: 'user', content: text },
+      ];
+      const turnStart = messages.length - 1;
+      const vision = withVision(text, llm.model, attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
+      if (vision) messages[turnStart] = { role: 'user', content: vision.parts ?? vision.text };
+      else if (Array.isArray(attachments) && attachments.length > 0) messages[turnStart] = { role: 'user', content: '（用户附了附件，但没有可以读取的内容）' };
+      await appendHistoryIdempotentLocked(memberDir, sessionId, [messages[turnStart]], { lineId });
+    }
+
+    const hiddenTools = new Set();
+    if (composed?.meta?.memoryPrefetched) hiddenTools.add('mcp__memory__memory_context');
+    chatTools = availableTools.filter((tool) => !hiddenTools.has(tool.name));
+
+    try {
+      budgetBreakdown = buildContextBreakdown({
+        llm,
+        systemChars: typeof system === 'string' ? system.length : 0,
+        historyTokens: estimateMessagesTokens(contextHistory),
+        inputChars: typeof text === 'string' ? text.length : 0,
+        attachmentChars: (Array.isArray(attachments) ? attachments : []).reduce((sum, item) => sum + (Number.isFinite(Number(item?.size)) ? Number(item.size) : 0), 0),
+        tools: chatTools,
+      });
+    } catch { /* 预算拆分失败不影响本轮 */ }
+    try {
+      const parts = partsFromPromptSections(composed?.meta?.sections ?? []);
+      parts.recent_history = contextEstimate?.recentTokens ?? estimateMessagesTokens(contextHistory);
+      parts.compressed_history = contextEstimate?.compressedTokens ?? 0;
+      parts.tool_schema = (parts.tool_schema ?? 0) + (budgetBreakdown?.sections?.tools?.tokens ?? 0);
+      parts.attachments = (parts.attachments ?? 0) + (budgetBreakdown?.sections?.attachments?.tokens ?? 0);
+      parts.task = (parts.task ?? 0) + (budgetBreakdown?.sections?.input?.tokens ?? 0);
+      contextPlan = buildContextPlan({
+        llm, parts,
+        extra: {
+          sources: {
+            persona: 'member/persona.md + memory/core.md',
+            rules: 'agent-rules + 项目 AGENTS.md',
+            recent_history: 'kernel/<sid>.jsonl（活动投影）',
+            compressed_history: 'Context Manager 压缩块',
+            memory: 'memory MCP 预取（参考资料）',
+            skills: 'agent-skills 索引（按需 skill_load）',
+            tool_schema: 'MCP 工具 Schema + 服务自述',
+            attachments: 'data/uploads',
+          },
+        },
+      });
+      if (contextPlan.overWindow) {
+        adapter.emit({ type: 'status', phase: 'context_over_budget', runId: run.runId, window: contextPlan.window, totalUsed: contextPlan.totalUsed, suggestions: contextPlan.suggestions, source: 'estimate' });
+      }
+    } catch { /* 分区计划失败不影响本轮 */ }
+
+    const collectObservation = (observation) => {
+      if (!observation || typeof observation !== 'object') return;
+      if (!observations.some((item) => item.observationId === observation.observationId)) {
+        observations.push(observation);
+        try { onObservation?.(observation); } catch { /* 观察回调失败不影响主流程 */ }
+      }
+    };
+    const createRunStep = async (kind) => {
+      stepSequence += 1;
+      const created = createStep({ runId: run.runId, sequence: stepSequence, kind, status: 'pending' }, { now: nowIso() });
+      steps.push(created);
+      await persistStepEvent(created, 'step/created');
+      return { step: created, index: steps.length - 1 };
+    };
+    const replaceStep = (index, next) => {
+      if (index >= 0 && index < steps.length) steps[index] = next;
+    };
+
+    const drainSteering = async () => {
+      let items = [];
+      try { items = await takeQueue(queuePath, 'steer'); } catch { return 0; }
+      if (items.length === 0) return 0;
+      for (const item of items) {
+        const label = `（运行中追加的指令）${item.text}`;
+        const visionSteer = withVision(label, llm.model, item.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
+        const message = { role: 'user', content: visionSteer?.parts ?? visionSteer?.text ?? label };
+        messages.push(message);
+        await appendHistoryIdempotentLocked(memberDir, sessionId, [message], { lineId });
+      }
+      adapter.emit({ type: 'steer_applied', runId: run.runId, count: items.length, ids: items.map((item) => item.id), text: items.map((item) => item.text).join(String.fromCharCode(10)) });
+      appendEvent(memberDir, sessionId, { type: 'steer/applied', runId: run.runId, count: items.length, ids: items.map((item) => item.id) });
+      return items.length;
+    };
+
+    const enforceRequestBudget = async ({ stepId, legacyStep } = {}) => {
+      let evaluated = evaluateRequestBudget({ llm, messages: messagesForWire(messages, llm), tools: chatTools });
+      lastRequestBudget = evaluated;
+      if (evaluated.ok) return evaluated;
+      adapter.emit({
+        type: 'status', phase: 'context_over_budget', turnId, runId: run.runId, stepId,
+        window: evaluated.window, totalUsed: evaluated.total, overBy: evaluated.overBy, source: evaluated.source,
+      });
+      try {
+        const compacted = await prepareActiveContext({
+          memberDir, sessionId, llm, summaryLlm, emit: adapter.emit, signal, branchId: lineId, force: true,
+          onUsage: (usage) => addUsage(turnUsage, usage),
+        });
+        if (compacted.info?.compacted) {
+          messages.splice(0, messages.length, ...(typeof system === 'string' && system.trim() !== '' ? [{ role: 'system', content: system }] : []), ...compacted.messages);
+          contextEstimate.compacted = true;
+          contextEstimate.blockId = compacted.info.blockId ?? null;
+          contextEstimate.compressedTokens = compacted.info.compressedTokens ?? null;
+          contextEstimate.recentTokens = compacted.info.recentTokens ?? null;
+          contextEstimate.activeMessages = messages.length;
+        }
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error;
+        adapter.emit({ type: 'status', phase: 'compact_failed', reason: 'budget_enforcement', error: String(error?.message ?? error).slice(0, 300), turnId, runId: run.runId, stepId });
+      }
+      evaluated = evaluateRequestBudget({ llm, messages: messagesForWire(messages, llm), tools: chatTools });
+      lastRequestBudget = evaluated;
+      if (!evaluated.ok) {
+        appendEvent(memberDir, sessionId, { type: 'context/budget_blocked', turnId, runId: run.runId, stepId, ...evaluated });
+        adapter.emit({ type: 'status', phase: 'context_budget_blocked', turnId, runId: run.runId, stepId, window: evaluated.window, totalUsed: evaluated.total, overBy: evaluated.overBy, source: evaluated.source });
+        throw Object.assign(new Error(`CONTEXT_BUDGET_EXCEEDED:估算输入 ${evaluated.total} tokens 超过窗口 ${evaluated.window}（消息 ${evaluated.messageTokens} + 工具 ${evaluated.toolTokens} + 输出预留 ${evaluated.outputReserve} + 安全余量 ${evaluated.safetyMargin}）；已尝试压缩仍无法容纳`), {
+          code: 'CONTEXT_BUDGET_EXCEEDED', budget: evaluated,
+        });
+      }
+      return evaluated;
+    };
+
+    // Action Executor 通过该回调把 Observation 交给 Coordinator 回填模型上下文/历史（幂等追加）。
+    const onObservationReady = async ({ toolMessage }) => {
+      messages.push(toolMessage);
+      await appendHistoryIdempotentLocked(memberDir, sessionId, [toolMessage], { lineId });
+    };
+    const actionExecutor = createActionExecutor({
+      member: turnMember, memberDir, sessionId, turnId, journalTurnId, runId: run.runId, llm, runtime: active,
+      toolJournal, events: adapter, allowedTools: chatTools, allTools: tools,
+      planMode, planStage, signal, hooks: defaultHookRegistry, onObservationReady,
+      onActionEvent: async (type, record) => { await persistActionEvent(type, record); },
+      onStepEvent: async (type, record) => { await persistStepEvent(record.step, type); },
+      onObservationRecorded: async ({ observation, record }) => { await persistObservationEvent(observation, record); },
+      onActionResultPersisted: async ({ record }) => { await persistActionEvent('action/result_persisted', record); },
+    });
+
+    try {
+      // 初始安全边界：用户消息已持久化，尚未创建模型生成 Step。
+      await maybeCheckpoint('before_model', { resumeInfo: { kind: 'model_loop' } });
+
+      const maxSteps = Number.isInteger(llm.maxSteps) && llm.maxSteps > 0 ? llm.maxSteps : DEFAULT_MAX_STEPS;
+      for (step = 1; ; step += 1) {
+        if (step > maxSteps) {
+          adapter.emit({ type: 'status', phase: 'step_limit', maxSteps, runId: run.runId, turnId });
+          throw new Error(`STEP_LIMIT:跑满 ${maxSteps} 步还没交回正文；把任务拆小，或直接汇报当前进展`);
+        }
+        if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
+        await drainSteering();
+
+        const modelStepCreated = await createRunStep('model_generation');
+        let modelStep = transitionStep(modelStepCreated.step, 'running', { at: nowIso() });
+        replaceStep(modelStepCreated.index, modelStep);
+        await persistStepEvent(modelStep, 'step/started');
+        currentModelStep = { step: modelStep, index: modelStepCreated.index };
+        adapter.emit({ type: 'status', phase: 'step_start', turn: 1, step, turnId, runId: run.runId, stepId: modelStep.stepId });
+        const stepStartedAt = Date.now();
+
+        await defaultHookRegistry.run('beforeModelCall', { step, model: llm.model, messageCount: messages.length, toolCount: chatTools.length });
+        await enforceRequestBudget({ stepId: modelStep.stepId, legacyStep: step });
+
+        const result = await runModelGeneration({
+          run, step: modelStep, stepNumber: step, messages, tools: chatTools, llm, signal,
+          emit: adapter.emit, turnId, startedAt,
+        });
+        if (result.firstTokenAt && !firstTokenAt) firstTokenAt = result.firstTokenAt;
+        if (result.usage) {
+          lastUsage = result.usage;
+          addUsage(turnUsage, result.usage);
+        }
+        adapter.emit({ type: 'status', phase: 'step_end', turn: 1, step, turnId, runId: run.runId, stepId: modelStep.stepId, usage: lastUsage ?? undefined });
+        await defaultHookRegistry.run('afterModelResponse', { step, textChars: result.text.length, hasToolCalls: result.actionRequests.length > 0, usage: lastUsage ?? null });
+        appendEvent(memberDir, sessionId, { type: 'step/end', step, turnId, runId: run.runId, stepId: modelStep.stepId, usage: lastUsage ?? null, ms: Date.now() - stepStartedAt });
+        if (result.text !== '') appendEvent(memberDir, sessionId, { type: 'step/text', step, turnId, runId: run.runId, stepId: modelStep.stepId, text: result.text });
+        modelStep = transitionStep(modelStep, 'completed', { at: nowIso() });
+        replaceStep(modelStepCreated.index, modelStep);
+        currentModelStep = null;
+        await persistStepEvent(modelStep, 'step/completed');
+        await persistence.recordGeneration(modelStep, {
+          model: llm.model, provider: member?.model?.provider ?? null, finishReason: result.finishReason,
+          usage: lastUsage, textChars: result.text.length, hasToolCalls: result.actionRequests.length > 0,
+        });
+
+        if (result.actionRequests.length === 0) {
+          if (result.text !== '') {
+            answer = result.text;
+            messages.push(result.assistantMessage);
+            await appendHistoryIdempotentLocked(memberDir, sessionId, [result.assistantMessage], { lineId });
+          }
+          const steersApplied = await drainSteering();
+          if (steersApplied > 0) {
+            answer = '';
+            step = 0;
+            await maybeCheckpoint('after_model', { resumeInfo: { kind: 'model_loop' } });
+            continue;
+          }
+          const followups = await takeQueue(queuePath, 'followup').catch(() => []);
+          if (followups.length > 0) {
+            const [next, ...rest] = followups;
+            if (rest.length > 0) await appendQueueMany(queuePath, rest);
+            const visionFollow = withVision(next.text, llm.model, next.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
+            const message = { role: 'user', content: visionFollow?.parts ?? visionFollow?.text ?? next.text };
+            messages.push(message);
+            await appendHistoryIdempotentLocked(memberDir, sessionId, [message], { lineId });
+            adapter.emit({ type: 'followup_started', id: next.id, text: next.text, runId: run.runId });
+            appendEvent(memberDir, sessionId, { type: 'followup/start', id: next.id, runId: run.runId });
+            answer = '';
+            step = 0;
+            await maybeCheckpoint('after_model', { resumeInfo: { kind: 'model_loop' } });
+            continue;
+          }
+          // 最终回答已落历史；在 Run 完成事件之前保存完成前检查点，供崩溃恢复直接完成。
+          await maybeCheckpoint('before_completion', { resumeInfo: { kind: 'before_completion', answer } });
+          break;
+        }
+
+        // 多工具调用：先把 assistant(tool_calls) 落历史，再逐个建 Action Execution Step + Action。
+        messages.push(result.assistantMessage);
+        await appendHistoryIdempotentLocked(memberDir, sessionId, [result.assistantMessage], { lineId });
+        pendingRecords = new Map();
+        const records = [];
+        for (const request of result.actionRequests) {
+          const actionStepCreated = await createRunStep('action_execution');
+          const actionStep = actionStepCreated.step;
+          const createdAction = actionExecutor.createActionForRequest({
+            request, stepId: actionStep.stepId, modelStepId: modelStep.stepId,
           });
-        } else if (state === 'result_received') {
-          if (historyPersisted) {
+          const record = {
+            request,
+            providerCallId: request.providerCallId,
+            toolName: request.tool,
+            args: request.argsError ? {} : (request.args ?? {}),
+            argsError: request.argsError,
+            action: createdAction,
+            step: actionStep,
+            stepIndex: actionStepCreated.index,
+            modelStepId: modelStep.stepId,
+            observation: null,
+            finalized: false,
+            persistedActionEvents: new Set(),
+          };
+          records.push(record);
+          actionRecords.push(record);
+          pendingRecords.set(request.providerCallId, record);
+          await persistActionEvent('action/proposed', record);
+        }
+
+        for (const request of result.actionRequests) {
+          const signature = callFingerprint(request.tool, request.argumentsText);
+          const seen = (signatureCount.get(signature) ?? 0) + 1;
+          signatureCount.set(signature, seen);
+          if (seen > TOOL_REPEAT_LIMIT) {
+            throw new Error(`TOOL_REPEAT:${request.tool} 已经用同样的参数连调 ${seen} 次，停下来换个做法（或直接回答）`);
+          }
+          consecutiveSameTool = request.tool === lastToolName ? consecutiveSameTool + 1 : 1;
+          lastToolName = request.tool;
+          if (consecutiveSameTool > TOOL_CONSECUTIVE_LIMIT) {
+            throw new Error(`TOOL_CONSECUTIVE:${request.tool} 已经连续调用 ${consecutiveSameTool} 次，停下来先汇报进展或换个做法`);
+          }
+        }
+        for (const record of records) {
+          const safeArgs = scrubToolInput(record.args);
+          adapter.emit({
+            type: 'tool_call', providerCallId: record.providerCallId, actionId: record.action.actionId,
+            tool: record.toolName, input: safeArgs, at: Date.now(), turnId, runId: run.runId,
+            stepId: record.step.stepId, modelStepId: record.modelStepId,
+          });
+          appendEvent(memberDir, sessionId, {
+            type: 'tool/call', callId: record.providerCallId, providerCallId: record.providerCallId,
+            actionId: record.action.actionId, tool: record.toolName, turnId, runId: run.runId,
+            stepId: record.step.stepId, modelStepId: record.modelStepId,
+            input: JSON.stringify(safeArgs).slice(0, 600),
+          });
+        }
+        await maybeCheckpoint('before_actions', { resumeInfo: { kind: 'action_batch' } });
+
+        const finishRecord = async (outcome) => {
+          const record = outcome.record;
+          const result = await actionExecutor.finalize(outcome);
+          collectObservation(result.observation);
+          record.step = actionExecutor.finalizeStep(record);
+          replaceStep(record.stepIndex, record.step);
+          await persistStepTerminal(record.step);
+          pendingRecords.delete(record.providerCallId);
+          return result;
+        };
+
+        if (records.length > 1 && records.every((record) => isParallelReadOnly(record.toolName))) {
+          const outcomes = await Promise.allSettled(records.map((record) => actionExecutor.dispatch(record)));
+          let firstError = null;
+          for (const settled of outcomes) {
+            if (settled.status === 'fulfilled') await finishRecord(settled.value);
+            else if (firstError === null) firstError = settled.reason;
+          }
+          if (firstError !== null) throw firstError;
+        } else {
+          for (const record of records) {
+            const outcome = await actionExecutor.dispatch(record);
+            await finishRecord(outcome);
+          }
+        }
+        await maybeCheckpoint('after_actions', { resumeInfo: { kind: 'model_loop' } });
+      }
+    } catch (error) {
+      loopHandled = true;
+      // 补齐未回填的 tool_call，保持 assistant(tool_calls) 与 tool 结果成对。
+      // 未派发 → not_dispatched；已派发未确认 → outcome_unknown（绝不写成「没有执行」）。
+      turnError = String(error?.message ?? error);
+      unresolvedPending = false;
+      let existingHistory = new Set();
+      try {
+        existingHistory = new Set(loadHistory(memberDir, sessionId).filter((m) => m?.role === 'tool' && m.tool_call_id).map((m) => String(m.tool_call_id)));
+      } catch { existingHistory = new Set(); }
+      for (const record of pendingRecords.values()) {
+        const callId = record.providerCallId;
+        const meta = { tool: record.toolName, runId: run.runId, stepId: record.step.stepId, modelStepId: record.modelStepId };
+        let entry = null;
+        try { entry = toolJournal?.getCall(callId) ?? null; } catch { entry = null; }
+        const state = entry?.state ?? 'prepared';
+        let unsafe = UNSAFE_RECOVERY_STATES.has(state);
+        // Action 状态先收尾：已派发未知/未确认→outcome_unknown；预派发拒绝→not_dispatched。
+        let actionStatus = record.action?.status;
+        try {
+          if (['proposed', 'awaiting_approval', 'authorized'].includes(actionStatus)) {
+            actionExecutor.transitionAction(record, 'not_dispatched', { at: nowIso() });
+            actionStatus = record.action?.status;
+          } else if (actionStatus === 'dispatching') {
+            // 已进入 dispatching 但工具未确认：保守按未知处理，绝不回到可重派状态。
+            actionExecutor.transitionAction(record, 'outcome_unknown', { at: nowIso() });
+            actionStatus = record.action?.status;
+          } else if (actionStatus === 'dispatched') {
+            if (unsafe) actionExecutor.transitionAction(record, 'outcome_unknown', { at: nowIso() });
+            actionStatus = record.action?.status;
+          }
+        } catch { /* 状态收尾冲突不覆盖主异常；Observation/Journal 仍保留 outcome_unknown 安全语义 */ }
+        if (record.action?.status === 'outcome_unknown') unsafe = true;
+        const note = unsafe
+          ? `工具已派发但结果未知或无法确认（状态：${state}）：本轮只停止等待，不能确认操作没有发生；不要自动重试，请先人工核实结果`
+          : (state === 'result_received' ? '工具结果已收到但历史落盘未完成：已保留恢复日志，不要自动重试' : (state === 'failed_confirmed' ? '工具执行失败（已确认未派发/未产生未决副作用）' : '本轮中止：工具没有派发（未执行，无副作用）'));
+        const stored = entry?.resultMessage && typeof entry.resultMessage.content !== 'undefined'
+          ? { role: 'tool', tool_call_id: callId, content: entry.resultMessage.content }
+          : (record.observation?.payload?.text ? noteToolMessage(callId, record.observation.payload.text) : noteToolMessage(callId, note));
+        const toolMessage = { role: 'tool', tool_call_id: callId, content: stored.content };
+        let historyPersisted = existingHistory.has(callId);
+        if (!historyPersisted) {
+          messages.push(toolMessage);
+          try {
+            const appended = await appendHistoryIdempotentLocked(memberDir, sessionId, [toolMessage], { lineId });
+            historyPersisted = appended.appended > 0 || appended.skipped > 0;
+            existingHistory.add(callId);
+          } catch { historyPersisted = false; }
+        }
+        const observation = record.observation ?? actionExecutor.createFailureObservation(record, { unsafe, state, note, error: turnError ?? '' });
+        record.observation = observation;
+        try {
+          if (!entry) {
             toolJournal.setCall(callId, {
-              ...entry, state: 'result_persisted', historyPersisted: true, persistedAt: nowIso(),
-              actionId: record.action.actionId, providerCallId: callId, observationId: observation.observationId, actionState: actionStatus,
+              turnId: journalTurnId, runId: run.runId, stepId: record.step.stepId, modelStepId: record.modelStepId ?? null,
+              callId, providerCallId: callId, actionId: record.action.actionId, tool: record.toolName,
+              state: historyPersisted ? (unsafe ? 'outcome_unknown' : 'not_dispatched') : 'prepared',
+              resultMessage: journalToolMessage({ content: stored.content }), historyPersisted,
+              finishedAt: nowIso(), observationId: observation.observationId, actionState: actionStatus,
+              observation,
+            });
+          } else if (state === 'result_received') {
+            if (historyPersisted) {
+              toolJournal.setCall(callId, {
+                ...entry, state: 'result_persisted', historyPersisted: true, persistedAt: nowIso(),
+                actionId: record.action.actionId, providerCallId: callId, observationId: observation.observationId, actionState: actionStatus,
+              });
+            } else {
+              toolJournal.setCall(callId, {
+                ...entry, state: 'result_received', historyPersisted: false,
+                actionId: record.action.actionId, providerCallId: callId, observationId: observation.observationId, actionState: actionStatus,
+              });
+            }
+          } else if (unsafe) {
+            toolJournal.setCall(callId, {
+              ...entry, state: 'outcome_unknown', resultMessage: journalToolMessage({ content: stored.content }),
+              historyPersisted, finishedAt: nowIso(), actionId: record.action.actionId,
+              providerCallId: callId, observationId: observation.observationId, actionState: actionStatus, observation,
+            });
+          } else if (state === 'prepared') {
+            toolJournal.setCall(callId, {
+              ...entry, state: historyPersisted ? 'not_dispatched' : 'prepared',
+              resultMessage: journalToolMessage({ content: stored.content }), historyPersisted,
+              finishedAt: nowIso(), actionId: record.action.actionId, providerCallId: callId,
+              observationId: observation.observationId, actionState: actionStatus, observation,
             });
           } else {
             toolJournal.setCall(callId, {
-              ...entry, state: 'result_received', historyPersisted: false,
-              actionId: record.action.actionId, providerCallId: callId, observationId: observation.observationId, actionState: actionStatus,
+              ...entry, resultMessage: entry.resultMessage ?? journalToolMessage({ content: stored.content }),
+              historyPersisted, actionId: record.action.actionId, providerCallId: callId,
+              observationId: observation.observationId, actionState: actionStatus, observation,
             });
           }
-        } else if (unsafe) {
-          toolJournal.setCall(callId, {
-            ...entry, state: 'outcome_unknown', resultMessage: journalToolMessage({ content: stored.content }),
-            historyPersisted, finishedAt: nowIso(), actionId: record.action.actionId,
-            providerCallId: callId, observationId: observation.observationId, actionState: actionStatus,
-          });
-        } else if (state === 'prepared') {
-          toolJournal.setCall(callId, {
-            ...entry, state: historyPersisted ? 'not_dispatched' : 'prepared',
-            resultMessage: journalToolMessage({ content: stored.content }), historyPersisted,
-            finishedAt: nowIso(), actionId: record.action.actionId, providerCallId: callId,
-            observationId: observation.observationId, actionState: actionStatus,
-          });
-        } else {
-          toolJournal.setCall(callId, {
-            ...entry, resultMessage: entry.resultMessage ?? journalToolMessage({ content: stored.content }),
-            historyPersisted, actionId: record.action.actionId, providerCallId: callId,
-            observationId: observation.observationId, actionState: actionStatus,
-          });
-        }
-      } catch { /* 日志写失败保留原日志；恢复屏障仍能识别未决状态 */ }
-      collectObservation(observation);
+        } catch { /* 日志写失败保留原日志；恢复屏障仍能识别未决状态 */ }
+        collectObservation(observation);
+        try { await persistObservationEvent(observation, record); } catch { /* 记录失败不覆盖主异常 */ }
+        try {
+          if (record.action?.status === 'outcome_unknown') await persistActionEvent('action/outcome_unknown', record);
+          else if (['succeeded', 'failed_confirmed', 'not_dispatched', 'cancelled'].includes(record.action?.status)) {
+            await persistActionEvent('action/result_persisted', record);
+          }
+        } catch { /* 记录失败保留原异常 */ }
+        try {
+          record.step = actionExecutor.finalizeStep(record);
+          replaceStep(record.stepIndex, record.step);
+          await persistStepTerminal(record.step);
+        } catch { /* 状态收尾失败不覆盖主异常 */ }
+        if (unsafe || record.action?.status === 'outcome_unknown' || (state === 'result_received' && !historyPersisted)) unresolvedPending = true;
+        const outcome = unsafe ? 'unknown' : (state === 'result_received' ? 'result_received' : 'not_dispatched');
+        const emitNote = unsafe ? note : (state === 'result_received' ? '工具结果已收到但历史未落盘：恢复日志已保留，不要自动重试' : note);
+        adapter.emit({
+          type: 'tool_result', providerCallId: callId, actionId: record.action.actionId,
+          observationId: observation.observationId, status: 'error', result: emitNote, at: Date.now(),
+          turnId, runId: meta.runId, stepId: meta.stepId, modelStepId: meta.modelStepId, outcome,
+        });
+        appendEvent(memberDir, sessionId, {
+          type: 'tool/result', callId, providerCallId: callId, actionId: record.action.actionId,
+          observationId: observation.observationId, tool: record.toolName, status: 'error',
+          turnId, runId: meta.runId, stepId: meta.stepId, modelStepId: meta.modelStepId,
+          skipped: outcome !== 'not_dispatched' && !unsafe, outcome,
+        });
+      }
+      pendingRecords.clear();
+      // 收尾当前 model step。
       try {
-        record.step = actionExecutor.finalizeStep(record);
-        replaceStep(record.stepIndex, record.step);
-      } catch { /* 状态收尾失败不覆盖主异常 */ }
-      const outcome = unsafe ? 'unknown' : (state === 'result_received' ? 'result_received' : 'not_dispatched');
-      const emitNote = unsafe ? note : (state === 'result_received' ? '工具结果已收到但历史未落盘：恢复日志已保留，不要自动重试' : note);
-      adapter.emit({
-        type: 'tool_result', providerCallId: callId, actionId: record.action.actionId,
-        observationId: observation.observationId, status: 'error', result: emitNote, at: Date.now(),
-        turnId, runId: meta.runId, stepId: meta.stepId, modelStepId: meta.modelStepId, outcome,
-      });
-      appendEvent(memberDir, sessionId, {
-        type: 'tool/result', callId, providerCallId: callId, actionId: record.action.actionId,
-        observationId: observation.observationId, tool: record.toolName, status: 'error',
-        turnId, runId: meta.runId, stepId: meta.stepId, modelStepId: meta.modelStepId,
-        skipped: outcome !== 'not_dispatched' && !unsafe, outcome,
-      });
-    }
-    pendingRecords.clear();
-    // 收尾当前 model step / Run 状态；不影响原始错误抛出。
-    try {
-      if (currentModelStep) {
-        const target = signal?.aborted || error?.name === 'AbortError' ? 'cancelled' : 'failed';
-        const next = transitionStep(currentModelStep.step, target, { at: nowIso() });
-        replaceStep(currentModelStep.index, next);
-        currentModelStep = null;
-      }
-    } catch { /* ignore */ }
-    try {
-      if (!domainIsTerminal(run.status)) {
-        if (signal?.aborted || error?.name === 'AbortError') {
-          run = transitionRun(run, 'cancelling', { at: nowIso() });
-          run = transitionRun(run, 'cancelled', { at: nowIso() });
-        } else {
-          run = transitionRun(run, 'failed', { at: nowIso(), error: String(error?.message ?? error) });
+        if (currentModelStep) {
+          const target = signal?.aborted || error?.name === 'AbortError' ? 'cancelled' : 'failed';
+          const next = transitionStep(currentModelStep.step, target, { at: nowIso() });
+          replaceStep(currentModelStep.index, next);
+          await persistStepEvent(next, target === 'cancelled' ? 'step/cancelled' : 'step/failed');
+          currentModelStep = null;
         }
+      } catch { /* ignore */ }
+      // Run 状态收尾：存在未决工具副作用/结果时进入 waiting outcome_reconciliation，绝不伪装终态。
+      try {
+        if (!domainIsTerminal(run.status)) {
+          if (unresolvedPending || error?.code === 'TOOL_OUTCOME_UNKNOWN') {
+            if (run.status === 'running') {
+              run = transitionRun(run, 'waiting', { at: nowIso(), waitingReason: 'outcome_reconciliation' });
+              await persistence.recordRun(run, 'run/waiting');
+            }
+          } else if (signal?.aborted || error?.name === 'AbortError') {
+            run = transitionRun(run, 'cancelling', { at: nowIso() });
+            await persistence.recordRun(run, 'run/cancelling');
+            run = transitionRun(run, 'cancelled', { at: nowIso() });
+            await persistence.recordRun(run, 'run/cancelled');
+          } else {
+            run = transitionRun(run, 'failed', { at: nowIso(), error: turnError });
+            await persistence.recordRun(run, 'run/failed');
+          }
+        }
+      } catch (persistError) {
+        turnError = `${turnError}; RUN_STATE_PERSIST_FAILED:${persistError?.message ?? persistError}`;
       }
-    } catch { /* 状态收尾失败不掩盖原始错误 */ }
-    turnError = String(error?.message ?? error);
-    await defaultHookRegistry.run('turn.failed', { sessionId, lineId, error: turnError });
+      await defaultHookRegistry.run('turn.failed', { sessionId, lineId, error: turnError });
+      throw error;
+    }
+
+    // 成功终态：先把 Run completed 持久化，再发 final / 返回；失败则进入外层异常收尾。
+    run = transitionRun(run, 'completed', { at: nowIso() });
+    await persistence.recordRun(run, 'run/completed');
+    const contextInfo = {
+      ...contextEstimate,
+      promptTokens: lastUsage?.prompt_tokens ?? null,
+      contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null,
+      usageSource: lastUsage?.prompt_tokens !== undefined ? 'usage' : null,
+      source: lastUsage?.prompt_tokens !== undefined ? 'usage' : 'estimate',
+      budget: budgetBreakdown ? {
+        sections: budgetBreakdown.sections,
+        estimatedInput: budgetBreakdown.estimatedInput,
+        estimatedWindowRatio: budgetBreakdown.estimatedWindowRatio,
+        source: budgetBreakdown.source,
+      } : null,
+      sections: contextPlan ? contextPlan.sections : null,
+      overBudget: lastRequestBudget ? lastRequestBudget.total > (lastRequestBudget.window ?? Infinity) : (contextPlan ? contextPlan.overWindow : null),
+      requestBudget: lastRequestBudget,
+      budgetSuggestions: contextPlan ? contextPlan.suggestions : null,
+    };
+    await defaultHookRegistry.run('turn.completed', { sessionId, lineId, answerChars: answer.length, usage: lastUsage ?? null, durationMs: Date.now() - startedAt });
+    adapter.emit({
+      type: 'final', sessionId, turnId, runId: run.runId, reason: { kind: 'completed' }, model: llm.model,
+      provider: member?.model?.provider ?? null, contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null,
+      role: llm.role ?? null, permissionLevel: permissionLevelOf(turnMember),
+      researchPlan: planMode ? planStage : null, text: answer, usage: lastUsage ?? undefined,
+      turnUsage: { ...turnUsage }, durationMs: Date.now() - startedAt, firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null,
+      mcpMs: active?.stats?.mcpMs ?? null, context: contextInfo,
+    });
+    return {
+      answer,
+      run,
+      steps,
+      actions: actionRecords.map((record) => record.action),
+      observations,
+      runContext: context,
+      context: contextInfo,
+    };
+  } catch (error) {
+    if (!loopHandled) {
+      // 初始化/上下文/Prompt/用户消息落盘等模型循环之前的失败也要收尾 Run/日志/事件。
+      turnError = String(error?.message ?? error);
+      try {
+        if (!domainIsTerminal(run.status)) {
+          if (signal?.aborted || error?.name === 'AbortError') {
+            run = transitionRun(run, 'cancelling', { at: nowIso() });
+            await persistence.recordRun(run, 'run/cancelling');
+            run = transitionRun(run, 'cancelled', { at: nowIso() });
+            await persistence.recordRun(run, 'run/cancelled');
+          } else {
+            run = transitionRun(run, 'failed', { at: nowIso(), error: turnError });
+            await persistence.recordRun(run, 'run/failed');
+          }
+        }
+      } catch (persistError) {
+        turnError = `${turnError}; RUN_STATE_PERSIST_FAILED:${persistError?.message ?? persistError}`;
+      }
+      await defaultHookRegistry.run('turn.failed', { sessionId, lineId, error: turnError });
+    }
     throw error;
   } finally {
-    if (ownRuntime) { try { active.close(); } catch { /* ignore */ } }
-    try { toolJournal.finish(turnError ? 'failed' : (signal?.aborted ? 'cancelled' : 'completed')); } catch { /* 日志失败不覆盖主异常 */ }
-    appendEvent(memberDir, sessionId, {
-      type: 'turn/end',
-      turnId,
-      runId: run.runId,
-      reason: turnError ? 'error' : 'completed',
-      error: turnError ?? undefined,
-      durationMs: Date.now() - startedAt,
-      firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null,
-      mcpMs: active.stats?.mcpMs ?? null,
-      usage: lastUsage ?? null,
-      turnUsage: { ...turnUsage },
-      answerChars: answer.length,
-      model: llm.model,
-      provider: member?.model?.provider ?? null,
-      contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null,
-      role: llm.role ?? null,
-    });
+    if (!cleanedUp) {
+      cleanedUp = true;
+      if (ownRuntime && active) { try { active.close(); } catch { /* ignore */ } }
+      if (toolJournal && !toolJournalFinished) {
+        toolJournalFinished = true;
+        try { toolJournal.finish(turnError ? 'failed' : (signal?.aborted ? 'cancelled' : 'completed')); } catch { /* 日志失败不覆盖主异常 */ }
+      }
+      if (!legacyTurnEnded) {
+        legacyTurnEnded = true;
+        appendEvent(memberDir, sessionId, {
+          type: 'turn/end',
+          turnId,
+          runId: run.runId,
+          reason: turnError ? 'error' : 'completed',
+          error: turnError ?? undefined,
+          durationMs: Date.now() - startedAt,
+          firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null,
+          mcpMs: active?.stats?.mcpMs ?? null,
+          usage: lastUsage ?? null,
+          turnUsage: { ...turnUsage },
+          answerChars: answer.length,
+          model: llm.model,
+          provider: member?.model?.provider ?? null,
+          contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null,
+          role: llm.role ?? null,
+        });
+      }
+    }
   }
-
-  // 成功终态：Run completed。
-  run = transitionRun(run, 'completed', { at: nowIso() });
-  const contextInfo = {
-    ...contextEstimate,
-    promptTokens: lastUsage?.prompt_tokens ?? null,
-    contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null,
-    usageSource: lastUsage?.prompt_tokens !== undefined ? 'usage' : null,
-    source: lastUsage?.prompt_tokens !== undefined ? 'usage' : 'estimate',
-    budget: budgetBreakdown ? {
-      sections: budgetBreakdown.sections,
-      estimatedInput: budgetBreakdown.estimatedInput,
-      estimatedWindowRatio: budgetBreakdown.estimatedWindowRatio,
-      source: budgetBreakdown.source,
-    } : null,
-    sections: contextPlan ? contextPlan.sections : null,
-    overBudget: lastRequestBudget ? lastRequestBudget.total > (lastRequestBudget.window ?? Infinity) : (contextPlan ? contextPlan.overWindow : null),
-    requestBudget: lastRequestBudget,
-    budgetSuggestions: contextPlan ? contextPlan.suggestions : null,
-  };
-  await defaultHookRegistry.run('turn.completed', { sessionId, lineId, answerChars: answer.length, usage: lastUsage ?? null, durationMs: Date.now() - startedAt });
-  adapter.emit({
-    type: 'final', sessionId, turnId, runId: run.runId, reason: { kind: 'completed' }, model: llm.model,
-    provider: member?.model?.provider ?? null, contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null,
-    role: llm.role ?? null, permissionLevel: permissionLevelOf(turnMember),
-    researchPlan: planMode ? planStage : null, text: answer, usage: lastUsage ?? undefined,
-    turnUsage: { ...turnUsage }, durationMs: Date.now() - startedAt, firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null,
-    mcpMs: active.stats?.mcpMs ?? null, context: contextInfo,
-  });
-  return {
-    answer,
-    run,
-    steps,
-    actions: actionRecords.map((record) => record.action),
-    observations,
-    runContext: context,
-    context: contextInfo,
-  };
-}
-
-function domainIsTerminal(status) {
-  return ['completed', 'failed', 'cancelled'].includes(status);
 }
 
 // 兼容别名：需要详细对象的调用方使用 runCoordinator；旧调用方使用 agent.runTurn()。

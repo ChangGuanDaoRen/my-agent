@@ -105,7 +105,7 @@ test('Action Executor 成功：Action ID / providerCallId / Observation 独立�
   assert.equal(finalCall.stepId, fx.record.step.stepId);
   assert.equal(finalCall.runId, fx.run.runId);
   // Journal 状态顺序：先记派发再执行，结果先 result_received 再 result_persisted
-  assert.deepEqual(fx.journalLog.map((item) => item.state), ['dispatching', 'dispatched', 'result_received', 'result_persisted']);
+  assert.deepEqual(fx.journalLog.map((item) => item.state), ['prepared', 'dispatching', 'dispatched', 'result_received', 'result_persisted']);
   // 事件适配：旧 callId 等于 providerCallId，不是 actionId；新字段保留
   assert.equal(fx.events.length, 1);
   const event = fx.events[0];
