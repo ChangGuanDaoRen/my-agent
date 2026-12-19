@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { running } from './runtime.mjs';
+import { running, queued } from './runtime.mjs';
 import { catalogSkills, saveSkillCatalog, availableSkills } from '../kernel/prompt/skills.mjs';
 import { RETIRED_MCP_NAMES } from '../kernel/mcp/policy.mjs';
 import { legacyWorkspaceFields, setSessionExecutionContext, redactMemberExecutionContexts } from '../kernel/execution-context.mjs';
@@ -11,6 +11,7 @@ import { PERMISSION_LEVELS, normalizePermissionProfile, permissionLevelOf, permi
 import { elevationStatus } from './elevation.mjs';
 import { withHistoricalThinking } from './transcript-thinking.mjs';
 import { sessionFile as kernelHistoryFile } from '../kernel/session.mjs';
+import { FIXED_MODEL } from '../kernel/model.mjs';
 import { conversationFile } from '../kernel/conversation.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -115,7 +116,7 @@ export function mcpCatalog() {
   return readJson(MCP_FILE, {});
 }
 export function defaultModel() {
-  return MODELS.default ?? { provider: 'work-hub', model: 'deepseek-v4.1-flash' };
+  return MODELS.default ?? { provider: FIXED_MODEL.provider, model: FIXED_MODEL.model };
 }
 
 export function createMember({ name, permissionLevel, workspace, workspaces, persona, tagline, model }) {
@@ -657,7 +658,10 @@ export function exportSessionMarkdown(memberId, sessionId) {
 }
 
 export function memberStatus(member) {
-  return [...running].some((item) => item.startsWith(`${member.id}/`)) ? 'running' : 'idle';
+  const keys = [...running].filter((item) => item.startsWith(`${member.id}/`));
+  if (keys.some((key) => !queued.has(key))) return 'running';
+  if (keys.some((key) => queued.has(key))) return 'queued';
+  return 'idle';
 }
 
 /** 聊天页只需要身份、模型与会话清单；不要每轮都把 persona、skills 全文、收件箱一起拉过去。 */
@@ -669,7 +673,7 @@ export function memberShell(member) {
     sessions: safeMember.sessions.map((session) => ({
       ...sessionReadView(member.id, session),
       messageCount: countTranscript(member.id, session.id),
-      running: running.has(`${member.id}/${session.id}`),
+      running: running.has(`${member.id}/${session.id}`) && !queued.has(`${member.id}/${session.id}`), queued: queued.has(`${member.id}/${session.id}`),
     })),
   };
 }
@@ -695,7 +699,7 @@ export function invalidateCaches() {
 
 export function allSessions() {
   if (sessionsCache.list && Date.now() - sessionsCache.at < SESSIONS_CACHE_MS) {
-    return sessionsCache.list.map((item) => ({ ...item, running: running.has(`${item.memberId}/${item.id}`) }));
+    return sessionsCache.list.map((item) => ({ ...item, running: running.has(`${item.memberId}/${item.id}`) && !queued.has(`${item.memberId}/${item.id}`), queued: queued.has(`${item.memberId}/${item.id}`) }));
   }
   const out = [];
   if (!fs.existsSync(MEMBERS)) return out;
@@ -709,7 +713,7 @@ export function allSessions() {
         memberId: member.id,
         memberName: member.name,
         permissionLevel: permissionLevelOf(member),
-        running: running.has(`${member.id}/${session.id}`),
+        running: running.has(`${member.id}/${session.id}`) && !queued.has(`${member.id}/${session.id}`), queued: queued.has(`${member.id}/${session.id}`),
       });
     }
   }

@@ -23,20 +23,12 @@ let titleMode = 'ok';
 let titleDelayMs = 0;
 let titleRequests = 0;
 let mainRequests = 0;
+const titleBodies = [];
 
 function sse(res, text, usage = { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 }) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`);
   res.write(`data: ${JSON.stringify({ choices: [{ delta: {} }], usage })}\n\n`);
-  res.write('data: [DONE]\n\n');
-  res.end();
-}
-
-// 模拟思考型模型在未关闭思考时把 maxTokens 全烧在 reasoning_content：正文为空 → 标题 TITLE_EMPTY。
-function sseReasoningOnly(res) {
-  res.writeHead(200, { 'content-type': 'text/event-stream' });
-  res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '先推理一下……' } }] })}\n\n`);
-  res.write(`data: ${JSON.stringify({ choices: [{ delta: {} }], usage: { prompt_tokens: 100, completion_tokens: 64, total_tokens: 164 } })}\n\n`);
   res.write('data: [DONE]\n\n');
   res.end();
 }
@@ -65,15 +57,11 @@ before(async () => {
         titleRequests += 1;
         let parsed = null;
         try { parsed = JSON.parse(body); } catch { parsed = null; }
-        const thinkingDisabled = parsed?.thinking?.type === 'disabled';
+        titleBodies.push(parsed);
         setTimeout(() => {
           if (titleMode === 'fail') {
             res.writeHead(500, { 'content-type': 'application/json' });
             res.end('{"error":"boom"}');
-            return;
-          }
-          if (titleMode === 'reasoning-only' && !thinkingDisabled) {
-            sseReasoningOnly(res);
             return;
           }
           sse(res, titleReply);
@@ -92,6 +80,10 @@ before(async () => {
       tp: { baseURL: modelBase, apiKey: 'test-key', models: [{ id: 'tm', contextWindow: 32000, maxTokens: 1000 }] },
       // DeepSeek 类（baseURL/模型 id 命中 deepseek）：未设思考档位时默认会思考，标题请求必须显式关闭。
       'ds-p': { baseURL: modelBase, apiKey: 'test-key', models: [{ id: 'deepseek-test-x', contextWindow: 32000, maxTokens: 1000, reasoning: true }] },
+      'ai-gateway-hub': {
+        displayName: 'AI Gateway Hub', baseURL: modelBase, apiKey: 'test-key',
+        models: [{ id: 'workbuddy/deepseek-v4.1-flash', contextWindow: 128000, maxTokens: 1000, reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high', max: 'max' } }],
+      },
     },
   }), 'utf8');
   store = await import('../server/store.mjs');
@@ -236,7 +228,7 @@ test('maybeAutoTitle：成功写入 auto 标题、元数据、用量与模型；
   assert.equal(saved.titleStatus, 'generated');
   assert.equal(saved.titleLocked, false);
   assert.ok(saved.titleGeneratedAt);
-  assert.equal(saved.titleModel, 'tm');
+  assert.equal(saved.titleModel, 'workbuddy/deepseek-v4.1-flash');
   assert.equal(saved.titleUsage.total_tokens, 12);
   assert.ok(Number.isFinite(saved.titleDurationMs));
   // 再跑一次不会重复生成
@@ -319,26 +311,24 @@ test('maybeAutoTitle：问候不生成；手动锁定不覆盖；会话删除后
   }
 });
 
-test('resolveTitleLlm：DeepSeek 类未设思考档位也强制关闭思考，标题不因推理耗尽而 TITLE_EMPTY', async () => {
+test('resolveTitleLlm：固定 Gateway DeepSeek Flash + 最高思考档位（enabled / max）', async () => {
   const member = { id: 'm-ds', model: { provider: 'ds-p', model: 'deepseek-test-x' } };
   const cfg = titles.resolveTitleConfig({ catalog: { title: {} }, env: {} });
   const llm = titles.resolveTitleLlm(member, cfg);
-  assert.equal(llm.thinkingType, 'disabled', 'DeepSeek 类标题请求必须显式 thinking.type=disabled');
-  titleMode = 'reasoning-only';
+  assert.equal(llm.model, 'workbuddy/deepseek-v4.1-flash', '标题未配置时固定走 Gateway DeepSeek Flash');
+  assert.equal(llm.thinkingType, 'enabled', '固定模型最高思考：thinking.type=enabled');
+  assert.equal(llm.reasoningEffort, 'max', '固定模型最高思考：reasoning_effort=max');
+  assert.ok(llm.maxTokens >= 512, '默认输出预算要给推理留余量');
   titleReply = '收到指令确认';
   titleDelayMs = 0;
-  try {
-    // 不关闭思考时（模拟修复前 llm.thinkingType=undefined）正文为空。
-    const bad = await titles.generateTitleWithModel({ llm: { ...llm, thinkingType: undefined }, userText: '只回复两个字：收到', answer: '收到', maxChars: 24, timeoutMs: 5000 });
-    assert.equal(bad.ok, false);
-    assert.equal(bad.error, 'TITLE_EMPTY');
-    // 修复后的 llm 会发送 thinking:{type:'disabled'}，标题正常返回。
-    const good = await titles.generateTitleWithModel({ llm, userText: '只回复两个字：收到', answer: '收到', maxChars: 24, timeoutMs: 5000 });
-    assert.equal(good.ok, true, JSON.stringify(good));
-    assert.equal(good.title, '收到指令确认');
-  } finally {
-    titleMode = 'ok';
-  }
+  titleBodies.length = 0;
+  const good = await titles.generateTitleWithModel({ llm, userText: '只回复两个字：收到', answer: '收到', maxChars: 24, timeoutMs: 5000 });
+  assert.equal(good.ok, true, JSON.stringify(good));
+  assert.equal(good.title, '收到指令确认');
+  const body = titleBodies.at(-1);
+  assert.equal(body?.model, 'workbuddy/deepseek-v4.1-flash');
+  assert.deepEqual(body?.thinking, { type: 'enabled' });
+  assert.equal(body?.reasoning_effort, 'max');
 });
 
 test('P0-3 标题出口校验：空字符串/纯空白判失败，正常标题通过', () => {

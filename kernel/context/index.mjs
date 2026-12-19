@@ -7,6 +7,7 @@ export {
 export {
   compactBudget,
   buildContextBreakdown,
+  evaluateRequestBudget,
   COMPACT_FALLBACK_TRIGGER_TOKENS,
   COMPACT_FALLBACK_TRIGGER_BYTES,
   COMPACT_FALLBACK_KEEP_BYTES,

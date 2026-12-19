@@ -12,17 +12,7 @@ export const BUILTIN_READONLY = new Set([
   'memory_context', 'memory_search', 'memory_get', 'memory_recall',
 ]);
 
-// MCP 的只读动词按后缀认：list / inspect / status / stats / result / wait / validate_program。
-// 这是本地策略的保守启发式，不把任意新工具自动当只读；写与未知动词默认串行。
-export const PARALLEL_READONLY_SUFFIX = /__(list|inspect|status|stats|result|wait|validate_program)$/;
-
-export function isParallelReadOnly(name) {
-  if (typeof name !== 'string' || name === '') return false;
-  if (BUILTIN_READONLY.has(name)) return true;
-  if (!name.startsWith('mcp__')) return false;
-  return PARALLEL_READONLY_SUFFIX.test(name);
-}
-
+// 已知 MCP 只读工具按 server + tool 精确白名单判断（不再按名称前缀/后缀猜测）。
 // 规划模式只放行明确列出的只读/查询工具与 write_plan；未知工具、未登记工具一律拒绝。
 export const PLAN_ALLOWED_BUILTIN = new Set([
   'read', 'ls', 'glob', 'find', 'grep', 'search_sessions', 'handoff_read',
@@ -100,11 +90,22 @@ export const READ_ONLY_MCP = {
   browser: new Set(['doctor', 'tabs']),
 };
 
+// 并行安全必须与权限分离：只认精确的完全限定工具名白名单；未知工具、未知 MCP 默认串行。
+export const PARALLEL_READONLY_MCP = new Set(
+  Object.entries(READ_ONLY_MCP).flatMap(([server, tools]) => [...tools].map((tool) => `mcp__${server}__${tool}`)),
+);
+
+export function isParallelReadOnly(name) {
+  if (typeof name !== 'string' || name === '') return false;
+  if (BUILTIN_READONLY.has(name)) return true;
+  return PARALLEL_READONLY_MCP.has(name);
+}
+
+// 受控能力例外：browser.launch 按任务需要允许自主启动共享 Chrome；它不是只读工具，也不参与并行白名单。
+export const CONTROLLED_MCP_ALLOWED = new Set(['mcp__browser__launch']);
+
 // 受限制与可执行档不能调用内置写工具（写文件/执行命令）；用户与管理员档才放行。
 export const BUILTIN_WRITE_TOOLS = new Set(['write', 'edit']);
-
-const READ_ONLY_PREFIX = /^(get|list|search|read|status|stats|info|inspect|describe|doctor|tabs|sections|query|find)/i;
-const NON_READ_WORD = /eval|harvest|fetch|write|append|send|delete|update|create|run|exec/i;
 
 function planAllowedTools(server) {
   if (PLAN_ALLOWED_MCP[server]) return PLAN_ALLOWED_MCP[server];
@@ -112,12 +113,10 @@ function planAllowedTools(server) {
   return null;
 }
 
-/** 读类 MCP 工具判定：已知服务查白名单；未知服务按读动词启发式（不含写/执行动词）。 */
+/** 读类 MCP 工具判定（严格白名单）：只认已知 server + 精确短名；未知服务/未知工具一律拒绝。 */
 export function isReadOnlyMcpTool(server, shortName) {
-  const known = READ_ONLY_MCP[server];
-  if (known) return known.has(shortName);
-  if (isToolkitServer(server)) return false;
-  return READ_ONLY_PREFIX.test(shortName) && !NON_READ_WORD.test(shortName);
+  const known = Object.hasOwn(READ_ONLY_MCP, server) ? READ_ONLY_MCP[server] : null;
+  return Boolean(known && known.has(shortName));
 }
 
 export function isToolAllowedForMember(tool, member) {
@@ -135,5 +134,6 @@ export function isToolAllowedForMember(tool, member) {
   const server = name.slice(5, at);
   const shortName = name.slice(at + 2);
   if (isToolkitServer(server)) return policy.toolkit === true;
+  if (CONTROLLED_MCP_ALLOWED.has(name)) return true;
   return isReadOnlyMcpTool(server, shortName);
 }

@@ -125,7 +125,10 @@ test('MCP 路由：受限制只放读类，可执行另加注册工作区的 age
   const admin = { profile: { permissionLevel: 'admin' } };
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__doctor' }, restricted), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__tabs' }, restricted), true);
-  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, restricted), false, '受限制只放读类 MCP，不放启动浏览器');
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, restricted), true, '2026-12-19 受控例外：共享 Chrome launch 按任务需要允许');
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__fetch' }, restricted), false);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__harvest' }, restricted), false);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__eval' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, user), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__eval' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_search_code' }, restricted), true);

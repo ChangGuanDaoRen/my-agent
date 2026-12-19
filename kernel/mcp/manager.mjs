@@ -8,6 +8,7 @@ import { createHostTools } from '../tools/index.mjs';
 import { resolveSkillsRoot } from '../prompt/skills.mjs';
 import { sessionExecutionContext } from '../execution-context.mjs';
 import { workspaceKey, findWorkspace } from '../workshops.mjs';
+import { resultDigest } from '../tool-journal.mjs';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -15,6 +16,20 @@ const DEFAULT_ROOT = path.resolve(HERE, '..', '..');
 
 function wireToolName(server, tool) {
   return `mcp__${server}__${tool}`;
+}
+
+/** 稳定的工具 Schema 签名：多工作区共用定义前比较 inputSchema/outputSchema（键排序）。 */
+export function toolSchemaSignature(tool) {
+  const stable = (value) => {
+    if (Array.isArray(value)) return value.map(stable);
+    if (value && typeof value === 'object') {
+      const out = {};
+      for (const key of Object.keys(value).sort()) out[key] = stable(value[key]);
+      return out;
+    }
+    return value;
+  };
+  return JSON.stringify({ inputSchema: stable(tool?.inputSchema ?? {}), outputSchema: stable(tool?.outputSchema ?? null) });
 }
 
 /** 给多工作区收敛后的工具参数加上可选的 workspace 路由参数（不改远程 schema 的必填项与其他字段）。 */
@@ -81,6 +96,7 @@ export async function createRuntime({ member = {}, memberDir = '', emit, getSess
   // 多工作区执行引擎（spec.workspaceEntry）：多个后端进程共享同一套对外工具名，
   // 只在 Host 注册一次，调用时按 workspace 参数路由到对应工作区的进程。
   const workspaceGroups = new Map();
+  const plainSessions = [];
   const groupOfSpec = (spec) => (typeof spec.workspaceEntry === 'string' ? spec.workspaceEntry.trim() : '');
   const ensureGroup = (entry) => {
     if (!workspaceGroups.has(entry)) workspaceGroups.set(entry, { entry, entries: [] });
@@ -131,6 +147,7 @@ export async function createRuntime({ member = {}, memberDir = '', emit, getSess
       tools: (Array.isArray(list) ? list : []).map((tool) => ({
         name: String(tool?.name ?? ''),
         description: String(tool?.description ?? ''),
+        schemaHash: resultDigest(toolSchemaSignature(tool)),
       })),
     };
     mcpServers.push(record);
@@ -140,21 +157,25 @@ export async function createRuntime({ member = {}, memberDir = '', emit, getSess
       ensureGroup(entryName).entries.push({ spec, ok: true, session, tools: Array.isArray(list) ? list : [] });
       continue;
     }
+    const registeredNames = new Set();
     for (const tool of Array.isArray(list) ? list : []) {
       const wireName = wireToolName(spec.serverName, tool.name);
       const registered = registry.register({
         name: wireName,
         description: tool.description ?? '',
         parameters: tool.inputSchema ?? { type: 'object', properties: {} },
+        outputSchema: tool.outputSchema ?? null,
         execute: async (args, ctx = {}) => toolResultOf(await session.call(tool.name, args, ctx.signal), {
           serverName: spec.serverName,
           toolName: tool.name,
+          outputSchema: tool.outputSchema,
         }),
       });
       if (!registered) {
         emit?.({ type: 'status', phase: 'mcp_tool_conflict', server: spec.serverName, tool: wireName });
-      }
+      } else registeredNames.add(wireName);
     }
+    plainSessions.push({ session, spec, registeredNames });
   }
 
   // 多工作区分组：只注册一套工具（入口名），每次调用按 workspace 参数路由到对应工作区进程。
@@ -199,8 +220,15 @@ export async function createRuntime({ member = {}, memberDir = '', emit, getSess
             const reason = failed.get(workspaceKey(targetWorkspace));
             throw new Error(`WORKSPACE_UNAVAILABLE:${targetWorkspace}${reason ? `（${reason}）` : ''}`);
           }
+          const targetTool = (Array.isArray(chosen.tools) ? chosen.tools : []).find((item) => String(item?.name ?? '') === toolName);
+          if (!targetTool) {
+            throw new Error(`WORKSPACE_TOOL_SCHEMA_MISMATCH:${targetWorkspace}:${toolName}（目标工作区没有这个工具，拒绝用其他工作区的 Schema 调用）`);
+          }
+          if (toolSchemaSignature(targetTool) !== toolSchemaSignature(tool)) {
+            throw new Error(`WORKSPACE_TOOL_SCHEMA_MISMATCH:${targetWorkspace}:${toolName}（输入/输出 Schema 与主工作区不一致，拒绝调用）`);
+          }
           const result = await chosen.session.call(toolName, input, ctx.signal);
-          return toolResultOf(result, { serverName: chosen.spec.serverName, toolName });
+          return toolResultOf(result, { serverName: chosen.spec.serverName, toolName, outputSchema: targetTool.outputSchema });
         },
       });
       if (!registered) {
@@ -227,6 +255,54 @@ export async function createRuntime({ member = {}, memberDir = '', emit, getSess
     mcpServers,
     mcpInstructions,
     stats: { mcpMs, servers, conflicts: registry.conflicts() },
+    /** 回合边界刷新工具列表（通知只标脏，不直接改权限）；返回新增/变更/移除的工具名。 */
+    async refreshTools() {
+      const changes = { added: [], updated: [], removed: [], errors: [] };
+      for (const entry of plainSessions) {
+        if (!entry.session.toolsChanged?.()) continue;
+        try {
+          const tools = await entry.session.refreshTools();
+          const nextNames = new Set();
+          for (const tool of Array.isArray(tools) ? tools : []) {
+            const name = String(tool?.name ?? '');
+            if (!name) continue;
+            const wireName = wireToolName(entry.spec.serverName, name);
+            nextNames.add(wireName);
+            const toolDef = {
+              name: wireName,
+              description: tool.description ?? '',
+              parameters: tool.inputSchema ?? { type: 'object', properties: {} },
+              outputSchema: tool.outputSchema ?? null,
+              execute: async (args, ctx = {}) => toolResultOf(await entry.session.call(name, args, ctx.signal), {
+                serverName: entry.spec.serverName, toolName: name, outputSchema: tool.outputSchema,
+              }),
+            };
+            if (registry.has(wireName)) {
+              const prev = registry.get(wireName);
+              const changed = prev.description !== toolDef.description
+                || JSON.stringify(prev.parameters) !== JSON.stringify(toolDef.parameters);
+              registry.replace(wireName, { ...prev, ...toolDef });
+              if (changed) changes.updated.push(wireName);
+            } else {
+              registry.register(toolDef);
+              changes.added.push(wireName);
+            }
+          }
+          for (const prevName of [...entry.registeredNames]) {
+            if (!nextNames.has(prevName)) {
+              registry.remove(prevName);
+              entry.registeredNames.delete(prevName);
+              changes.removed.push(prevName);
+            }
+          }
+          for (const name of nextNames) entry.registeredNames.add(name);
+        } catch (error) {
+          changes.errors.push({ server: entry.spec.serverName, error: String(error?.message ?? error) });
+          emit?.({ type: 'status', phase: 'mcp_refresh_failed', server: entry.spec.serverName, error: String(error?.message ?? error).slice(0, 200) });
+        }
+      }
+      return changes;
+    },
     close() {
       for (const session of sessions) session.close();
     },

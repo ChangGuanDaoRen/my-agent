@@ -83,6 +83,7 @@ function renderFeed() {
     const stampNode = document.createElement('div');
     stampNode.className = 'when';
     if (session.running) stampNode.textContent = '运行中';
+    else if (session.queued) stampNode.textContent = '排队中';
     else if (session.unread) { stampNode.textContent = '未读'; stampNode.classList.add('unread'); }
     else stampNode.textContent = when2(session.updatedAt ?? session.createdAt);
     row.append(who, what, stampNode);

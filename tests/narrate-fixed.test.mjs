@@ -1,5 +1,5 @@
-// 旁白固定模型测试（2026-12-14）：不管委员自己用什么模型，旁白都发
-// work-hub/deepseek-v4.1-flash，并且 thinking:{type:'disabled'} 关思考。
+// 旁白固定模型测试：不管委员自己用什么模型，旁白都发
+// AI Gateway Hub 的 workbuddy/deepseek-v4.1-flash，并且最高思考（thinking enabled + reasoning_effort max）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,11 +10,11 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'my-agent-narrate-fixed-'));
 fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify({
   providers: {
     fake: { displayName: '假服务', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test-only', models: [{ id: 'fake-1' }] },
-    'work-hub': {
-      displayName: 'work-hub',
-      baseURL: 'http://127.0.0.1:8788/v1',
+    'ai-gateway-hub': {
+      displayName: 'AI Gateway Hub',
+      baseURL: 'http://127.0.0.1:18787/v1',
       apiKey: 'test-only',
-      models: [{ id: 'deepseek-v4.1-flash', reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high' } }],
+      models: [{ id: 'workbuddy/deepseek-v4.1-flash', reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high', max: 'max' } }],
     },
   },
 }));
@@ -48,7 +48,7 @@ const waitFor = async (fn, ms = 2000) => {
   }
 };
 
-test('旁白固定 deepseek-v4.1-flash 且关思考（不受委员模型影响）', async () => {
+test('旁白固定 Gateway DeepSeek Flash + 最高思考档位（不受委员模型影响）', async () => {
   const seen = [];
   globalThis.fetch = async (url, init) => {
     seen.push(JSON.parse(init.body));
@@ -68,9 +68,9 @@ test('旁白固定 deepseek-v4.1-flash 且关思考（不受委员模型影响�
 
   assert.equal(await waitFor(() => got.length >= 1), true, '旁白没上屏');
   assert.equal(seen.length, 1);
-  assert.equal(seen[0].model, 'deepseek-v4.1-flash');
-  assert.deepEqual(seen[0].thinking, { type: 'disabled' });
-  assert.equal(seen[0].reasoning_effort, undefined);
+  assert.equal(seen[0].model, 'workbuddy/deepseek-v4.1-flash');
+  assert.deepEqual(seen[0].thinking, { type: 'enabled' });
+  assert.equal(seen[0].reasoning_effort, 'max');
   takeNarration(MEMBER, SESSION);
   narrator.close();
 });

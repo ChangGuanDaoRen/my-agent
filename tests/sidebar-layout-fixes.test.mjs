@@ -17,7 +17,7 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 test('空会话不进侧栏列表（当前会话 / 运行中除外）', () => {
   const member = read('public/assets/member.js');
   assert.match(member, /const isEmptySession = \(session\) => \(session\.messageCount \?\? session\.transcript\?\.length \?\? 0\) === 0/);
-  assert.match(member, /\.filter\(\(session\) => !isEmptySession\(session\) \|\| session\.id === currentSession\?\.id \|\| session\.running\)/);
+  assert.match(member, /\.filter\(\(session\) => !isEmptySession\(session\) \|\| session\.id === currentSession\?\.id \|\| session\.running \|\| session\.queued\)/);
   // 过滤后的列表为空时仍要有提示（不能拿 member.sessions.length 判断）。
   assert.match(member, /if \(!ordered\.length\) list\.append\(el\('div', 'empty-note'/);
   assert.doesNotMatch(member, /if \(!member\.sessions\.length\) list\.append\(el\('div', 'empty-note'/);

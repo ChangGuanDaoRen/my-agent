@@ -3,7 +3,7 @@
 // 服务名与目录的映射一旦错位，工序就会跑到别的工作区里。
 import { workshopTargets, workshopServers, workspaceKey } from './workshops.mjs';
 import { executionWorkspaces, executionEnv } from './execution-context.mjs';
-import { loadModel } from './model.mjs';
+import { loadModel, TOOLKIT_MODEL } from './model.mjs';
 import { RETIRED_MCP_NAMES } from './mcp/policy.mjs';
 import { permissionLevelOf } from './permissions.mjs';
 import { secretDirs } from './path-policy.mjs';
@@ -38,13 +38,13 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
   const workshopMap = workshopServerName
     ? workshopServers(workshopServerName, targets, takenNames)
     : [];
-  // 车间里的模型默认跟当前委员同一个：把解析好的 provider/model/key 与思考档位传给 my-workshop。
-  // 面板手动跑自己的实例时不经过这里，仍用 my-workshop 自己的配置。
+  // 2026-12-19：车间模型固定为 AI Gateway Hub 的 DeepSeek Flash + 最高思考档位（max），
+  // 不跟当前委员选的模型/反代内核/提供方走。面板手动跑自己的实例时不经过这里，仍用 agent-toolkit 自己的配置。
   const workshopLlmEnv = (() => {
     try {
-      const llm = loadModel(member);
+      const llm = loadModel({ ...member, model: { ...TOOLKIT_MODEL } });
       const spec = {
-        level: member.model?.thinkingLevel ?? '',
+        level: TOOLKIT_MODEL.thinkingLevel ?? '',
         // DeepSeek 这类用 thinkingType 表达；llama 的 chat_template_kwargs 在 llm.thinking 里
         thinking: llm.thinking ?? (llm.thinkingType ? { type: llm.thinkingType } : null),
         reasoning_effort: llm.reasoningEffort ?? null,

@@ -76,6 +76,7 @@ function envSection({
   lines.push(
     `- 已接的 MCP：${mounted.length ? mounted.join('、') : '（无）'}`,
     '- 基础文件工具 read/write/edit/ls/grep/glob/find、会话检索、remember、交接、规划、Goal/Plan、Skill 加载由 Host 直接提供，不依赖 MCP。',
+    '- 共享 Chrome 受控例外：任务确实需要时允许 browser.launch 启动规定的共享 Chrome（同一 Profile/CDP 9235）；其他 browser 页面执行/抓取/写操作仍按档位与本地严格白名单限制，不能换浏览器或清登录态。',
     '- 机器事实（路径、端口、版本、进程）按任务需要查 machine 服务，不要猜；没查到时说不确定，不要把整份机器事实库塞进上下文。',
   );
   return lines.join(NL);
@@ -171,7 +172,7 @@ function memorySection({ mounted = [] }) {
   if (!mounted.includes('memory')) return '';
   return [
     '## 长期记忆（memory MCP）',
-    'mcp__memory__ 是长期记忆库：每轮记忆背景会自动检索并注入；要查全文用 memory_get，要换关键词再 memory_search。',
+    'mcp__memory__ 是长期记忆库：与任务相关的记忆背景会按需检索并注入；要查全文用 memory_get，要换关键词再 memory_search。',
     '只有确定以后还会用到的规则、踩坑、口径才写 memory_add（五件套：标题、正文、类型、来源、为什么记）；旧结论被实测推翻时先 memory_add 新条目，再 memory_supersede 旧的（归档，不物理删）。',
     '不写：读数、临时状态、一次性中间产物、未验证推测；不写凭据。',
   ].join(NL);

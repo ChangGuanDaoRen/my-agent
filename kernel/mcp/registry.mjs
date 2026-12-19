@@ -15,6 +15,8 @@ export function createToolRegistry() {
     },
     has(name) { return byName.has(name); },
     get(name) { return byName.get(name) ?? null; },
+    remove(name) { return byName.delete(name); },
+    replace(name, tool) { if (!byName.has(name)) return false; byName.set(name, tool); return true; },
     list() { return [...byName.values()]; },
     conflicts() { return conflicts.slice(); },
   };

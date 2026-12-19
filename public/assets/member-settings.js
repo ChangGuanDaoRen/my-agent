@@ -300,7 +300,7 @@ function viewMcp(box) {
 function viewDispatch(box) {
   box.append(el('h2', '', '权限档位'));
   const LEVEL_LABELS = {
-    restricted: ['受限制', '读全盘（秘密目录除外）＋读类 MCP 工具；其余工具（写文件、执行命令、agent-toolkit）均不可用'],
+    restricted: ['受限制', '读全盘（秘密目录除外）＋严格白名单读类 MCP 工具；browser.launch 为受控例外（共享 Chrome）；其余工具（写文件、执行命令、agent-toolkit）均不可用'],
     executable: ['可执行', '在受限制基础上：已接 agent-toolkit 且注册了工作区时，可在注册工作区使用 agent-toolkit 全部工具'],
     user: ['用户', '以当前 Windows 用户身份运行，是用户的化身；内置写、process_run 与全部已接 MCP 可用（秘密目录除外）'],
     admin: ['管理员', '同用户档，以管理员权限的提升进程长期运行（UAC 确认一次）；不提升主 Host'],
@@ -394,7 +394,7 @@ function viewInfo(box) {
     ['进程目录', member.cwd ?? '—'],
     ['工作区', (member.workspaces ?? []).join('、') || '—'],
     ['写权限', member.permissionLevel === 'restricted'
-      ? '只读（全盘，秘密目录除外）＋读类 MCP；不能写文件'
+      ? '只读（全盘，秘密目录除外）＋读类 MCP；browser.launch 受控例外；不能写文件'
       : member.permissionLevel === 'executable'
         ? '无内置写；注册工作区内的写入与执行只走 agent-toolkit'
         : '除秘密目录外全盘可写（仍受 Windows ACL 限制）'],

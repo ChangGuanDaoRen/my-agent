@@ -17,14 +17,14 @@
 // 失败保留规则标题，只记 failed；手动改名（PATCH title）直接锁定。
 import path from 'node:path';
 import { streamChat } from '../kernel/llm.mjs';
-import { loadModel, readJson, ROOT } from '../kernel/model.mjs';
+import { loadModel, readJson, ROOT, AUX_MODEL } from '../kernel/model.mjs';
 import { loadMember, saveMember, suggestTitle, isPlaceholderSessionTitle } from './store.mjs';
 
 export const TITLE_SOURCES = ['default', 'rule', 'auto', 'manual', 'legacy'];
 export const TITLE_STATUSES = ['none', 'pending', 'generated', 'failed', 'skipped', 'locked'];
 export const DEFAULT_MAX_CHARS = 24;
 export const DEFAULT_MAX_ATTEMPTS = 2;
-export const DEFAULT_MAX_OUTPUT_TOKENS = 64;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 512;
 export const DEFAULT_TIMEOUT_MS = 20000;
 const DEFAULT_TITLE = '新会话';
 
@@ -96,7 +96,8 @@ export function normalizeGeneratedTitle(raw, { maxChars = DEFAULT_MAX_CHARS } = 
 }
 
 /** 标题配置：models.json 的 title 区（provider/model/maxChars/maxAttempts/maxOutputTokens/timeoutMs/enabled），
- *  也接受 roles.title；MY_AGENT_AUTO_TITLE=off 可整体关闭。没配置时用委员当前模型 + 低 maxTokens。 */
+ *  也接受 roles.title；MY_AGENT_AUTO_TITLE=off 可整体关闭。
+ *  未配置 provider/model 时固定用 AI Gateway Hub 的 DeepSeek Flash + 最高思考档位（max），不跟委员当前模型走。 */
 export function resolveTitleConfig({ catalog = null, env = process.env } = {}) {
   const models = catalog ?? readJson(path.join(ROOT, 'models.json'), { providers: {} });
   const raw = models?.title && typeof models.title === 'object' ? models.title : {};
@@ -111,16 +112,18 @@ export function resolveTitleConfig({ catalog = null, env = process.env } = {}) {
     if (/^(0|off|false|no)$/i.test(String(envValue))) enabled = false;
     else if (/^(1|on|true|yes)$/i.test(String(envValue))) enabled = true;
   }
-  const provider = typeof raw.provider === 'string' && raw.provider !== ''
+  const configuredProvider = typeof raw.provider === 'string' && raw.provider !== ''
     ? raw.provider
     : (typeof role?.provider === 'string' ? role.provider : '');
-  const model = typeof raw.model === 'string' && raw.model !== ''
+  const configuredModel = typeof raw.model === 'string' && raw.model !== ''
     ? raw.model
     : (typeof role?.model === 'string' ? role.model : '');
+  const provider = configuredProvider && configuredModel ? configuredProvider : AUX_MODEL.provider;
+  const model = configuredProvider && configuredModel ? configuredModel : AUX_MODEL.model;
   return {
     enabled,
-    provider: provider && model ? provider : '',
-    model: provider && model ? model : '',
+    provider,
+    model,
     maxChars: num(raw.maxChars, DEFAULT_MAX_CHARS, 4),
     maxAttempts: num(raw.maxAttempts, DEFAULT_MAX_ATTEMPTS, 1),
     maxOutputTokens: num(raw.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 8),
@@ -128,12 +131,12 @@ export function resolveTitleConfig({ catalog = null, env = process.env } = {}) {
   };
 }
 
-/** 给标题请求准备 llm：配置指定了 provider/model 就用它，否则用委员当前模型；
- *  统一压到低输出、temperature 0，思考型 provider 关思考（只生成一行标题，不烧推理 token）。 */
+/** 给标题请求准备 llm：配置指定了 provider/model 就用它，否则固定 Gateway DeepSeek Flash；
+ *  统一 temperature 0 + 最高思考档位（max；输出预算默认 512 token，给推理留余量）。 */
 export function resolveTitleLlm(member, config = {}) {
-  const target = config.provider && config.model
-    ? { ...member, model: { provider: config.provider, model: config.model } }
-    : member;
+  const provider = config.provider || AUX_MODEL.provider;
+  const model = config.model || AUX_MODEL.model;
+  const target = { ...(member ?? {}), model: { provider, model, thinkingLevel: 'max' } };
   const llm = loadModel(target);
   return {
     baseUrl: llm.baseUrl,
@@ -142,10 +145,9 @@ export function resolveTitleLlm(member, config = {}) {
     maxTokens: config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
     temperature: 0,
     timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-    // 只有 DeepSeek 类 provider 才有 thinkingType：强制 disabled，避免思考模型把预算烧在推理上。
-    // 未设思考档位时 loadModel 的 thinkingType 是 undefined；这里按 thinkingMode 识别 DeepSeek 类
-    // 并显式发送 thinking:{type:'disabled'}，否则模型默认思考会把 maxTokens=64 全用在推理上、正文为空（TITLE_EMPTY）。
-    thinkingType: llm.thinkingType === 'enabled' || llm.thinkingMode === 'deepseek' ? 'disabled' : llm.thinkingType,
+    thinkingType: llm.thinkingType,
+    reasoningEffort: llm.reasoningEffort,
+    thinking: llm.thinking,
   };
 }
 
@@ -197,6 +199,8 @@ export async function generateTitleWithModel({ llm, userText, answer = '', attac
       maxTokens: llm.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
       timeoutMs: llm.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       thinkingType: llm.thinkingType,
+      reasoningEffort: llm.reasoningEffort,
+      thinking: llm.thinking,
       signal: controller.signal,
     })) {
       if (chunk.type === 'text') text += chunk.text;

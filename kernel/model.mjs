@@ -23,6 +23,14 @@ function readJson(file, fallback = null) {
  *  角色只是「建议 + 默认」，不自动路由：不可用时给候选，不静默换成能力不兼容的模型。 */
 export const MODEL_ROLES = ['general', 'reasoning', 'coding', 'vision', 'long_context', 'extraction', 'judge'];
 
+// 2026-12-19 委员长令：
+//   · 统一只走 AI Gateway Hub 一个提供方；
+//   · 会话选择模型之外的所有固定用途（旁白 / 自动标题 / 上下文摘要 / agent-toolkit）
+//     一律 DeepSeek Flash + 最高思考档位（thinkingLevel=max），不跟会话模型/反代内核/provider 切换走。
+export const FIXED_MODEL = Object.freeze({ provider: 'ai-gateway-hub', model: 'workbuddy/deepseek-v4.1-flash' });
+export const AUX_MODEL = Object.freeze({ ...FIXED_MODEL, thinkingLevel: 'max' });
+export const TOOLKIT_MODEL = Object.freeze({ ...FIXED_MODEL, thinkingLevel: 'max' });
+
 // 角色对模型能力的硬要求：vision 必须能吃图；其余暂不强制（写在这里，将来加就有地方加）。
 const ROLE_REQUIREMENTS = {
   vision: (model) => Array.isArray(model?.input) && model.input.includes('image'),
@@ -201,6 +209,11 @@ function resolveThinking({ provider, providerName, model, level, levelMap }) {
     reasoningEffort: typeof effort === 'string' && effort !== '' ? effort : undefined,
     reasoningContent,
   };
+}
+
+/** 读取固定用途模型（默认固定提供方/模型；调用方按需覆盖 spec）。 */
+export function loadFixedModel(spec = FIXED_MODEL) {
+  return loadModel({ model: { ...spec } });
 }
 
 export { ROOT, readJson };

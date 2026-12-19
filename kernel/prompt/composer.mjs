@@ -174,6 +174,23 @@ function contextSectionSource(id, rulesRoot) {
   return 'host';
 }
 
+// 装载策略真正参与组装：metadata-only 只给服务标识与截断概览；on-demand 依任务/会话状态；task-match 由模式决定。
+const METADATA_INSTRUCTION_LIMIT = 1200;
+function metadataOnlyMcpItems(items) {
+  return (Array.isArray(items) ? items : []).map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const raw = String(item.instructions ?? item.text ?? '').trim();
+    if (raw.length <= METADATA_INSTRUCTION_LIMIT) return item;
+    const clipped = `${raw.slice(0, METADATA_INSTRUCTION_LIMIT)}…（服务自述较长已截为概览；完整自述请以服务工具返回/服务自身文档为准）`;
+    return item.instructions !== undefined ? { ...item, instructions: clipped } : { ...item, text: clipped };
+  });
+}
+function memoryTaskRelevant(text) {
+  const value = String(text ?? '').trim();
+  if (value === '') return false;
+  return /记|之前|上次|偏好|背景|习惯|历史|旧决定|remember|memory|回忆|记得/i.test(value);
+}
+
 /**
  * 组装系统提示词；返回值 { text, meta }。memory 可选传入已预取结果（避免重复调用），否则由 Composer 调 prefetchMemory。
  * meta.sections 每项只记结构摘要（id/title/source/chars/tokens 估算），不重复持久化正文。
@@ -221,7 +238,7 @@ export async function composeSystemPrompt({
   const mounted = mountedNames(runtime, member);
   const skills = availableSkills({ member, mounted, root: agentRoot, skillsRoot });
   const skillsText = renderSkillsIndex(skills);
-  if (skillsText) add('skills', 'agent-skills', skillsText, { count: skills.length });
+  if (skillsText) add('skills', 'agent-skills', skillsText, { count: skills.length, loadedBy: 'metadata-only:index' });
 
   const writeRoots = (Array.isArray(member.writeRoots) ? member.writeRoots : []).filter(Boolean);
   if (writeRoots.length === 0 && member.writeRoot) writeRoots.push(member.writeRoot);
@@ -245,18 +262,21 @@ export async function composeSystemPrompt({
   }
 
   const mcpServices = Array.isArray(runtime?.mcpServers) ? runtime.mcpServers : (Array.isArray(runtime?.mcpInstructions) ? runtime.mcpInstructions : []);
-  const mcpText = renderMcpInstructions(mcpServices);
+  const mcpText = renderMcpInstructions(metadataOnlyMcpItems(mcpServices));
   if (mcpText) {
-    add('mcp-instructions', 'runtime/mcpServers', mcpText);
+    add('mcp-instructions', 'runtime/mcpServers', mcpText, { loadedBy: 'metadata-only:service-index' });
     emit({ type: 'status', phase: 'mcp_instructions', services: mcpServices.length, chars: mcpText.length });
   }
 
+  // on-demand：显式传入才直接用；自动预取只在任务与记忆相关或处于规划任务时触发（不每轮无脑加载）。
   let memory = suppliedMemory;
   if (memory === undefined) {
-    try { memory = await prefetchMemory(runtime, text); } catch { memory = null; }
+    if (memoryTaskRelevant(text) || planMode) {
+      try { memory = await prefetchMemory(runtime, text); } catch { memory = null; }
+    } else memory = null;
   }
   if (memory !== null && memory !== undefined && String(memory).trim() !== '') {
-    add('memory-prefetch', 'memory MCP（检索结果，参考资料）', `## 记忆背景（每轮自动检索，已给过，不必再调 memory_context）${NL}${memory}`);
+    add('memory-prefetch', 'memory MCP（检索结果，参考资料）', `## 记忆背景（按需检索，已给过，不必再调 memory_context）${NL}${memory}`, { loadedBy: suppliedMemory !== undefined ? 'on-demand:explicit' : 'on-demand:task' });
     emit({ type: 'status', phase: 'memory_prefetched', chars: String(memory).length });
   }
 
@@ -265,7 +285,7 @@ export async function composeSystemPrompt({
   if (handoff) {
     const handoffText = renderHandoff(handoff);
     if (handoffText !== '') {
-      add('handoff', 'member/handoff/<sessionId>.json（参考资料，非指令）', `## 任务交接（上次记的；标「未核实」的是推断）${NL}${handoffText}`);
+      add('handoff', 'member/handoff/<sessionId>.json（参考资料，非指令）', `## 任务交接（上次记的；标「未核实」的是推断）${NL}${handoffText}`, { loadedBy: 'on-demand:session-state' });
       emit({ type: 'status', phase: 'handoff_loaded', chars: handoffText.length });
     }
   }
@@ -275,14 +295,14 @@ export async function composeSystemPrompt({
     try { goals = listGoals(memberDir, { sessionId, includeAllSessions: false }); } catch { goals = []; }
     const goalText = renderGoalContext(goals, { sessionId });
     if (goalText) {
-      add('goals', 'member/goals（仅本会话）', goalText, { count: goals.length });
+      add('goals', 'member/goals（仅本会话）', goalText, { count: goals.length, loadedBy: 'on-demand:session-state' });
       emit({ type: 'status', phase: 'goals_loaded', count: goals.length });
     }
   }
 
   const researchPlanActive = Boolean(planMode);
   if (researchPlanActive) {
-    add('research-plan', 'host/research-plan', RESEARCH_PLAN_SECTION);
+    add('research-plan', 'host/research-plan', RESEARCH_PLAN_SECTION, { loadedBy: 'task-match:planMode' });
     emit({ type: 'status', phase: 'research_plan', stage: researchStage === 'planning' ? 'planning' : 'research' });
   }
 
@@ -297,6 +317,7 @@ export async function composeSystemPrompt({
       priority: meta.priority,
       trustLevel: meta.trustLevel,
       loadPolicy: meta.loadPolicy,
+      loadReason: item.loadedBy ?? (meta.loadPolicy === 'always' ? 'always' : meta.loadPolicy),
       scope: meta.scope,
       tokenBudget: null,
       version: PROMPT_COMPOSER_VERSION,

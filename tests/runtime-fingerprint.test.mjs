@@ -113,7 +113,47 @@ test('真实 kernel 目录：改子目录源码后指纹变化（防止回归到
   } finally {
     fs.writeFileSync(target, original, 'utf8');
   }
-  // 指纹按「大小 + mtime」算，不按内容哈希：恢复原文后 mtime 仍然是新的，
-  // 所以指纹不会回到原值——这是设计如此（宁可多重建一次），不能断言它相等。
   assert.equal(fs.readFileSync(target, 'utf8'), original, '探针必须把源码恢复原样');
+});
+
+
+test('同长度内容修改且 mtime 被恢复原值：内容哈希仍能识别指纹变化', () => {
+  const dir = scratchWithFiles();
+  try {
+    const file = path.join(dir, 'a.mjs');
+    const before = runtimeFingerprint(dir);
+    const stat = fs.statSync(file);
+    fs.writeFileSync(file, 'export const a = 2;\n', 'utf8'); // 与原文同长度
+    fs.utimesSync(file, stat.atime, stat.mtime); // 模拟 mtime 精度/缓存导致相同
+    const after = runtimeFingerprint(dir);
+    assert.notEqual(after, before, '同长度 + 相同 mtime 修改也必须改变指纹');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('新增/删除/重命名 .mjs 与空目录/读失败：稳定区分；备份与非 mjs 忽略', () => {
+  const dir = scratchWithFiles();
+  try {
+    const base = runtimeFingerprint(dir);
+    fs.mkdirSync(path.join(dir, 'nested', 'deep'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'nested', 'deep', 'x.mjs'), 'export const x = 1;\n', 'utf8');
+    const added = runtimeFingerprint(dir);
+    assert.notEqual(added, base);
+    fs.renameSync(path.join(dir, 'nested', 'deep', 'x.mjs'), path.join(dir, 'nested', 'deep', 'y.mjs'));
+    const renamed = runtimeFingerprint(dir);
+    assert.notEqual(renamed, added, '相对路径参与指纹');
+    fs.rmSync(path.join(dir, 'nested'), { recursive: true, force: true });
+    assert.equal(runtimeFingerprint(dir), base, '删除新增文件后恢复原指纹');
+    fs.writeFileSync(path.join(dir, 'ignored.mjs.bak-2026-12-19'), 'backup', 'utf8');
+    fs.writeFileSync(path.join(dir, 'readme.txt'), 'txt', 'utf8');
+    assert.equal(runtimeFingerprint(dir), base, '备份与非 .mjs 不参与');
+    assert.equal(runtimeFingerprint(path.join(dir, 'does-not-exist')), '', '读取失败返回空串，不返回伪指纹');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('真实 kernel 内容指纹生成成本可接受（避免明显请求路径退化）', () => {
+  const started = performance.now();
+  const fp = runtimeFingerprint();
+  const ms = performance.now() - started;
+  assert.match(fp, /^[0-9a-f]{16}$/);
+  assert.ok(ms < 3000, `指纹计算耗时 ${ms.toFixed(1)}ms 应低于 3s（实测 kernel 文件数很少）`);
 });

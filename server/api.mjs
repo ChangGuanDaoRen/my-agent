@@ -11,7 +11,7 @@ import {
   searchSessions, exportSessionMarkdown, memberSummary, sessionReadView,
 } from './store.mjs';
 
-import { runTurn, streamTurn, stopSession, isRunning, normalizeSubmissionId, resetMemberHost } from './runner.mjs';
+import { runTurn, streamTurn, stopSession, isRunning, isQueued, normalizeSubmissionId, resetMemberHost } from './runner.mjs';
 import { switchMemberPermission, startElevatedWorker, elevationStatus } from './elevation.mjs';
 import { appendQueue, readQueue, removeQueueItem, queueFileOf } from '../kernel/queue.mjs';
 import { collectStats } from './stats.mjs';
@@ -29,7 +29,7 @@ import { replayTurnEvents } from './turn-events.mjs';
 import { regenerateTitle, validateTitleText } from './session-title.mjs';
 import { safeFetchText, isPolicyError, isLoopbackBaseUrl } from './net-policy.mjs';
 import { appendEvent, loadEvents } from '../kernel/session.mjs';
-import { loadModel } from '../kernel/model.mjs';
+import { loadModel, AUX_MODEL } from '../kernel/model.mjs';
 import {
   ContextError, inspectContext, previewCompact, compactNow, restoreBlock, undoLast,
   pinMessage, unpinMessage, searchContext, blockSourceMessages, loadCanonicalMessages,
@@ -560,8 +560,23 @@ export async function handleApi(req, res, url) {
 
       if (req.method === 'POST' && parts[2] === 'refresh' && parts.length === 3) {
         try {
-          const updated = await refreshModelCapabilities();
-          sendJson(res, 200, { ok: true, providers: Object.keys(updated).length });
+          const body = await readBody(req).catch(() => ({}));
+          const names = [];
+          if (typeof body?.provider === 'string' && body.provider.trim()) names.push(body.provider.trim());
+          if (Array.isArray(body?.providers)) {
+            for (const name of body.providers) {
+              if (typeof name === 'string' && name.trim() && !names.includes(name.trim())) names.push(name.trim());
+            }
+          }
+          const result = await refreshModelCapabilities({ providerNames: names.length ? names : null });
+          const failed = Object.entries(result.status).filter(([, st]) => !st.ok);
+          sendJson(res, 200, {
+            ok: true,
+            providers: Object.keys(result.capabilities).length,
+            status: result.status,
+            models: modelCatalog(),
+            ...(failed.length && names.length ? { error: failed.map(([name, st]) => `${name}: ${st.error || '刷新失败'}`).join('；') } : {}),
+          });
         } catch (error) {
           sendJson(res, 400, { ok: false, error: String(error?.message ?? error) });
         }
@@ -1253,12 +1268,20 @@ export async function handleApi(req, res, url) {
             return true;
           }
           let llm;
-          try { llm = loadModel(member); } catch (error) { sendJson(res, 400, { error: `压缩需要当前模型配置：${error?.message ?? error}`, code: 'MODEL_UNAVAILABLE' }); return true; }
+          let summaryLlm;
+          try {
+            llm = loadModel(member);
+            // 压缩摘要固定 Gateway DeepSeek Flash + 最高思考档位（max），不跟会话选择模型/反代内核/提供方走。
+            summaryLlm = loadModel({ model: { ...AUX_MODEL } });
+          } catch (error) {
+            sendJson(res, 400, { error: `压缩需要固定摘要模型配置（Gateway DeepSeek Flash）：${error?.message ?? error}`, code: 'MODEL_UNAVAILABLE' });
+            return true;
+          }
           const previewOnly = body.previewOnly === true;
           const hasRange = Boolean((body.fromId && body.toId));
           try {
             const result = await compactNow({
-              memberDir: dir, sessionId: session.id, llm,
+              memberDir: dir, sessionId: session.id, llm, summaryLlm,
               options: {
                 fromId: hasRange ? String(body.fromId) : undefined,
                 toId: hasRange ? String(body.toId) : undefined,
@@ -1339,7 +1362,7 @@ export async function handleApi(req, res, url) {
         const view = session ? sessionReadView(member.id, session) : null;
         // running 以服务端实时状态为准：前端刷新后靠它决定「是否接上被动实时/给停止入口」。
         const sessionView = view
-          ? { ...(view.executionContext ? { ...view, executionContext: redactExecutionContext(view.executionContext) } : view), running: isRunning(member.id, parts[4]) }
+          ? { ...(view.executionContext ? { ...view, executionContext: redactExecutionContext(view.executionContext) } : view), running: isRunning(member.id, parts[4]), queued: isQueued(member.id, parts[4]) }
           : view;
         sendJson(res, 200, {
           transcript: readTranscript(member.id, parts[4]),
@@ -1618,7 +1641,7 @@ export async function handleApi(req, res, url) {
         const session = member.sessions.find((item) => item.id === parts[4]);
         if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
         const items = await readQueue(queueFileOf(memberDir(member.id), session.id));
-        sendJson(res, 200, { items, running: isRunning(member.id, session.id) });
+        sendJson(res, 200, { items, running: isRunning(member.id, session.id), queued: isQueued(member.id, session.id) });
         return true;
       }
 

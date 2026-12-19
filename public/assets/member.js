@@ -50,6 +50,8 @@ function syncResearchStageFromSession() {
   researchStage = phase;
 }
 let composerKey = '';
+let modelMenuOpen = null;
+let modelMenuSeq = 0;
 // 运行中队列：steer（下一轮请求前注入）与 followup（这一轮结束后执行）
 let queueItems = [];
 let queueSignature = '';
@@ -514,6 +516,7 @@ function iconStop() {
 
 async function load({ transcript = true, state: refreshState = true, toBottom = false } = {}) {
   closeCommandMenu();
+  closeModelMenu();
   const [stateData, memberData] = await Promise.all([
     refreshState || !state ? api('/api/models') : Promise.resolve(null),
     api(`/api/members/${memberId}?shell=1`),
@@ -577,9 +580,9 @@ function renderSide() {
   // 连点「＋ 新会话」或用接口建出来的空会话会把真会话挤到下面（12-19 实测堆了 11 个同名空会话）。
   const isEmptySession = (session) => (session.messageCount ?? session.transcript?.length ?? 0) === 0;
   const ordered = [...member.sessions]
-    .filter((session) => !isEmptySession(session) || session.id === currentSession?.id || session.running)
+    .filter((session) => !isEmptySession(session) || session.id === currentSession?.id || session.running || session.queued)
     .sort((a, b) => ((a.archived ? 1 : 0) - (b.archived ? 1 : 0))
-      || (b.running ? 1 : 0) - (a.running ? 1 : 0)
+      || ((b.running ? 2 : 0) + (b.queued ? 1 : 0)) - ((a.running ? 2 : 0) + (a.queued ? 1 : 0))
       || String(b.updatedAt ?? b.createdAt).localeCompare(String(a.updatedAt ?? a.createdAt)));
   if (!ordered.length) list.append(el('div', 'empty-note', '还没有会话；发第一条消息会自动建一个'));
   for (const session of ordered) {
@@ -589,6 +592,11 @@ function renderSide() {
     if (session.archived) {
       const badge = el('span', 'arch-badge', '已归档');
       badge.title = '已归档：可在会话菜单里取消归档';
+      row.append(badge);
+    }
+    if (session.queued) {
+      const badge = el('span', 'arch-badge queue-badge', '排队中');
+      badge.title = '已接收，正在等同一委员的前一轮结束；尚未开始执行';
       row.append(badge);
     }
     // 一个会话最多一个点：正在跑就显示空心环（这时候「未读」没意义），否则才提示未读实心点。
@@ -2425,10 +2433,12 @@ function paintJournal(journal) {
 /* ---------------- 输入区 ---------------- */
 
 function composerSignature() {
+  const info = state?.models?.providers?.[member.model.provider]?.modelInfo?.[member.model.model];
   return JSON.stringify({
     provider: member.model.provider,
     model: member.model.model,
     thinking: member.model.thinkingLevel ?? '',
+    thinkingMap: info?.thinkingLevelMap ?? null,
     catalog: Object.entries(state?.models?.providers ?? {})
       .map(([key, item]) => `${key}:${(item.models ?? []).join('|')}`).join(','),
   });
@@ -2438,6 +2448,7 @@ function renderComposer() {
   composerKey = composerSignature();
   const left = $('cbarLeft');
   const right = $('cbarRight');
+  closeModelMenu();
   left.innerHTML = '';
   right.innerHTML = '';
 
@@ -2491,7 +2502,7 @@ function renderComposer() {
 
 // 权限切换入口：发送框「上下文」左侧，就地切四档（受限制 / 可执行 / 用户 / 管理员）。
 const PERMISSION_OPTIONS = [
-  ['restricted', '受限制', '读全盘＋读类 MCP；其余工具都不能用'],
+  ['restricted', '受限制', '读全盘＋读类 MCP；browser.launch 受控例外（共享 Chrome）；其余工具不能用'],
   ['executable', '可执行', '受限制＋已接 agent-toolkit 且注册工作区时用其全部工具'],
   ['user', '用户', '以当前 Windows 用户身份运行（用户化身）'],
   ['admin', '管理员', '管理员权限提升进程（UAC 确认）'],
@@ -2665,38 +2676,141 @@ function renderThinkingPick() {
   return select;
 }
 
-/* 模型切换：提供商 + 模型两个下拉，放在输入框左下角加号右边 */
+/* 模型来源：网关配置在时固定走 ai-gateway-hub（上游由它统一管），否则退回委员当前 provider。 */
+function modelPickerProvider() {
+  const providers = state?.models?.providers ?? {};
+  if (providers['ai-gateway-hub']) return 'ai-gateway-hub';
+  if (providers[member?.model?.provider]) return member.model.provider;
+  return Object.keys(providers)[0] ?? '';
+}
+
+function modelButtonText() {
+  return member?.model?.model || '选择模型';
+}
+
+function closeModelMenu() {
+  if (modelMenuOpen) { modelMenuOpen.remove(); modelMenuOpen = null; }
+  modelMenuSeq += 1;
+  const button = document.querySelector('#modelPickBtn');
+  if (button) button.setAttribute('aria-expanded', 'false');
+}
+
+function refreshThinkingControl() {
+  if (!member) return;
+  const old = document.querySelector('#cbarLeft .effort-pill');
+  const next = renderThinkingPick();
+  if (old && next) old.replaceWith(next);
+  else if (old && !next) old.remove();
+  else if (!old && next) {
+    const anchor = document.querySelector('#cbarLeft .attach');
+    if (anchor) anchor.after(next);
+  }
+}
+
+function renderModelMenu(menu, providerName, { loading = false, error = null, upstreamCount = null } = {}) {
+  if (!menu) return;
+  const provider = state?.models?.providers?.[providerName];
+  const ids = provider?.models ?? [];
+  const displayName = provider?.displayName || providerName || '模型上游';
+  menu.innerHTML = '';
+  const head = el('div', 'model-menu-head');
+  if (loading) {
+    head.textContent = `正在从上游获取模型…`;
+  } else if (error) {
+    head.textContent = `获取失败：${error}（显示本地缓存）`;
+    head.classList.add('bad');
+  } else if (upstreamCount === 0) {
+    head.textContent = `${displayName} 上游暂无可用模型（显示本地缓存）`;
+  } else {
+    head.textContent = `${displayName} · 上游可用 ${upstreamCount ?? ids.length} 个模型`;
+  }
+  menu.append(head);
+  const list = el('div', 'model-menu-list');
+  if (loading) {
+    const row = el('div', 'model-menu-empty', '请求中…');
+    list.append(row);
+  } else if (ids.length === 0) {
+    list.append(el('div', 'model-menu-empty', '没有可选模型'));
+  } else {
+    for (const id of ids) {
+      const row = el('button', 'model-menu-item');
+      row.type = 'button';
+      row.setAttribute('role', 'menuitemradio');
+      const selected = member.model.provider === providerName && member.model.model === id;
+      row.setAttribute('aria-checked', selected ? 'true' : 'false');
+      if (selected) row.classList.add('on');
+      row.append(el('span', 'model-menu-id', id));
+      if (selected) row.append(el('span', 'model-menu-tag', '当前'));
+      row.title = id;
+      row.onclick = (event) => {
+        event.stopPropagation();
+        chooseModel(providerName, id);
+      };
+      list.append(row);
+    }
+  }
+  menu.append(list);
+  if (member.model.provider !== providerName) {
+    menu.append(el('div', 'model-menu-foot', `当前使用 ${member.model.provider} / ${member.model.model}，选择上面模型后切换到 ${displayName}`));
+  }
+}
+
+async function openModelMenu(button) {
+  const providerName = modelPickerProvider();
+  if (!providerName) return toast('还没有配置模型提供方');
+  const wrap = button.closest('.model-picker');
+  if (!wrap) return;
+  const menu = el('div', 'model-menu');
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', '选择模型');
+  wrap.append(menu);
+  modelMenuOpen = menu;
+  button.setAttribute('aria-expanded', 'true');
+  const seq = ++modelMenuSeq;
+  renderModelMenu(menu, providerName, { loading: true });
+  try {
+    const result = await api('/api/models/refresh', { method: 'POST', body: JSON.stringify({ provider: providerName }) });
+    if (modelMenuOpen !== menu || seq !== modelMenuSeq) return;
+    if (result.models) state.models = result.models;
+    refreshThinkingControl();
+    const status = result.status?.[providerName];
+    const upstreamCount = status?.ok ? status.count : null;
+    const error = status && !status.ok ? (status.error || '刷新失败') : (result.error || null);
+    renderModelMenu(menu, providerName, { upstreamCount, error });
+  } catch (error) {
+    if (modelMenuOpen !== menu || seq !== modelMenuSeq) return;
+    renderModelMenu(menu, providerName, { error: String(error?.message ?? error) });
+  }
+}
+
+async function chooseModel(providerName, modelId) {
+  closeModelMenu();
+  if (member.model.provider === providerName && member.model.model === modelId) {
+    refreshThinkingControl();
+    return;
+  }
+  await saveModel(providerName, modelId);
+}
+
+/* 模型切换：只剩一个模型按钮，不放提供商下拉；每按一次从上游拉当前可用模型与档位。 */
 function renderModelPick() {
   const wrap = el('div', 'model-picker');
-
-  const provider = el('select', 'select model-provider');
-  provider.title = '提供商';
-  for (const [key, info] of Object.entries(state.models.providers)) {
-    const option = el('option', '', info.displayName || key);
-    option.value = key;
-    provider.append(option);
-  }
-  const preferred = member.model.provider;
-  provider.value = state.models.providers[preferred] ? preferred : (Object.keys(state.models.providers)[0] ?? '');
-
-  const model = el('select', 'select model-name');
-  model.title = '模型';
-  const fill = () => {
-    model.innerHTML = '';
-    const ids = state.models.providers[provider.value]?.models ?? [];
-    for (const id of ids) {
-      const option = el('option', '', id);
-      option.value = id;
-      model.append(option);
-    }
-    // 换 provider 后原模型通常不在新列表里：落到第一个，别留下空值去保存。
-    model.value = ids.includes(member.model.model) ? member.model.model : (ids[0] ?? '');
+  const button = el('button', 'pill model-pick-btn');
+  button.type = 'button';
+  button.id = 'modelPickBtn';
+  button.title = '模型（每点一次从上游获取可用模型与思考档位）';
+  button.setAttribute('aria-haspopup', 'menu');
+  button.setAttribute('aria-expanded', 'false');
+  const label = el('span', 'model-pick-label', modelButtonText());
+  const caret = el('span', 'model-pick-caret', '▾');
+  caret.setAttribute('aria-hidden', 'true');
+  button.append(label, caret);
+  button.onclick = (event) => {
+    event.stopPropagation();
+    if (modelMenuOpen) { closeModelMenu(); return; }
+    openModelMenu(button).catch((error) => toast(`刷新模型失败：${error.message}`));
   };
-  provider.onchange = () => { fill(); if (model.value) saveModel(provider.value, model.value); };
-  model.onchange = () => { if (model.value) saveModel(provider.value, model.value); };
-  fill();
-
-  wrap.append(provider, model);
+  wrap.append(button);
   return wrap;
 }
 
@@ -3818,7 +3932,7 @@ const COMMANDS = [
   { id: 'stop', label: '停止', description: '停止正在跑的这一轮', run: () => { if (!turnRunning()) return toast('当前没有在跑'); stopTurn(); } },
   { id: 'clear', label: '清空记录', description: '清空当前会话，需确认', run: () => { if (!currentSession) return toast('还没有会话'); clearSession(currentSession); } },
   { id: 'export', label: '导出 Markdown', description: '导出当前会话', run: () => { if (!currentSession) return toast('还没有会话'); window.location.href = `/api/members/${member.id}/sessions/${currentSession.id}/export?format=md`; } },
-  { id: 'model', label: '切换模型', description: '聚焦左下角的提供商与模型', run: () => { const select = document.querySelector('.model-provider'); if (!select) return toast('模型选择还没加载'); select.focus(); select.scrollIntoView({ block: 'nearest' }); } },
+  { id: 'model', label: '切换模型', description: '打开模型选择并从上游刷新可用模型', run: () => { const button = document.querySelector('#modelPickBtn'); if (!button) return toast('模型选择还没加载'); button.scrollIntoView({ block: 'nearest' }); button.click(); } },
   { id: 'settings', label: '委员设置', description: '人格、记忆、技能、MCP', run: () => { location.href = `/member/${member.id}/settings`; } },
   { id: 'memory', label: '记忆', description: '打开核心记忆与收件箱', run: () => { location.href = `/member/${member.id}/settings#memory`; } },
   { id: 'doctor', label: '体检', description: '检查模型、密钥、MCP与目录', run: showDoctor },
@@ -4011,6 +4125,11 @@ document.addEventListener('keydown', (event) => {
 
 // 点输入框和命令菜单以外的地方就收起菜单；点菜单项本身不收起，交给它的 click。
 document.addEventListener('pointerdown', (event) => {
+  if (!modelMenuOpen) {
+    /* 模型弹单开着时，点外面先收起 */
+  } else if (!event.target?.closest?.('.model-picker')) {
+    closeModelMenu();
+  }
   if (cmdMenu.classList.contains('hidden')) return;
   if (cmdMenu.contains(event.target) || event.target === $('input')) return;
   closeCommandMenu();
@@ -4181,6 +4300,11 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
     if (modal === contextModal) closeContextModal();
     else modal.remove();
+    return;
+  }
+  if (event.key === 'Escape' && modelMenuOpen) {
+    event.preventDefault();
+    closeModelMenu();
     return;
   }
   // 侧栏抽屉开着时 Esc 是「关抽屉」，不是「停这一轮」：上面那个监听器已经处理，

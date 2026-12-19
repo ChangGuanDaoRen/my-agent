@@ -1,39 +1,95 @@
-// 普通 Agent 轮次的轻量 Turn Journal（P1-2）。
-// Toolkit 的 Workflow 有自己的 Run 日志；这一层只补普通轮次的中断可识别性：
-//   · turnId / memberId / sessionId / 提交状态 / 当前阶段 / 开始与结束时间
-//   · 已完成的工具调用、未完成的工具调用（含参数摘要）、Token 用量、最终状态
-//   · completed / failed / cancelled / interrupted 四态明确区分
-// 进程被强杀会留下 status=running 的日志；下次加载会话时（对应会话没有进程在跑）标记为 interrupted，
-// 并把还没回结果的调用标成「结果未知，不要自动重试，先核对」。
+// 普通 Agent 轮次的 Turn Journal（每轮独立文件，不覆盖历史中断证据）。
+// 区分缺失、JSON 损坏、结构非法与读取错误；写入使用 tmp + fsync + 原子 rename，失败不覆盖原文件。
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const JOURNAL_STATUSES = ['running', 'completed', 'failed', 'cancelled', 'interrupted'];
 
-function journalFile(memberDirPath, sessionId) {
-  return path.join(memberDirPath, 'turns', `${sessionId}.journal.json`);
+function safeId(value, label) {
+  const text = String(value ?? '');
+  if (!/^[A-Za-z0-9._-]{1,160}$/.test(text)) throw new Error(`JOURNAL_BAD_${label}:${text}`);
+  return text;
 }
 
-function writeJournal(memberDirPath, sessionId, journal) {
-  const file = journalFile(memberDirPath, sessionId);
+function journalDir(memberDirPath, sessionId) {
+  return path.join(memberDirPath, 'turns', safeId(sessionId, 'SESSION_ID'));
+}
+
+function journalFile(memberDirPath, sessionId, turnId) {
+  return path.join(journalDir(memberDirPath, sessionId), `${safeId(turnId, 'TURN_ID')}.json`);
+}
+
+function atomicWriteJournal(file, journal) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
+  let fd = null;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(journal, null, 2), 'utf8');
+    fd = fs.openSync(tmp, 'w');
+    fs.writeFileSync(fd, JSON.stringify(journal, null, 2), 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
     fs.renameSync(tmp, file);
-  } catch {
+  } catch (error) {
+    try { if (fd !== null) fs.closeSync(fd); } catch { /* ignore */ }
     try { fs.unlinkSync(tmp); } catch { /* 临时文件可能没建出来 */ }
-    try { fs.writeFileSync(file, JSON.stringify(journal, null, 2), 'utf8'); } catch { /* 不让日志拖垮主流程 */ }
+    throw new Error(`JOURNAL_WRITE_FAILED:${error?.message ?? error}`);
   }
 }
 
-export function readJournal(memberDirPath, sessionId) {
-  try {
-    const data = JSON.parse(fs.readFileSync(journalFile(memberDirPath, sessionId), 'utf8'));
-    return data && typeof data === 'object' && typeof data.status === 'string' ? data : null;
-  } catch {
-    return null;
+function validJournal(data) {
+  return Boolean(data && typeof data === 'object' && !Array.isArray(data)
+    && typeof data.turnId === 'string' && typeof data.status === 'string'
+    && Array.isArray(data.pendingCalls) && Array.isArray(data.completedCalls));
+}
+
+/** 读取指定轮次（或最新一轮）日志；区分 missing / corrupt / invalid / read_error。 */
+export function readJournalReport(memberDirPath, sessionId, turnId = null) {
+  const dir = journalDir(memberDirPath, sessionId);
+  if (turnId !== null && turnId !== undefined) {
+    const file = journalFile(memberDirPath, sessionId, turnId);
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch (error) {
+      if (error?.code === 'ENOENT') return { ok: false, exists: false, code: 'MISSING', file };
+      return { ok: false, exists: true, code: 'READ_ERROR', error: String(error?.message ?? error), file };
+    }
+    let data;
+    try { data = JSON.parse(text); } catch (error) {
+      return { ok: false, exists: true, code: 'CORRUPT', error: String(error?.message ?? error), file };
+    }
+    if (!validJournal(data)) return { ok: false, exists: true, code: 'INVALID', file, data };
+    return { ok: true, exists: true, file, data };
   }
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((name) => name.endsWith('.json')); } catch (error) {
+    if (error?.code === 'ENOENT') return { ok: false, exists: false, code: 'MISSING', file: path.join(dir, '') };
+    return { ok: false, exists: true, code: 'READ_ERROR', error: String(error?.message ?? error), file: dir };
+  }
+  if (names.length === 0) return { ok: false, exists: false, code: 'MISSING', file: dir };
+  const reports = names.map((name) => {
+    const id = name.replace(/\.json$/, '');
+    const report = readJournalReport(memberDirPath, sessionId, id);
+    let mtime = 0;
+    try { mtime = fs.statSync(path.join(dir, name)).mtimeMs; } catch { /* ignore */ }
+    return { ...report, turnId: id, mtime };
+  });
+  reports.sort((a, b) => String(a.data?.startedAt ?? '').localeCompare(String(b.data?.startedAt ?? '')) || a.mtime - b.mtime || a.turnId.localeCompare(b.turnId));
+  const latest = reports[reports.length - 1];
+  return { ...latest, turnId: latest.data?.turnId ?? latest.turnId };
+}
+
+export function readJournal(memberDirPath, sessionId, turnId = null) {
+  const report = readJournalReport(memberDirPath, sessionId, turnId);
+  return report.ok ? report.data : null;
+}
+
+/** 列出所有轮次日志报告（用于恢复检查/诊断，不静默把损坏日志当不存在）。 */
+export function listJournals(memberDirPath, sessionId) {
+  const dir = journalDir(memberDirPath, sessionId);
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((name) => name.endsWith('.json')); } catch { return []; }
+  return names.map((name) => readJournalReport(memberDirPath, sessionId, name.replace(/\.json$/, '')))
+    .sort((a, b) => String(a.data?.startedAt ?? '').localeCompare(String(b.data?.startedAt ?? '')));
 }
 
 /** 节流判定（可单测）：force 时必写；否则距离上次写入不足 intervalMs 就跳过。 */
@@ -57,8 +113,10 @@ function addUsage(total, usage) {
 }
 
 export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId, submissionState = 'accepted' }) {
+  const id = turnId || `turn-${Date.now().toString(36)}`;
+  const file = journalFile(dir, sessionId, id);
   const state = {
-    turnId,
+    turnId: id,
     memberId,
     sessionId,
     submissionState,
@@ -73,27 +131,32 @@ export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId,
     finalStatus: null,
   };
   let lastWrite = 0;
+  let finished = false;
   const persist = (force = true) => {
     const now = Date.now();
     if (!shouldPersist(now, lastWrite, { force })) return;
     lastWrite = now;
-    writeJournal(dir, sessionId, state);
+    atomicWriteJournal(file, state);
   };
-  let finished = false;
-
   function observe(event) {
     if (!event || typeof event !== 'object' || finished) return;
     let dirty = false;
-    // 工具调用/结果是中断识别的关键状态，必须即时落盘；高频的 status/text 走节流。
     let force = false;
     if (event.type === 'status' && event.phase) {
       state.phase = String(event.phase);
+      if (event.runId) state.runId = event.runId;
+      if (event.stepId) state.stepId = event.stepId;
       if (event.phase === 'step_end' && event.usage) addUsage(state.usage, event.usage);
       dirty = true;
     } else if (event.type === 'tool_call' && event.callId) {
       state.phase = 'tool';
+      if (event.runId) state.runId = event.runId;
+      if (event.stepId) state.stepId = event.stepId;
       if (!state.tools.some((item) => item.callId === event.callId)) {
-        const entry = { callId: event.callId, tool: event.tool ?? '', startedAt: event.at ?? Date.now() };
+        const entry = {
+          callId: event.callId, tool: event.tool ?? '', startedAt: event.at ?? Date.now(),
+          state: 'dispatched', ...(event.runId ? { runId: event.runId } : {}), ...(event.stepId ? { stepId: event.stepId } : {}),
+        };
         state.tools.push(entry);
         state.pendingCalls.push({ ...entry });
       }
@@ -102,15 +165,17 @@ export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId,
     } else if (event.type === 'tool_result' && event.callId) {
       const pending = state.pendingCalls.find((item) => item.callId === event.callId);
       state.pendingCalls = state.pendingCalls.filter((item) => item.callId !== event.callId);
-      state.completedCalls.push({
+      const resultEntry = {
         callId: event.callId,
         tool: pending?.tool ?? '',
         status: event.status ?? 'completed',
         ms: Number.isFinite(event.ms) ? event.ms : null,
         bytes: Number.isFinite(event.bytes) ? event.bytes : null,
-      });
+        state: event.outcome === 'unknown' ? 'outcome_unknown' : (event.skipped ? 'not_dispatched' : 'result_persisted'),
+      };
+      state.completedCalls.push(resultEntry);
       const tool = state.tools.find((item) => item.callId === event.callId);
-      if (tool) { tool.status = event.status ?? 'completed'; tool.finishedAt = Date.now(); }
+      if (tool) { tool.status = event.status ?? 'completed'; tool.state = resultEntry.state; tool.finishedAt = Date.now(); }
       dirty = true;
       force = true;
     } else if (event.type === 'text') {
@@ -121,7 +186,6 @@ export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId,
     }
     if (dirty) persist(force);
   }
-
   function finish({ status, usage = null, error = '' } = {}) {
     if (finished) return state;
     finished = true;
@@ -143,25 +207,23 @@ export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId,
     persist(true);
     return state;
   }
-
   persist(true);
-  return { state, observe, finish };
+  return { state, observe, finish, file };
 }
 
-/**
- * 会话加载时校正日志：日志写着 running，但对应会话已经没有进程在跑（Host 被重启/强杀），
- * 就改判 interrupted，并把未完成调用保留为「结果未知」。
- */
-export function reconcileJournal({ memberDir: dir, sessionId, running = false }) {
-  const journal = readJournal(dir, sessionId);
-  if (!journal) return null;
+/** 会话加载时校正日志：保留历史轮次，只把指定/最新 running 且无进程在跑的轮次改判 interrupted。 */
+export function reconcileJournal({ memberDir: dir, sessionId, running = false, turnId = null }) {
+  const report = readJournalReport(dir, sessionId, turnId);
+  if (!report.ok) return null;
+  const journal = report.data;
   if (journal.status !== 'running' || running === true) return journal;
   journal.status = 'interrupted';
   journal.finalStatus = 'interrupted';
   journal.phase = 'interrupted';
   journal.finishedAt = journal.finishedAt ?? new Date().toISOString();
-  journal.interruptedCalls = journal.pendingCalls ?? [];
+  for (const call of journal.pendingCalls ?? []) call.state = 'outcome_unknown';
+  journal.interruptedCalls = (journal.pendingCalls ?? []).map((call) => ({ ...call, state: 'outcome_unknown' }));
   journal.note = '未完成的工具调用结果未知：不要自动重试，先核对结果再决定是否继续。';
-  writeJournal(dir, sessionId, journal);
+  atomicWriteJournal(report.file, journal);
   return journal;
 }

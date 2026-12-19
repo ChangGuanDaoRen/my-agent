@@ -73,6 +73,9 @@ export function connect(spec, options = {}) {
   let negotiatedProtocol = '';
   let protocolEra = 'legacy';
   let connecting = null;
+  let toolsChangedDirty = false;
+  let lastNotification = null;
+  let currentTools = [];
 
   function modernMeta() {
     return {
@@ -129,7 +132,16 @@ export function connect(spec, options = {}) {
       if (!line.trim()) return;
       let message;
       try { message = JSON.parse(line); } catch { return; }
-      if (message.id === undefined) return; // 通知：本版不需要
+      if (message.id === undefined || message.id === null) {
+        // JSON-RPC Notification：不能直接忽略；记录状态；工具列表变化只在回合边界由 Manager 刷新。
+        const method = typeof message.method === 'string' ? message.method : '';
+        lastNotification = { method, at: new Date().toISOString(), ...(message.params !== undefined ? { params: message.params } : {}) };
+        if (method === 'notifications/tools/list_changed' || method === 'notifications/tools/listChanged') {
+          toolsChangedDirty = true;
+        }
+        try { spec.onNotification?.({ serverName: spec.serverName, method, params: message.params }); } catch { /* 监听方异常不影响连接 */ }
+        return;
+      }
       const waiter = pending.get(message.id);
       if (!waiter) return;
       pending.delete(message.id);
@@ -256,20 +268,62 @@ export function connect(spec, options = {}) {
     return requestRaw(method, withModernMeta(params, protocolEra === 'modern'), timeoutMs, signal);
   }
 
+  /** 分页读取 tools/list 全部页：检测 cursor 循环、按名称去重、保持首次出现顺序。 */
+  async function fetchAllTools() {
+    const byName = new Map();
+    const seenCursors = new Set();
+    let cursor = null;
+    let pages = 0;
+    for (;;) {
+      pages += 1;
+      if (pages > 1000) throw new Error(`MCP_TOOLS_PAGINATION_LIMIT:${spec.serverName}`);
+      const params = cursor === null ? {} : { cursor };
+      const list = await requestRaw('tools/list', withModernMeta(params, protocolEra === 'modern'), listTimeout);
+      const tools = Array.isArray(list?.tools) ? list.tools : [];
+      for (const tool of tools) {
+        const name = String(tool?.name ?? '');
+        if (!name || byName.has(name)) continue;
+        byName.set(name, tool);
+      }
+      const next = list?.nextCursor;
+      if (next === undefined || next === null || next === '') break;
+      const key = String(next);
+      if (seenCursors.has(key)) throw new Error(`MCP_TOOL_CURSOR_LOOP:${spec.serverName}:${key.slice(0, 80)}`);
+      seenCursors.add(key);
+      cursor = key;
+    }
+    return [...byName.values()];
+  }
+
   const session = {
     name: spec.serverName,
     async start() {
       spawnChild();
       try {
         await initialize();
-        const list = await requestRaw('tools/list', withModernMeta({}, protocolEra === 'modern'), listTimeout);
-        return list.tools ?? [];
+        const tools = await fetchAllTools();
+        currentTools = tools;
+        return tools;
       } catch (error) {
         // initialize 超时/失败时子进程还活着；不关会留一个连不上的服务器进程。
         session.close();
         throw error;
       }
     },
+    /** 重新拉取工具列表（由 Manager 在安全回合边界调用，不在通知回调里直接改权限）。 */
+    async refreshTools() {
+      const tools = await fetchAllTools();
+      currentTools = tools;
+      toolsChangedDirty = false;
+      return tools;
+    },
+    consumeToolsChanged() {
+      if (!toolsChangedDirty) return false;
+      toolsChangedDirty = false;
+      return true;
+    },
+    toolsChanged() { return toolsChangedDirty; },
+    lastNotification() { return lastNotification; },
     async call(toolName, args, signal) {
       return request('tools/call', { name: toolName, arguments: args ?? {} }, callTimeout, signal);
     },
@@ -304,26 +358,132 @@ export function connect(spec, options = {}) {
   return session;
 }
 
-/** 把 MCP tools/call 的 content 拆成 text / image / 其他类型（其他类型记名字，不静默丢掉）。
- *  图片按 MCP ImageContent 原样保留：{ mimeType, data(base64) }。 */
+/** 图片 MIME 嗅探（按数据魔数，不信任声明；未知类型不硬写成 PNG）。 */
+export function sniffImageMime(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return '';
+  if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47) return 'image/png';
+  if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) return 'image/jpeg';
+  if (buffer.length >= 6 && buffer.subarray(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return '';
+}
+
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const MAX_ENCODED_BASE64_CHARS = 32 * 1024 * 1024; // 编码长度先检查，避免超大数据直接 Buffer 分配
+
+function decodeBase64Checked(data) {
+  if (typeof data !== 'string' || data === '') return { ok: false, reason: 'empty' };
+  if (data.length > MAX_ENCODED_BASE64_CHARS) return { ok: false, reason: 'too_large_before_decode', bytes: Math.floor(data.length * 3 / 4) };
+  const cleaned = data.replace(/\s+/g, '');
+  if (cleaned.length % 4 !== 0 || !BASE64_RE.test(cleaned)) return { ok: false, reason: 'invalid_base64' };
+  const buffer = Buffer.from(cleaned, 'base64');
+  if (buffer.length === 0) return { ok: false, reason: 'empty' };
+  return { ok: true, buffer };
+}
+
+/** 拆解 MCP tools/call 返回的各类 content（text/image/audio/resource_link/resource/structuredContent）。 */
 export function extractMcpContent(result) {
   const parts = Array.isArray(result?.content) ? result.content : [];
   const texts = [];
   const images = [];
+  const audio = [];
+  const resources = [];
+  const resourceLinks = [];
   const other = [];
   for (const part of parts) {
     if (!part || typeof part !== 'object') continue;
     if (part.type === 'text' && typeof part.text === 'string') texts.push(part.text);
-    else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
-      images.push({ mimeType: String(part.mimeType || 'image/png'), data: part.data });
+    else if (part.type === 'image') {
+      const decoded = decodeBase64Checked(part.data);
+      if (!decoded.ok) { other.push(`image(${decoded.reason})`); continue; }
+      const actual = sniffImageMime(decoded.buffer);
+      const declared = String(part.mimeType || '').toLowerCase();
+      if (!actual) { other.push('image(unknown-format)'); continue; }
+      images.push({ mimeType: actual, data: part.data, bytes: decoded.buffer.length, ...(declared && declared !== actual ? { declaredMimeType: declared } : {}) });
+    } else if (part.type === 'audio') {
+      const decoded = decodeBase64Checked(part.data);
+      if (!decoded.ok) { other.push('audio'); audio.push({ mimeType: String(part.mimeType || 'audio/octet-stream'), data: '', bytes: 0, invalid: decoded.reason }); continue; }
+      audio.push({ mimeType: String(part.mimeType || 'audio/octet-stream'), data: part.data, bytes: decoded.buffer.length });
+    } else if (part.type === 'resource_link') {
+      resourceLinks.push({
+        uri: String(part.uri ?? ''), name: String(part.name ?? ''), description: String(part.description ?? ''),
+        mimeType: String(part.mimeType ?? ''), size: Number.isFinite(Number(part.size)) ? Number(part.size) : null,
+      });
+    } else if (part.type === 'resource' && part.resource && typeof part.resource === 'object') {
+      const res = part.resource;
+      resources.push({
+        uri: String(res.uri ?? ''), mimeType: String(res.mimeType ?? ''),
+        ...(typeof res.text === 'string' ? { text: res.text } : {}),
+        ...(typeof res.blob === 'string' ? { blob: res.blob } : {}),
+      });
     } else other.push(String(part.type ?? 'unknown'));
   }
-  return { texts, images, other };
+  return { texts, images, audio, resources, resourceLinks, other };
+}
+
+async function saveArtifactBytes(subdir, toolName, buffer, ext = 'bin') {
+  try {
+    const dir = pathMod.join(RESULT_DIR, subdir);
+    await fs.mkdir(dir, { recursive: true });
+    const safe = String(toolName ?? 'tool').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60) || 'tool';
+    const file = pathMod.join(dir, `${safe}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}.${ext}`);
+    await fs.writeFile(file, buffer);
+    return file;
+  } catch { return null; }
+}
+
+/** 极简 JSON Schema 校验（支持本仓库 MCP 常用的 type/required/properties/items/enum/const/数值范围）。 */
+export function validateOutputSchema(schema, value, path = '$') {
+  if (!schema || typeof schema !== 'object') return [];
+  const errors = [];
+  if (Array.isArray(schema.anyOf)) {
+    const ok = schema.anyOf.some((item) => validateOutputSchema(item, value, path).length === 0);
+    if (!ok) errors.push(`${path}: 不满足 anyOf`);
+    return errors;
+  }
+  if (Array.isArray(schema.oneOf)) {
+    const matches = schema.oneOf.filter((item) => validateOutputSchema(item, value, path).length === 0).length;
+    if (matches !== 1) errors.push(`${path}: 不满足 oneOf`);
+    return errors;
+  }
+  if ('const' in schema && value !== schema.const) errors.push(`${path}: 必须等于 const`);
+  if (Array.isArray(schema.enum) && !schema.enum.some((item) => item === value)) errors.push(`${path}: 不在 enum 中`);
+  const types = Array.isArray(schema.type) ? schema.type : (schema.type ? [schema.type] : []);
+  if (types.length > 0) {
+    const okType = types.some((type) => {
+      if (type === 'null') return value === null;
+      if (type === 'array') return Array.isArray(value);
+      if (type === 'object') return value !== null && typeof value === 'object' && !Array.isArray(value);
+      if (type === 'integer') return Number.isInteger(value);
+      if (type === 'number') return typeof value === 'number' && Number.isFinite(value);
+      return typeof value === type;
+    });
+    if (!okType) { errors.push(`${path}: 类型应为 ${types.join('|')}`); return errors; }
+  }
+  if (typeof value === 'number') {
+    if (Number.isFinite(schema.minimum) && value < schema.minimum) errors.push(`${path}: 小于 minimum`);
+    if (Number.isFinite(schema.maximum) && value > schema.maximum) errors.push(`${path}: 大于 maximum`);
+  }
+  if (Array.isArray(value) && schema.items && typeof schema.items === 'object') {
+    value.forEach((item, index) => errors.push(...validateOutputSchema(schema.items, item, `${path}[${index}]`)));
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const key of Array.isArray(schema.required) ? schema.required : []) {
+      if (!(key in value)) errors.push(`${path}.${key}: 缺少必填字段`);
+    }
+    if (schema.properties && typeof schema.properties === 'object') {
+      for (const [key, propSchema] of Object.entries(schema.properties)) {
+        if (key in value) errors.push(...validateOutputSchema(propSchema, value[key], `${path}.${key}`));
+      }
+    }
+  }
+  return errors;
 }
 
 /** 从 tools/call 的返回里取出文本；失败时抛错，让上层看到原因。
  *  服务器给了 structuredContent 就用它（省掉从文本里猜 JSON 结构）；
- *  没有才退回 text 通道，老服务器照样能接。 */
+ *  没有才退回 text 通道，老服务器照样能接。
+ *  outputSchema 存在时对 structuredContent 执行基本校验；验证失败明确报错，不伪装成功。 */
 async function textBodyOf(result, options = {}) {
   const parts = Array.isArray(result?.content) ? result.content : [];
   const text = parts.filter((part) => part?.type === 'text').map((part) => part.text).join(String.fromCharCode(10));
@@ -336,8 +496,13 @@ async function textBodyOf(result, options = {}) {
     }
     throw new Error(`MCP_TOOL_ERROR:${String(text).slice(0, 500)}`);
   }
-
   const structured = result?.structuredContent;
+  if (options.outputSchema && structured && typeof structured === 'object') {
+    const errors = validateOutputSchema(options.outputSchema, structured);
+    if (errors.length > 0) {
+      throw new Error(`MCP_OUTPUT_SCHEMA_INVALID:${options.serverName ?? 'mcp'}/${options.toolName ?? 'tool'}:${errors.slice(0, 5).join('; ')}`);
+    }
+  }
   const body = structured && typeof structured === 'object' ? JSON.stringify(structured, null, 2) : text;
   const clipped = clipToBytes(body, RESULT_LIMIT_BYTES);
   if (!clipped.clipped) return body;
@@ -367,7 +532,7 @@ export async function pruneResultDir(dir = RESULT_DIR) {
   try { names = await fs.readdir(dir); } catch { return { removed: 0 }; }
   const rows = [];
   for (const name of names) {
-    if (name.endsWith('.tmp') || name === 'images') continue;
+    if (name.endsWith('.tmp') || name === 'images' || name === 'artifacts') continue;
     try {
       const stat = await fs.stat(pathMod.join(dir, name));
       if (stat.isFile()) rows.push({ name, mtimeMs: stat.mtimeMs, size: stat.size });
@@ -385,20 +550,54 @@ export async function pruneResultDir(dir = RESULT_DIR) {
   return { removed };
 }
 
-/** 兼容旧调用：只要文本。 */
+/** 兼容旧调用：只要文本（含音频/资源等不可直接读取内容的清晰说明）。 */
 export async function textOf(result, options = {}) {
-  const { images, other } = extractMcpContent(result);
+  const { images, audio, resourceLinks, resources, other } = extractMcpContent(result);
   const body = await textBodyOf(result, options);
-  const extra = other.length > 0 ? `\n（结果里还有 ${other.length} 个未识别的内容类型：${[...new Set(other)].join('、')}）` : '';
-  // 有图片但调用方只要文本时：不能假装没有图片——明确写出来（图片本体由 toolResultOf 的调用方处理）。
-  const imageNote = images.length > 0 ? `\n（结果里还有 ${images.length} 张图片${extra ? '' : ''}）` : '';
-  return `${body}${extra}${imageNote}`;
+  const notes = [];
+  if (images.length > 0) notes.push(`结果里有 ${images.length} 张图片（由 toolResultOf 处理）`);
+  if (audio.length > 0) notes.push(`结果里有 ${audio.length} 段音频（当前模型不能直接接收音频数据）`);
+  if (resourceLinks.length > 0) notes.push(`资源链接：${resourceLinks.map((r) => r.uri || r.name).join('、')}`);
+  if (resources.length > 0) notes.push(`嵌入资源：${resources.map((r) => r.uri || r.mimeType).join('、')}`);
+  if (other.length > 0) notes.push(`未识别内容类型：${[...new Set(other)].join('、')}`);
+  return `${body}${notes.length ? `\n（${notes.join('；')}）` : ''}`;
 }
 
-/** 工具结果（多模态）：{ text, images }。图片是 MCP ImageContent 的 { mimeType, data(base64) } 数组。 */
+/** 工具结果（多模态）：{ text, images, audio?, resources? }；不可直接读取内容落 artifact 或给明确引用。 */
 export async function toolResultOf(result, options = {}) {
-  const { images, other } = extractMcpContent(result);
-  const body = await textBodyOf(result, options);
-  const extra = other.length > 0 ? `\n（结果里还有 ${other.length} 个未识别的内容类型：${[...new Set(other)].join('、')}）` : '';
-  return { text: `${body}${extra}`, images };
+  const { images, audio, resourceLinks, resources, other } = extractMcpContent(result);
+  let body = await textBodyOf(result, options);
+  const notes = [];
+  if (audio.length > 0) {
+    const saved = [];
+    for (const item of audio) {
+      const decoded = decodeBase64Checked(item.data);
+      if (!decoded.ok) { notes.push(`音频（${decoded.reason}）无法直接读取`); continue; }
+      const ext = item.mimeType.includes('wav') ? 'wav' : (item.mimeType.includes('mpeg') ? 'mp3' : 'audio');
+      const file = await saveArtifactBytes('artifacts', `${options.serverName ?? 'mcp'}-${options.toolName ?? 'tool'}-audio`, decoded.buffer, ext);
+      saved.push(file ? `已存 artifacts 文件：${file}（${item.mimeType}，${decoded.buffer.length} 字节；模型不能直接读取音频）` : `音频 ${item.mimeType} ${decoded.buffer.length} 字节未存盘（模型不能直接读取）`);
+    }
+    notes.push(...saved);
+  }
+  for (const link of resourceLinks) {
+    notes.push(`资源链接 ${link.name || link.uri}${link.uri ? ` <${link.uri}>` : ''}${link.mimeType ? `（${link.mimeType}）` : ''}${link.description ? `：${link.description}` : ''}`);
+  }
+  for (const res of resources) {
+    if (typeof res.text === 'string') notes.push(`嵌入资源 ${res.uri || res.mimeType} 文本：\n${res.text}`);
+    else if (typeof res.blob === 'string') {
+      const decoded = decodeBase64Checked(res.blob);
+      if (decoded.ok) {
+        const file = await saveArtifactBytes('artifacts', `${options.serverName ?? 'mcp'}-resource`, decoded.buffer, (res.mimeType || 'bin').split('/').pop().slice(0, 8) || 'bin');
+        notes.push(`嵌入资源 ${res.uri || res.mimeType}（${decoded.buffer.length} 字节）${file ? `已存 artifacts：${file}；模型不能直接读取此格式` : '未存盘，模型不能直接读取'}`);
+      } else notes.push(`嵌入资源 ${res.uri || res.mimeType} 解码失败（${decoded.reason}）`);
+    } else notes.push(`嵌入资源 ${res.uri || res.mimeType}`);
+  }
+  const unhandled = other.filter((item) => item !== 'audio');
+  if (unhandled.length > 0) notes.push(`未识别内容类型：${[...new Set(unhandled)].join('、')}`);
+  if (notes.length > 0) body = `${body}${body ? '\n\n' : ''}（${notes.join('；')}）`;
+  return { text: body, images, ...(audio.length > 0 ? { audio: audio.map((item) => ({ mimeType: item.mimeType, bytes: item.bytes })) } : {}), ...(responseStructured(result) ? { structuredContent: result.structuredContent } : {}) };
+}
+
+function responseStructured(result) {
+  return Boolean(result && result.structuredContent && typeof result.structuredContent === 'object');
 }

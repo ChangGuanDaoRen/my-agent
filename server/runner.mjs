@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import {
   ROOT, CODE_ROOT, memberDir, loadMember, saveMember, now, appendTranscript, isPlaceholderSessionTitle,
 } from './store.mjs';
-import { running, children } from './runtime.mjs';
+import { running, queued, children } from './runtime.mjs';
 import { poke } from './events.mjs';
 import { createNarrator, takeNarration, narrationEnabled } from './narrate.mjs';
 import { safeChildEnv } from '../kernel/child-env.mjs';
@@ -27,7 +27,9 @@ const IDLE_MS = 30 * 60 * 1000; // 常驻进程空闲多久回收（不丢活：
 // 设 0 表示不装定时器，停不停由人决定。
 const HOST_TIMEOUT_MS = 0;
 
-const hosts = new Map(); // memberId → host
+const hosts = new Map(); // memberId → 当前可接收新请求的 host（旧 generation 在 drainingHosts 中继续收尾）
+const drainingHosts = new Set(); // 旧代码 generation：不再接新请求，等在途请求自然结束
+let nextGenerationId = 1;
 
 function memberEnv(member) {
   return safeChildEnv({
@@ -36,6 +38,16 @@ function memberEnv(member) {
     ...(process.env.MY_KEY_DIR ? { MY_KEY_DIR: process.env.MY_KEY_DIR } : {}),
   });
 }
+
+
+/** 内核事件反映真实排队/执行阶段：queued 等待前一轮结束时不能显示为 running。 */
+function observeSessionPhase(member, session, event) {
+  if (!member?.id || !session?.id || !event || event.type !== 'status') return;
+  const key = `${member.id}/${session.id}`;
+  if (event.phase === 'queued') { queued.add(key); return; }
+  if (event.phase === 'running' || event.phase === 'turn_start' || event.phase === 'step_start') queued.delete(key);
+}
+function markQueued(member, session) { queued.add(`${member.id}/${session.id}`); }
 
 // 会话记录自己的进程目录；进程目录变了，历史消息仍保留（内核自己存消息）。
 function prepareSession(member, session) {
@@ -247,6 +259,11 @@ function spawnHost(member) {
     nextId: 1,
     idleTimer: null,
     dead: false,
+    // Host Generation / Drain 生命周期：active → draining → stopping → dead；draining 不接新请求但不杀在途任务。
+    state: 'active',
+    acceptingRequests: true,
+    generationId: nextGenerationId++,
+    drainingReason: null,
     // 启动耗时：从 spawn 到第一个事件，用于「连接慢」的拆分。
     createdAt: Date.now(),
     readyMs: null,
@@ -260,6 +277,7 @@ function spawnHost(member) {
       waiter.reject(new Error(message));
     }
     host.pending.clear();
+    maybeDrainHost(host);
   };
 
   child.stdout.setEncoding('utf8');
@@ -282,6 +300,7 @@ function spawnHost(member) {
         clearTimeout(waiter.timer);
         host.pending.delete(event.id);
         waiter.resolve();
+        maybeDrainHost(host);
         continue;
       }
       try { waiter.onEvent?.(event); } catch {}
@@ -293,12 +312,16 @@ function spawnHost(member) {
 
   child.on('error', (error) => {
     host.dead = true;
+    host.state = 'dead';
+    drainingHosts.delete(host);
     if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
     rejectAll(`HOST_SPAWN_FAILED:${error.message}`);
     if (hosts.get(member.id) === host) hosts.delete(member.id);
   });
   child.on('close', (code) => {
     host.dead = true;
+    host.state = 'dead';
+    drainingHosts.delete(host);
     if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
     rejectAll(`HOST_CLOSED:${code ?? 'signal'} ${host.stderr.split(String.fromCharCode(10)).slice(-2).join(' ')}`);
     if (hosts.get(member.id) === host) hosts.delete(member.id);
@@ -309,6 +332,31 @@ function spawnHost(member) {
   host.rejectAll = rejectAll;
   hosts.set(member.id, host);
   return host;
+}
+
+/** 空闲的 draining host 才允许优雅关闭（结束 stdin 让 serve 自行退出）；绝不因代码更新强杀正在处理副作用的调用。 */
+function maybeDrainHost(host) {
+  if (!host || host.dead) return;
+  if (host.state !== 'draining') return;
+  if (host.pending.size > 0) return;
+  host.state = 'stopping';
+  host.acceptingRequests = false;
+  try { host.child.stdin.end(); } catch { /* 已经退出/流已关 */ }
+  poke('state', { memberId: host.memberId, hostState: 'stopping', generationId: host.generationId, reason: host.drainingReason ?? 'CODE_CHANGED' });
+}
+
+/** 源码指纹变化：旧 generation 标 draining 并退出活动表，不 reject pending、不 kill；新请求由新 generation 承担。 */
+function drainHostForUpdate(memberId, host, reason = 'CODE_CHANGED') {
+  if (!host || host.dead) return;
+  if (host.state === 'active') {
+    host.state = 'draining';
+    host.drainingReason = reason;
+    drainingHosts.add(host);
+  }
+  host.acceptingRequests = false;
+  if (hosts.get(memberId) === host) hosts.delete(memberId);
+  poke('state', { memberId, hostState: 'draining', generationId: host.generationId, inFlight: host.pending.size, reason });
+  maybeDrainHost(host);
 }
 
 /**
@@ -322,6 +370,9 @@ function invalidateHost(memberId, host, reason) {
   if (!host) return;
   const wasCurrent = hosts.get(memberId) === host;
   host.dead = true;
+  host.state = 'dead';
+  host.acceptingRequests = false;
+  drainingHosts.delete(host);
   if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
   if (wasCurrent) hosts.delete(memberId);
   try { host.rejectAll?.(`HOST_WRITE_FAILED:${reason}`); } catch { /* 重复收尾不影响 */ }
@@ -329,15 +380,19 @@ function invalidateHost(memberId, host, reason) {
 }
 
 function ensureHost(member) {
-  const existing = hosts.get(member.id);
+  let existing = hosts.get(member.id);
   // kernel 源码变了就回收旧进程、重建一个跑新代码的；不主动杀进程，只在下一次请求到达时按需替换。
   // 注意：测试/历史注入的 host 可能没有 codeFingerprint 字段，这种视为「无法判定」，不强制回收；
   // 生产里由 spawnHost 建的 host 一定带该字段，fingerprintChanged 遇到取不到指纹时宁可重建也不跑旧代码。
   if (existing && !existing.dead && typeof existing.codeFingerprint === 'string'
       && fingerprintChanged(runtimeFingerprint(), existing.codeFingerprint)) {
-    invalidateHost(member.id, existing, 'CODE_CHANGED');
+    drainHostForUpdate(member.id, existing, 'CODE_CHANGED');
+    existing = null;
   }
-  if (existing && !existing.dead) return existing;
+  if (existing && !existing.dead) {
+    if (existing.state === undefined || (existing.acceptingRequests !== false && existing.state === 'active')) return existing;
+    if (existing.state === 'draining') existing = null;
+  }
   return spawnHost(member);
 }
 
@@ -384,6 +439,7 @@ async function streamTurnElevated(member, session, text, onEvent, emit, attachme
     error = String(err?.message ?? err);
   }
   running.delete(key);
+      queued.delete(key);
   children.delete(key);
   const finalEvent = events.find((event) => event.type === 'final');
   const ok = !error && Boolean(finalEvent) && finalEvent.reason?.kind !== 'error' && finalEvent.reason?.kind !== 'stopped';
@@ -417,6 +473,7 @@ async function runTurnElevated(member, session, text, attachments, mode, researc
     error = String(err?.message ?? err);
   }
   running.delete(key);
+      queued.delete(key);
   children.delete(key);
   const finalEvent = events.find((event) => event.type === 'final');
   const ok = !error && Boolean(finalEvent) && finalEvent.reason?.kind !== 'error' && finalEvent.reason?.kind !== 'stopped';
@@ -460,6 +517,7 @@ export function runTurn(member, session, text, options = {}) {
   const key = `${member.id}/${session.id}`;
   if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
   running.add(key);
+  markQueued(member, session);
   beginTurn(member, session, text, attachments, submissionId);
   const dir = memberDir(member.id);
   const turnId = startTurnEvents({ memberId: member.id, memberDir: dir, sessionId: session.id });
@@ -474,6 +532,7 @@ export function runTurn(member, session, text, options = {}) {
   const publish = (event) => {
     const envelope = envelopeFor({ memberId: member.id, memberDir: dir, sessionId: session.id, event });
     try { journal.observe(envelope); } catch { /* ignore */ }
+    observeSessionPhase(member, session, event);
     poke('turn', { memberId: member.id, sessionId: session.id, event: envelope });
     return envelope;
   };
@@ -487,6 +546,7 @@ export function runTurn(member, session, text, options = {}) {
   } catch (error) {
     // 起不来也要收尾：否则这个会话会永久显示「正在跑」，面板再发消息全被拒。
     running.delete(key);
+      queued.delete(key);
     children.delete(key);
     appendTranscript(member.id, session.id, { role: 'assistant', text: '', error: friendlyError(String(error?.message ?? error)) });
     saveTurnState(member, session);
@@ -508,6 +568,7 @@ export function runTurn(member, session, text, options = {}) {
       if (event.type === 'final' && typeof event.text === 'string') finalText = event.text;
       if (event.type === 'final') finalUsage = event.turnUsage ?? event.usage ?? null;
       // 非流式路径也要广播 turn（带版本化信封与 seq），否则旁观页面看不到这一轮在干什么。
+      observeSessionPhase(member, session, event);
       publish(event);
     } catch {
       // 非 JSON 行是内核的意外输出，不拼进回答。
@@ -531,6 +592,7 @@ export function runTurn(member, session, text, options = {}) {
       settled = true;
       clearTimeout(timer);
       running.delete(key);
+      queued.delete(key);
       children.delete(key);
       appendTranscript(member.id, session.id, (() => {
         const entry = { role: 'assistant', text: answer, error };
@@ -574,6 +636,7 @@ function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode 
   } catch (error) {
     // 回退路径也起不来：释放 running 并交回一轮失败（而不是抛出去让调用方悬着）
     running.delete(key);
+      queued.delete(key);
     children.delete(key);
     return Promise.resolve(finishTurn(
       member, session, text, '', String(error?.message ?? error), [], emit, false, attachments,
@@ -612,6 +675,7 @@ function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode 
       settled = true;
       clearTimeout(timer);
       running.delete(key);
+      queued.delete(key);
       children.delete(key);
       resolve(finishTurn(member, session, text, lastText, error.message, collectSteps(events), emit, false, attachments));
     });
@@ -620,6 +684,7 @@ function streamTurnOnce(member, session, text, onEvent, emit, attachments, mode 
       settled = true;
       clearTimeout(timer);
       running.delete(key);
+      queued.delete(key);
       children.delete(key);
       const finalEvent = events.find((event) => event.type === 'final');
       const answer = (finalEvent?.text || lastText || '').trim();
@@ -654,6 +719,7 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
   const key = `${member.id}/${session.id}`;
   if (running.has(key)) throw new Error('这个会话正在跑，等它结束');
   running.add(key);
+  markQueued(member, session);
   beginTurn(member, session, text, attachments, submissionId);
   const dir = memberDir(member.id);
   // 新一轮：分配 turnId、开 Turn Journal、建本会话的事件 seq 缓冲。
@@ -661,6 +727,7 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
   const journal = createTurnJournal({ memberDir: dir, memberId: member.id, sessionId: session.id, turnId, submissionState: 'accepted' });
 
   const emit = (event) => {
+    observeSessionPhase(member, session, event);
     const envelope = envelopeFor({ memberId: member.id, memberDir: dir, sessionId: session.id, event });
     try { journal.observe(envelope); } catch { /* 日志失败不影响主流程 */ }
     try { onEvent?.(envelope); } catch {}
@@ -687,6 +754,7 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
     // 常驻起不来（比如环境被改坏）：退回一次性进程，宁可慢一轮也不断服务。
     // 注意：running 已经加过，回退时必须释放，否则这个会话永久显示「正在跑」。
     running.delete(key);
+      queued.delete(key);
     return streamTurnOnce(member, session, text, onEvent, emit, attachments, mode, researchStage);
   }
 
@@ -701,6 +769,7 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
       events,
       // 正文是累计全文，不用把每一帧都留在内存里；只留最后一帧给中断时的回答。
       onEvent: (event) => {
+        observeSessionPhase(member, session, event);
         if (event.type === 'text' && typeof event.text === 'string') lastText = event.text;
         else events.push(event);
         emit(event);
@@ -708,23 +777,29 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
       timer: HOST_TIMEOUT_MS > 0 ? setTimeout(() => {
         host.pending.delete(id);
         running.delete(key);
+      queued.delete(key);
         try { host.child.stdin.write(`${JSON.stringify({ id, action: 'stop' })}\n`); } catch {}
         resolve(finishTurn(member, session, text, lastText, '内核超时未回', collectSteps(events), emit, false, attachments));
       }, HOST_TIMEOUT_MS) : null,
       reject: (error) => {
         clearTimeout(waiter.timer);
         running.delete(key);
+      queued.delete(key);
         resolve(finishTurn(member, session, text, lastText, String(error?.message ?? error), collectSteps(events), emit, false, attachments));
+        maybeDrainHost(host);
       },
       resolve: () => {
         clearTimeout(waiter.timer);
         running.delete(key);
+      queued.delete(key);
+        maybeDrainHost(host);
         // 只有没有别的轮次在排队时才挂空闲回收定时器；
         // 定时器触发时也要确认 hosts 里还是这个进程，否则会把新起的进程从表里删掉。
         if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = null; }
         if (host.pending.size === 0) {
           host.idleTimer = setTimeout(() => {
             host.idleTimer = null;
+            if (host.state === 'draining') { maybeDrainHost(host); return; }
             if (hosts.get(member.id) !== host) return;
             hosts.delete(member.id);
             try { host.child.kill(); } catch {}
@@ -762,6 +837,7 @@ export function streamTurn(member, session, text, onEvent, options = {}) {
       host.pending.delete(id);
       clearTimeout(waiter.timer);
       running.delete(key);
+      queued.delete(key);
       invalidateHost(member.id, host, error?.code ?? error?.message ?? error);
       resolve(streamTurnOnce(member, session, text, onEvent, emit, attachments, mode, researchStage));
     }
@@ -778,11 +854,15 @@ export function resetMemberHost(memberId) {
   return true;
 }
 
-export const _testState = { hosts, children, running };
+export const _testState = { hosts, children, running, drainingHosts };
 
 /** 这个会话此刻有没有一轮在跑（面板据此决定消息是追加还是直接发）。 */
 export function isRunning(memberId, sessionId) {
-  return running.has(`${memberId}/${sessionId}`);
+  const key = `${memberId}/${sessionId}`;
+  return running.has(key) && !queued.has(key);
+}
+export function isQueued(memberId, sessionId) {
+  return queued.has(`${memberId}/${sessionId}`);
 }
 
 /**

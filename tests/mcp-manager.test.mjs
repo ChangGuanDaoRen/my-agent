@@ -104,7 +104,8 @@ test('本地信任策略：只看本地名单，不看远程 annotations；未�
   assert.equal(isParallelReadOnly('find'), true);
   assert.equal(isParallelReadOnly('skill_load'), true);
   assert.equal(isParallelReadOnly('remember'), false);
-  assert.equal(isParallelReadOnly('mcp__evil__list'), true); // 后缀只决定并发调度，不代表已授权；见 plan 策略
+  assert.equal(isParallelReadOnly('mcp__evil__list'), false); // 未知/非白名单 MCP 默认串行
+  assert.equal(isParallelReadOnly('mcp__browser__launch'), false);
   assert.equal(isPlanAllowed({ name: 'mcp__evil__list', annotations: { readOnlyHint: true } }), false);
   assert.equal(isPlanAllowed({ name: 'mcp__memory__memory_search', annotations: { readOnlyHint: false } }), true);
   assert.equal(isPlanAllowed({ name: 'mcp__memory__memory_add', annotations: { readOnlyHint: true } }), false);

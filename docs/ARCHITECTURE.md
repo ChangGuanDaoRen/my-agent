@@ -64,6 +64,8 @@ my-agent（Agent Host）
 - my-agent 以 stdio MCP 启动 agent-toolkit，每个工作区一个进程；新接口 `--workspace <目录>`，兼容 `--workshop`。
 - 工作区数据根 `<workspace>/.agent-toolkit`（旧 `.my-workshop` 可读）；工作流目录 `<workspace>/workflows`（旧 `programs/` 兼容）；run 历史形状不变。
 - 模型配置通过环境变量传入：`AGENT_TOOLKIT_LLM_BASE_URL / LLM_KEY / LLM_MODEL / LLM_THINKING`（同时写 `MY_WORKSHOP_LLM_*` 旧兼容别名）；密钥只进子进程环境，不写 mcp 配置/日志。
+- 车间模型固定为 Gateway `workbuddy/deepseek-v4.1-flash` + 最高思考档位（`level=max`、`thinking:{type:'enabled'}`、`reasoning_effort:'max'`），不随委员会话所选模型/反代内核/提供方切换。
+- Host 其余固定用途模型：旁白、自动会话标题、上下文压缩摘要固定 Gateway `workbuddy/deepseek-v4.1-flash` + 最高思考档位（`thinkingLevel=max`，发 `thinking:{type:'enabled'}` 与 `reasoning_effort:'max'`）；会话主循环才使用委员选择的模型与档位。固定模型配置缺失时辅助调用按各自路径失败/缺席，不退回会话模型。
 - Workflow 输入输出：`$input.x` / `$steps.<id>.output.x`；`inspect/wait` 返回摘要，真值用 `result` 按步取；不确定外部结果 `OUTCOME_UNKNOWN` 不自动重试，续跑需 `acknowledgeUnknown`。
 
 ### 3.3 内置工具与文件安全边界
@@ -149,3 +151,12 @@ my-agent（Agent Host）
 - Host 用户 API（`/api/members/:id/goals/...`）调用 trusted 函数完成 `confirmGoal`、`selectStrategy`、`approvePlan`、`rejectPlan`、`recordCheckpoint` 与恢复。批准绑定 `goalRevision + strategyId + planRevision` 且 `scope=plan_execution`，不授予工具/目录权限；目标改动使旧确认/策略失效并把旧 Plan 标 `stale`（保留不删）。
 - Prompt Composer 注入当前会话 Goal/Strategy/Plan 摘要；规划模式提示词升级为 Goal Discovery 流程（一次只问一个最重要问题、信息足够即停、策略与计划分离、用户确认/批准边界、Plan 不等于 Workflow、执行后 checkpoint/replanning）。
 - 记录：`docs/GOALS.md` 与 `docs/WORKSPACE-CONTEXT.md`。
+
+## 2026-12-19 稳定性与执行安全设计补充
+
+- 工具执行采用持久状态机（`kernel/tool-journal.mjs` + `kernel/agent.mjs`）：每轮独立日志位于 `turns/<sessionId>/tools/<turnId>.json`；状态 `prepared/dispatching/dispatched/result_received/result_persisted` 与未决 `not_dispatched/failed_confirmed/cancel_requested/outcome_unknown`。持久化顺序为记录派发→执行→脱敏/治理/artifact→日志 `result_received`→写 canonical history→日志 `result_persisted`→才发 `tool_result`。恢复屏障在新轮模型调用前扫描旧日志：可恢复结果安全补写（按 tool_call_id 去重），未确认副作用阻断并禁止自动重试。
+- Turn Journal（`server/turn-journal.mjs`）与内核工具日志分目录保存，每轮独立文件保留历史证据；损坏/非法/读取失败明确区分，不再静默当作不存在。
+- Context Budget 是请求前强制门禁：每步调用模型前对实际消息（含图片/附件）与工具 Schema、输出预留、安全余量重算，超限先请求 Context Manager 压缩旧历史，仍超限则以 `CONTEXT_BUDGET_EXCEEDED` 阻止请求。原始 `kernel/<sid>.jsonl` 只追加，不被压缩改写。
+- Host 生命周期为 Generation + Drain：代码指纹变化时旧 generation 进入 draining（不接新请求、不杀在途任务），空闲后结束 stdin 优雅退出；新 generation 承担新请求。
+- 权限策略为严格白名单：restricted 只认已知 MCP 精确工具名，并行安全独立使用完全限定名白名单，`browser.launch` 是独立的受控例外；不信任远程 annotations/instructions。文件锁只在确认 owner PID 已退出时回收，并支持 fence 所有权校验；管理员提升进程启动与 taskkill 全异步。
+- MCP Client 支持 tools/list 分页与通知标脏（回合边界刷新）、多模态/嵌入资源/资源链接、outputSchema 基本校验与多工作区 Schema 一致性守卫；Prompt Composer 按 loadPolicy 装载，Trace 以 turnId/runId/stepId/callId 统一关联并仅记录 hash/来源摘要。

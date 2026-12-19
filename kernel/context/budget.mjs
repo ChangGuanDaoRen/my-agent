@@ -1,7 +1,7 @@
 // 上下文预算：按模型声明的 contextWindow / maxTokens 计算可用窗口、触发阈值与保留量。
 // 不能只看历史消息字符数：预算要覆盖 System Prompt、Rules/Persona/Skills、MCP 工具 Schema、
 // 历史消息、当前输入与输出预留。这里只做纯计算，I/O 在 store 与 manager 里。
-import { estimateCharsTokens, estimateToolsTokens, TOKEN_SOURCE_ESTIMATE } from './tokens.mjs';
+import { estimateCharsTokens, estimateMessagesTokens, estimateToolsTokens, TOKEN_SOURCE_ESTIMATE } from './tokens.mjs';
 
 export const COMPACT_FALLBACK_TRIGGER_TOKENS = 12000;
 export const COMPACT_FALLBACK_TRIGGER_BYTES = 80 * 1024;
@@ -84,5 +84,30 @@ export function buildContextBreakdown({
     estimatedInput,
     estimatedWindowRatio: budget.contextWindow ? estimatedInput / budget.contextWindow : null,
     source: TOKEN_SOURCE_ESTIMATE,
+  };
+}
+
+
+/** 真实请求预算（估算）：每次模型调用前对实际 messages（含附件/图片）、工具 Schema、输出预留与安全余量统一计算。 */
+export function evaluateRequestBudget({ llm = {}, messages = [], tools = [], safetyRatio = 0.02 } = {}) {
+  const budget = compactBudget(llm);
+  const messageTokens = estimateMessagesTokens(messages);
+  const toolTokens = estimateToolsTokens(tools);
+  const outputReserve = Number.isFinite(Number(llm.maxTokens)) && Number(llm.maxTokens) > 0 ? Math.floor(Number(llm.maxTokens)) : 0;
+  const window = budget.contextWindow;
+  const safetyMargin = window ? Math.ceil(window * Math.max(0, Math.min(0.1, Number(safetyRatio) || 0))) : 0;
+  const total = messageTokens + toolTokens + outputReserve + safetyMargin;
+  const over = window ? total > window : false;
+  return {
+    ok: !over,
+    window,
+    messageTokens,
+    toolTokens,
+    outputReserve,
+    safetyMargin,
+    total,
+    overBy: over ? total - window : 0,
+    source: TOKEN_SOURCE_ESTIMATE,
+    note: '本地估算（非提供方真实 token 计数）；超过窗口时必须在请求前压缩或阻止请求，不能静默发送。',
   };
 }

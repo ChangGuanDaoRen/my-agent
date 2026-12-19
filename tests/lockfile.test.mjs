@@ -53,10 +53,10 @@ test('锁被活进程持有时：等锁超时按 onLocked 报错（不抢锁）'
   await fs.rm(lock, { force: true });
 });
 
-test('mtime 过期的残留锁可被回收', async () => {
+test('mtime 过期且持有进程已死的残留锁可被回收', async () => {
   const dir = await tempDir();
   const lock = path.join(dir, 'c.lock');
-  await fs.writeFile(lock, JSON.stringify({ token: 'old', pid: process.pid, at: 0 }), 'utf8');
+  await fs.writeFile(lock, JSON.stringify({ token: 'old', pid: 2_000_000_001, at: 0 }), 'utf8');
   const old = new Date(Date.now() - 60_000);
   await fs.utimes(lock, old, old);
   const value = await withFileLock(lock, () => 'got', { timeoutMs: 500, staleMs: 1000 });
@@ -106,7 +106,7 @@ test('释放校验所有权：锁被换主之后，原持有者不会删掉新�
 test('两个进程同时回收同一把过期锁：只有一个成功，两个请求都最终拿到锁且不重叠', async () => {
   const dir = await tempDir();
   const lock = path.join(dir, 'g.lock');
-  await fs.writeFile(lock, JSON.stringify({ token: 'stale', pid: process.pid, at: 0 }), 'utf8');
+  await fs.writeFile(lock, JSON.stringify({ token: 'stale', pid: 2_000_000_002, at: 0 }), 'utf8');
   const old = new Date(Date.now() - 60_000);
   await fs.utimes(lock, old, old);
   let active = 0;
@@ -121,7 +121,9 @@ test('两个进程同时回收同一把过期锁：只有一个成功，两个�
   assert.equal(maxActive, 1);
 });
 
-test('isStaleLock：新鲜且持有者存活的锁不算过期', () => {
+test('isStaleLock：持有者存活时即使 mtime 老也不算过期；确认死亡才可回收', () => {
   assert.equal(isStaleLock({ mtimeMs: Date.now(), info: { pid: process.pid }, staleMs: 10000 }), false);
-  assert.equal(isStaleLock({ mtimeMs: Date.now() - 20000, info: { pid: process.pid }, staleMs: 10000 }), true);
+  assert.equal(isStaleLock({ mtimeMs: Date.now() - 20000, info: { pid: process.pid }, staleMs: 10000 }), false, '活着但心跳延迟不能抢锁');
+  assert.equal(isStaleLock({ mtimeMs: Date.now() - 20000, info: { pid: 2_000_000_003 }, staleMs: 10000 }), true);
+  assert.equal(isStaleLock({ mtimeMs: Date.now() - 20000, info: null, staleMs: 10000 }), false, '锁内容损坏/缺失不能默认回收');
 });

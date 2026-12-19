@@ -174,6 +174,8 @@ async function serve(memberDir) {
       return;
     }
     if (req.sessionId) queuedSessions.add(req.sessionId);
+    // 排队是明确状态，不等于已经开始执行/正在调用模型。
+    emit({ id: req.id ?? 'turn', type: 'status', phase: 'queued', sessionId: req.sessionId ?? '' });
     queue = queue.then(() => {
       if (req.sessionId) {
         queuedSessions.delete(req.sessionId);
@@ -184,6 +186,7 @@ async function serve(memberDir) {
           return undefined;
         }
       }
+      emit({ id: req.id ?? 'turn', type: 'status', phase: 'running', sessionId: req.sessionId ?? '' });
       return handleRequest(req);
     }).catch((error) => {
       emit({ type: 'final', reason: { kind: 'error' }, text: '', error: String(error?.message ?? error) });

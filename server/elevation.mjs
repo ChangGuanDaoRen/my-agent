@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { permissionLevelOf, PERMISSION_LEVELS } from '../kernel/permissions.mjs';
 
 export const ELEVATION_DISCOVERY = 'elevation-runtime.json';
@@ -49,19 +49,64 @@ export function processAlive(pid) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** 异步运行子进程并收集结果（不阻塞事件循环）；超时会结束子进程。 */
+function spawnCollect(command, args, { timeoutMs = 5000, windowsHide = true } = {}) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    let child;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    try {
+      child = spawn(command, args, { windowsHide, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ status: null, stdout: '', stderr: '', error });
+      return;
+    }
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch { /* ignore */ }
+      done({ status: null, stdout, stderr, timedOut, error: new Error(`SPAWN_TIMEOUT:${command}`) });
+    }, timeoutMs) : null;
+    timer?.unref?.();
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => { stdout = `${stdout}${chunk}`.slice(-8000); });
+    child.stderr?.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-8000); });
+    child.on('error', (error) => done({ status: null, stdout, stderr, error }));
+    child.on('close', (code) => done({ status: code, stdout, stderr, ...(timedOut ? { timedOut: true } : {}) }));
+  });
+}
+
 /**
- * 结束整棵进程树，并等它真的退出。返回 { ok, exited, taskkill }。
- * 只用 Windows：taskkill /T /F 杀子孙进程；同步等它跑完，再看进程是否真的没了。
+ * 结束整棵进程树，并等它真的退出。全部异步（spawn 代替 spawnSync），不阻塞主事件循环。
+ * 返回 { ok, exited, taskkill }；只有 target 确实不存活时才 exited=true。
  */
-export async function killProcessTree(pid, { graceMs = 3000, taskkillTimeoutMs = 5000, spawnKill = spawnSync } = {}) {
+export async function killProcessTree(pid, { graceMs = 3000, taskkillTimeoutMs = 5000, spawnKill = null } = {}) {
   const target = Number(pid);
   if (!Number.isInteger(target) || target <= 0) return { ok: true, exited: true, taskkill: null };
   let taskkill = null;
   if (process.platform === 'win32') {
-    const result = spawnKill('taskkill', ['/pid', String(target), '/T', '/F'], {
-      windowsHide: true, timeout: taskkillTimeoutMs, encoding: 'utf8',
-    });
-    taskkill = { status: result?.status ?? null, error: result?.error ? String(result.error.message ?? result.error) : null };
+    const args = ['/pid', String(target), '/T', '/F'];
+    const opts = { windowsHide: true, timeout: taskkillTimeoutMs, encoding: 'utf8' };
+    try {
+      const result = spawnKill
+        ? await Promise.resolve(spawnKill('taskkill', args, opts))
+        : await spawnCollect('taskkill', args, { timeoutMs: taskkillTimeoutMs, windowsHide: true });
+      taskkill = {
+        status: result?.status ?? null,
+        ...(result?.error ? { error: String(result.error.message ?? result.error) } : {}),
+        ...(result?.timedOut ? { timedOut: true } : {}),
+      };
+    } catch (error) {
+      taskkill = { status: null, error: String(error?.message ?? error) };
+    }
   } else {
     try { process.kill(target, 'SIGKILL'); } catch { /* 已退出 */ }
   }
@@ -211,10 +256,9 @@ export async function startElevatedWorker({
         `$p = Start-Process -FilePath ${shellQuote(nodePath)} -ArgumentList @(${args.map(shellQuote).join(',')}) -Verb RunAs -WindowStyle Hidden -PassThru`,
         `Write-Output $p.Id`,
       ].join('; ');
-      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: Math.min(timeoutMs, 120_000),
+      // 异步启动 PowerShell：UAC 弹窗/等待期间不能卡住 panel server 的事件循环。
+      const result = await spawnCollect('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+        timeoutMs: Math.min(timeoutMs, 120_000), windowsHide: true,
       });
       if (result.error) throw new Error(`ELEVATION_LAUNCH_FAILED:${result.error.message ?? result.error}`);
       if (result.status !== 0) {
@@ -265,7 +309,7 @@ export async function stopElevatedTurn(memberDir, sessionId) {
  * 关闭提升运行环境。返回 { ok, stopped, pid, state }：
  * stopped 才是「进程真的没了」；只有 ok 不能说明进程已停。
  */
-export async function shutdownElevated(memberDir, { spawnKill = spawnSync, graceMs = 3000 } = {}) {
+export async function shutdownElevated(memberDir, { spawnKill = null, graceMs = 3000 } = {}) {
   const data = readElevationDiscovery(memberDir);
   if (!data) {
     forgetElevationToken(memberDir);
@@ -359,7 +403,7 @@ export async function callElevatedTurn({ memberDir, payload, onEvent, signal } =
 
 export async function switchMemberPermission({
   member, memberDir, root, permissionLevel, confirm = false, workerPath = null, nodePath = process.execPath, timeoutMs = 45_000,
-  spawnKill = spawnSync,
+  spawnKill = null,
 }) {
   if (!member) throw new Error('PERMISSION_MEMBER_REQUIRED:切换权限档位需要委员');
   if (!PERMISSION_LEVELS.includes(permissionLevel)) throw new Error(`PERMISSION_LEVEL_INVALID:${permissionLevel}`);

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
-const src = fs.readFileSync(path.join(ROOT, 'public', 'assets', 'member.js'), 'utf8');
+const src = fs.readFileSync(path.join(ROOT, 'public', 'assets', 'member.js'), 'utf8').replace(/\r\n?/g, '\n');
 
 test('队列 chip：内核取走事件（steer_applied/followup_started）+ 工具/状态事件后节流刷新，空队列隐藏', () => {
   const handleStart = src.indexOf('function handle(event)');

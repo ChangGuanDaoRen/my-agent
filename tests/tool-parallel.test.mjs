@@ -56,10 +56,10 @@ const llmFor = (baseUrl) => ({
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test('白名单只看本地策略：内置只读与 MCP 只读动词并行，写与未知动词不并行', () => {
-  for (const name of ['read', 'ls', 'grep', 'glob', 'find', 'search_sessions', 'memory_search', 'skill_load', 'handoff_read', 'mcp__my-workshop__list', 'mcp__my-workshop__inspect', 'mcp__my-workshop__wait', 'mcp__my-workshop__validate_program', 'mcp__my-workshop__stats']) {
+  for (const name of ['read', 'ls', 'grep', 'glob', 'find', 'search_sessions', 'memory_search', 'skill_load', 'handoff_read', 'mcp__memory__memory_search', 'mcp__github__github_get_repo', 'mcp__machine__machine_get', 'mcp__search__search', 'mcp__browser__doctor']) {
     assert.equal(isParallelReadOnly(name), true, name);
   }
-  for (const name of ['write', 'edit', 'remember', 'memory_add', 'mcp__my-workshop__run_inline', 'mcp__my-workshop__cancel', 'mcp__my-workshop__resume', 'mcp__other__do_anything']) {
+  for (const name of ['write', 'edit', 'remember', 'memory_add', 'mcp__my-workshop__list', 'mcp__my-workshop__run_inline', 'mcp__other__list', 'mcp__browser__launch', 'mcp__agent-toolkit__list', 'mcp__evil__list']) {
     assert.equal(isParallelReadOnly(name), false, name);
   }
 });

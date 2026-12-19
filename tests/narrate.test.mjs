@@ -11,11 +11,16 @@ import path from 'node:path';
 
 // loadModel 会读仓库根的 models.json 与 vault，这里指到一个临时目录，避免碰到真密钥。
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'my-agent-narrate-'));
-fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify({
+const MODELS_FIXED = {
   providers: {
     fake: { displayName: '假服务', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test-only', models: [{ id: 'fake-1' }] },
+    'ai-gateway-hub': {
+      displayName: 'AI Gateway Hub', baseURL: 'http://127.0.0.1:18787/v1', apiKey: 'test-only',
+      models: [{ id: 'workbuddy/deepseek-v4.1-flash', reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high', max: 'max' } }],
+    },
   },
-}));
+};
+fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify(MODELS_FIXED));
 fs.writeFileSync(path.join(home, 'vault.json'), JSON.stringify({ env: {} }));
 process.env.MY_AGENT_HOME = home;
 process.env.MY_KEY_DIR = home;
@@ -76,6 +81,9 @@ test('一个思考轮次里的多个工具只发一次请求，内容含结果',
 
   assert.equal(await waitFor(() => got.length >= 1), true, '第一句旁白没上屏');
   assert.equal(seen.length, 1, '一个循环应该只发一次请求');
+  assert.equal(seen[0].model, 'workbuddy/deepseek-v4.1-flash', '旁白固定走 Gateway DeepSeek Flash，不跟委员模型');
+  assert.deepEqual(seen[0].thinking, { type: 'enabled' });
+  assert.equal(seen[0].reasoning_effort, 'max');
 
   const ask = seen[0].messages[1].content;
   assert.match(ask, /改完跑自测/);
@@ -127,10 +135,19 @@ test('旁白默认关闭：未显式开启（member.narration !== true）就不�
   delete process.env.MY_AGENT_NARRATE;
 });
 
-test('模型配置不全时旁白缺席，但不抛错', async () => {
-  const narrator = createNarrator({ member: { id: 'm-x', model: { provider: 'nope', model: 'nope' } }, session: { id: 's-x' }, text: '随便', emit: () => {} });
-  narrator.observe({ type: 'tool_call', callId: 'c9', tool: 'ls', input: {} });
-  narrator.observe({ type: 'status', phase: 'step_start', step: 2 });
-  assert.equal(takeNarration({ id: 'm-x' }, { id: 's-x' }), null);
-  narrator.close();
+test('固定 Gateway 模型配置缺失时旁白缺席，但不抛错、也不退回委员模型', async () => {
+  fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify({ providers: { fake: MODELS_FIXED.providers.fake } }));
+  try {
+    const seen = [];
+    installFetch(seen);
+    const narrator = createNarrator({ member: { id: 'm-x', model: { provider: 'fake', model: 'fake-1' } }, session: { id: 's-x' }, text: '随便', emit: () => {} });
+    narrator.observe({ type: 'tool_call', callId: 'c9', tool: 'ls', input: {} });
+    narrator.observe({ type: 'status', phase: 'step_start', step: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(seen.length, 0, '缺少固定模型配置时不能退回委员当前模型');
+    assert.equal(takeNarration({ id: 'm-x' }, { id: 's-x' }), null);
+    narrator.close();
+  } finally {
+    fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify(MODELS_FIXED));
+  }
 });

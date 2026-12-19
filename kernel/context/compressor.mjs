@@ -47,6 +47,9 @@ export async function summarizeMessages(messages, llm, { signal, emit, onUsage }
       baseUrl: llm.baseUrl,
       apiKey: llm.apiKey,
       model: llm.model,
+      // 摘要模型（固定 Gateway DeepSeek Flash 最高思考）的档位也要原样发出，不能只传 baseUrl/model。
+      thinkingType: llm.thinkingType,
+      reasoningEffort: llm.reasoningEffort,
       thinking: llm.thinking,
       messages: [
         { role: 'system', content: SUMMARY_SYSTEM_PROMPT },

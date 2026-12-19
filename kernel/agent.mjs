@@ -3,15 +3,17 @@
 //   session / status / thinking / text / tool_call / tool_result / final
 // 约定：thinking 是增量（前端追加），text 是累计全文（前端覆盖）。
 import { streamChat } from './llm.mjs';
+import { loadModel, AUX_MODEL } from './model.mjs';
 import { createRuntime } from './mcp/manager.mjs';
 import { isParallelReadOnly, isPlanAllowed, isToolAllowedForMember } from './mcp/policy.mjs';
 import { permissionLevelOf } from './permissions.mjs';
 import { composeSystemPrompt } from './prompt/composer.mjs';
 import { sessionExecutionContext, redactSensitiveText } from './execution-context.mjs';
-import { appendHistoryLocked, sessionFile, appendEvent } from './session.mjs';
+import { appendHistoryLocked, sessionFile, appendEvent, loadHistory } from './session.mjs';
 import { loadActiveLine } from './conversation.mjs';
 import { defaultHookRegistry } from './hooks.mjs';
 import { queueFileOf, takeQueue, appendQueueMany } from './queue.mjs';
+import { createToolJournal, listToolJournals, writeToolJournalData, UNSAFE_RECOVERY_STATES, resultDigest } from './tool-journal.mjs';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import pathMod from 'node:path';
@@ -165,6 +167,20 @@ export function scrubToolInput(value, depth = 0) {
   if (typeof value === 'string') return redactSensitiveText(value);
   return value;
 }
+/** 写入模型历史/日志前对 tool_calls 参数做敏感字段脱敏（真正执行仍用未脱敏 args）。 */
+function persistedToolCalls(calls = []) {
+  return (Array.isArray(calls) ? calls : []).map((call) => {
+    const raw = String(call?.function?.arguments ?? '');
+    let safe = raw;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) safe = JSON.stringify(scrubToolInput(parsed));
+      else safe = redactSensitiveText(raw);
+    } catch { safe = redactSensitiveText(raw); }
+    return { ...call, function: { ...call.function, arguments: safe } };
+  });
+}
+
 // 同一工具 + 同一参数连续调用超过这个次数就判空转。2026-12-13 按用户令关掉（Infinity）；
 // 这条是 2026-12-11 一轮里 memory_context 同参被调了 145 次之后才加的。
 const TOOL_REPEAT_LIMIT = Infinity;
@@ -362,7 +378,7 @@ function withVision(text, model, attachmentList, declared) {
 // 自动压缩、手动压缩、恢复与活动投影都归 kernel/context/；原文（kernel/<sid>.jsonl）不再被压缩改写。
 // 这里保留旧导出（compactBudget / flattenForSummary）给既有调用与测试。
 export { compactBudget, flattenForSummary } from './context/index.mjs';
-import { prepareActiveContext, buildContextBreakdown, estimateMessagesTokens, buildContextPlan, partsFromPromptSections, governToolOutput } from './context/index.mjs';
+import { prepareActiveContext, buildContextBreakdown, estimateMessagesTokens, buildContextPlan, partsFromPromptSections, governToolOutput, evaluateRequestBudget } from './context/index.mjs';
 
 /**
  * 本轮用量累加器：一步一次请求，每次都要把这一步的 usage 加进来。
@@ -389,8 +405,99 @@ function addUsage(total, usage) {
   total.steps += 1;
 }
 
+
+/** 日志里保存可恢复的 tool 消息；图片 base64 不落日志，只留 artifact 说明。 */
+function journalToolMessage(built) {
+  const content = built?.content;
+  if (typeof content === 'string') return { role: 'tool', content };
+  if (Array.isArray(content)) {
+    const parts = content.map((part) => (part?.type === 'image_url'
+      ? { type: 'text', text: '（图片附件未在恢复日志中重复内联，请查看对应 temp/mcp-results/images 文件）' }
+      : part));
+    return { role: 'tool', content: parts };
+  }
+  return { role: 'tool', content: String(content ?? '') };
+}
+
+function noteToolMessage(callId, text) {
+  return { role: 'tool', tool_call_id: callId, content: String(text ?? '') };
+}
+
+/**
+ * 恢复屏障：在新轮模型调用前检查以前轮次未解决的工具调用。
+ * result_received/not_dispatched/failed_confirmed 可幂等补写历史；outcome_unknown 等未确认副作用阻断自动继续。
+ */
+export async function recoverToolJournals({ memberDir, sessionId, lineId = 'main', excludeTurnId = '' } = {}) {
+  const messages = loadHistory(memberDir, sessionId);
+  const have = new Set(messages.filter((m) => m?.role === 'tool' && m.tool_call_id).map((m) => String(m.tool_call_id)));
+  const recovered = [];
+  const blocked = [];
+  const journals = listToolJournals(memberDir, sessionId);
+  for (const item of journals) {
+    if (excludeTurnId && item.turnId === excludeTurnId) continue;
+    if (!item.ok) {
+      if (item.code === 'MISSING') continue;
+      throw Object.assign(new Error(`TOOL_JOURNAL_CORRUPT:${item.turnId}:${item.code}`), { code: 'TOOL_JOURNAL_CORRUPT', turnId: item.turnId, detail: item.error ?? '' });
+    }
+    const data = item.data;
+    let changed = false;
+    for (const [callId, entry] of Object.entries(data.calls ?? {})) {
+      const state = entry.state;
+      const stored = entry.resultMessage && typeof entry.resultMessage.content !== 'undefined'
+        ? { role: 'tool', tool_call_id: callId, content: entry.resultMessage.content }
+        : null;
+      if (state === 'result_received' || state === 'not_dispatched' || state === 'failed_confirmed') {
+        if (!have.has(callId)) {
+          const fallback = state === 'not_dispatched'
+            ? '本轮中止：工具没有派发（未执行，无副作用）'
+            : (state === 'failed_confirmed' ? '工具执行失败（已确认未产生未决副作用）' : '工具结果已收到，正在从持久日志恢复历史');
+          const msg = stored ?? noteToolMessage(callId, fallback);
+          await appendHistoryLocked(memberDir, sessionId, [msg], { lineId });
+          have.add(callId);
+          recovered.push({ turnId: item.turnId, callId, state });
+        }
+        entry.historyPersisted = true;
+        if (state === 'result_received') entry.state = 'result_persisted';
+        changed = true;
+        continue;
+      }
+      if (state === 'result_persisted') {
+        if (!have.has(callId) && stored) {
+          await appendHistoryLocked(memberDir, sessionId, [stored], { lineId });
+          have.add(callId);
+        }
+        continue;
+      }
+      if (UNSAFE_RECOVERY_STATES.has(state)) {
+        if (!entry.acknowledged) {
+          blocked.push({ turnId: item.turnId, callId, tool: entry.tool ?? '', state });
+          continue;
+        }
+        if (!have.has(callId)) {
+          const msg = stored ?? noteToolMessage(callId, '工具执行结果未知（已由用户核实后继续；不要自动重试原操作）');
+          await appendHistoryLocked(memberDir, sessionId, [msg], { lineId });
+          have.add(callId);
+          recovered.push({ turnId: item.turnId, callId, state: 'outcome_unknown_acknowledged' });
+          changed = true;
+        }
+      }
+    }
+    if (changed) writeToolJournalData(memberDir, sessionId, item.turnId, data);
+  }
+  if (blocked.length > 0) {
+    const ids = blocked.map((b) => `${b.callId}(${b.state})`).join(',');
+    throw Object.assign(new Error(`TOOL_OUTCOME_UNKNOWN:以下工具已派发但结果未确认，禁止自动重试/继续：${ids}`), {
+      code: 'TOOL_OUTCOME_UNKNOWN', blocked,
+    });
+  }
+  return { recovered, blocked };
+}
+
 export async function runTurn({ member, memberDir, sessionId, text, attachments, emit, signal, llm, runtime, mode, researchStage }) {
   const startedAt = Date.now();
+  const turnId = `turn-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  let toolJournal = null;
+  let runSequence = 0;
   // 本轮从一开始就建累加器：历史压缩也算钱，压缩请求的 usage 也计进来。
   const turnUsage = newUsageTotal();
   // 这个会话的运行中队列：服务器写、这里在回合边界取
@@ -398,25 +505,41 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   const requestedPlan = mode === 'plan' || mode === 'research_plan';
   const planMode = requestedPlan;
   const planStage = researchStage === 'planning' ? 'planning' : 'research';
-  emit({ type: 'status', phase: 'turn_start', turn: 1, at: startedAt, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
-  appendEvent(memberDir, sessionId, { type: 'turn/start', turn: 1, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
+  emit({ type: 'status', phase: 'turn_start', turnId, turn: 1, at: startedAt, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
+  appendEvent(memberDir, sessionId, { type: 'turn/start', turnId, turn: 1, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
 
   const ownRuntime = runtime === undefined;
   const executionContext = member.executionContext ?? sessionExecutionContext(member, sessionId);
   const turnMember = executionContext ? { ...member, executionContext } : member;
   const active = runtime ?? await createRuntime({ member: turnMember, memberDir, emit, getSessionId: () => sessionId });
+  if (typeof active.refreshTools === 'function') {
+    try {
+      const changes = await active.refreshTools();
+      if (changes.added?.length || changes.updated?.length || changes.removed?.length) {
+        emit({ type: 'status', phase: 'mcp_tools_refreshed', added: changes.added.length, updated: changes.updated.length, removed: changes.removed.length });
+      }
+    } catch (error) {
+      emit({ type: 'status', phase: 'mcp_tools_refresh_failed', error: String(error?.message ?? error).slice(0, 200) });
+    }
+  }
   const tools = active.tools;
   const roleAllowed = tools.filter((tool) => isToolAllowedForMember(tool, turnMember));
   const availableTools = planMode ? roleAllowed.filter((tool) => isPlanAllowed(tool, { stage: planStage })) : roleAllowed;
 
   // 上下文管理：先算活动投影；到阈值时由 Context Manager 自动压缩较早历史（原文保留、摘要失败不改上下文）。
   // 会话行（conversation line）：只把当前活动行的消息交给模型；编辑/截断/分支后这里自动看到新投影。
-  const activeLine = loadActiveLine(memberDir, sessionId);
+  let activeLine = loadActiveLine(memberDir, sessionId);
   const lineId = activeLine.lineId;
+  // 恢复屏障必须在任何模型请求之前：已派发未确认结果不允许自动重试/继续。
+  const recoveredJournals = await recoverToolJournals({ memberDir, sessionId, lineId, excludeTurnId: turnId });
+  if (recoveredJournals.recovered.length > 0) activeLine = loadActiveLine(memberDir, sessionId);
+  toolJournal = createToolJournal({ memberDir, memberId: member?.id ?? '', sessionId, turnId });
   // Hooks：生命周期扩展点（默认注册表为空；失败/超时不破坏主流程，不能修改权限）。
   await defaultHookRegistry.run('turn.started', { memberId: member?.id ?? '', sessionId, lineId, mode: planMode ? 'research_plan' : 'normal' });
+  // 上下文摘要固定用 Gateway DeepSeek Flash + 最高思考档位（max）；固定配置不可用时传 null（跳过摘要，不退回会话模型）。
+  const summaryLlm = (() => { try { return loadModel({ model: { ...AUX_MODEL } }); } catch { return null; } })();
   const historyTask = prepareActiveContext({
-    memberDir, sessionId, llm, emit, signal, branchId: lineId, activeMessages: activeLine.messages,
+    memberDir, sessionId, llm, summaryLlm, emit, signal, branchId: lineId, activeMessages: activeLine.messages,
     onUsage: (usage) => addUsage(turnUsage, usage),
   });
   const [contextResult, composed] = await Promise.all([
@@ -443,8 +566,18 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   let system = composed.text;
   // Prompt 结构摘要（只记 section 名/来源/长度/估算 token 与指纹，不落正文，不含密钥；见 /prompt-diagnostics）
   try {
+    const toolSchemaHashes = {};
+    for (const tool of availableTools) {
+      const schema = JSON.stringify(tool.parameters ?? {});
+      toolSchemaHashes[tool.name] = crypto.createHash('sha1').update(schema).digest('hex').slice(0, 12);
+    }
     appendEvent(memberDir, sessionId, {
       type: 'prompt/structure',
+      turnId,
+      composerVersion: composed.meta.version ?? null,
+      permissionLevel: permissionLevelOf(turnMember),
+      researchPlan: composed.meta.researchPlan ?? null,
+      toolSchemaHashes,
       sections: composed.meta.sections ?? [],
       totalChars: composed.meta.totalChars ?? system.length,
       totalTokens: composed.meta.totalTokens ?? null,
@@ -538,11 +671,13 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   let lastToolName = '';
   let consecutiveSameTool = 0;
   let turnError = null;
+  let lastRequestBudget = null;
   let firstTokenAt = null;
   let completed = false;
   // 已经发给模型、但还没回填结果的 tool_call id。中途报错（重复调用、连续调用）时
   // 必须给它们补一条错误结果，否则历史里会留下没有结果的 tool_calls，下一轮上游直接拒。
   let pendingToolCalls = new Set();
+  const pendingCallMeta = new Map();
 
   const drainSteering = async () => {
     let items = [];
@@ -565,15 +700,56 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
     return items.length;
   };
 
+  // 每次真正调用模型前按当前请求重新计算预算；超预算先压缩旧历史，仍超则阻止请求（不发超预算请求）。
+  const enforceRequestBudget = async ({ runId, stepId } = {}) => {
+    let evaluated = evaluateRequestBudget({ llm, messages: messagesForWire(messages, llm), tools: chatTools });
+    lastRequestBudget = evaluated;
+    if (evaluated.ok) return evaluated;
+    emit({
+      type: 'status', phase: 'context_over_budget', turnId, runId, stepId,
+      window: evaluated.window, totalUsed: evaluated.total, overBy: evaluated.overBy, source: evaluated.source,
+    });
+    try {
+      const compacted = await prepareActiveContext({
+        memberDir, sessionId, llm, summaryLlm, emit, signal, branchId: lineId, force: true,
+        onUsage: (usage) => addUsage(turnUsage, usage),
+      });
+      if (compacted.info?.compacted) {
+        messages.splice(0, messages.length, ...(typeof system === 'string' && system.trim() !== '' ? [{ role: 'system', content: system }] : []), ...compacted.messages);
+        contextEstimate.compacted = true;
+        contextEstimate.blockId = compacted.info.blockId ?? null;
+        contextEstimate.compressedTokens = compacted.info.compressedTokens ?? null;
+        contextEstimate.recentTokens = compacted.info.recentTokens ?? null;
+        contextEstimate.activeMessages = messages.length;
+      }
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      emit({ type: 'status', phase: 'compact_failed', reason: 'budget_enforcement', error: String(error?.message ?? error).slice(0, 300), turnId, runId, stepId });
+    }
+    evaluated = evaluateRequestBudget({ llm, messages: messagesForWire(messages, llm), tools: chatTools });
+    lastRequestBudget = evaluated;
+    if (!evaluated.ok) {
+      appendEvent(memberDir, sessionId, { type: 'context/budget_blocked', turnId, runId, stepId, ...evaluated });
+      emit({ type: 'status', phase: 'context_budget_blocked', turnId, runId, stepId, window: evaluated.window, totalUsed: evaluated.total, overBy: evaluated.overBy, source: evaluated.source });
+      throw Object.assign(new Error(`CONTEXT_BUDGET_EXCEEDED:估算输入 ${evaluated.total} tokens 超过窗口 ${evaluated.window}（消息 ${evaluated.messageTokens} + 工具 ${evaluated.toolTokens} + 输出预留 ${evaluated.outputReserve} + 安全余量 ${evaluated.safetyMargin}）；已尝试压缩仍无法容纳`), {
+        code: 'CONTEXT_BUDGET_EXCEEDED', budget: evaluated,
+      });
+    }
+    return evaluated;
+  };
+
   try {
     const maxSteps = Number.isInteger(llm.maxSteps) && llm.maxSteps > 0 ? llm.maxSteps : DEFAULT_MAX_STEPS;
     for (step = 1; step <= maxSteps; step += 1) {
       if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
+      runSequence += 1;
+      const runId = `run-${step}-${runSequence}`;
+      const stepId = `step-${step}`;
       // 回合边界：吃「运行中追加的指令」。上一轮的工具结果都已回填，
       // assistant(tool_calls) 与 tool 成对，这时插 user 消息不会打断配对。
       // 放在请求前而不是流式途中：普通工具调用不假装能被打断。
       await drainSteering();
-      emit({ type: 'status', phase: 'step_start', turn: 1, step });
+      emit({ type: 'status', phase: 'step_start', turn: 1, step, turnId, runId, stepId });
       const stepStartedAt = Date.now();
 
       const calls = new Map();
@@ -583,6 +759,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       let stepReasoning = '';
       let stepSummary = '';
       await defaultHookRegistry.run('beforeModelCall', { step, model: llm.model, messageCount: messages.length, toolCount: chatTools.length });
+      await enforceRequestBudget({ runId, stepId });
 
       for await (const chunk of streamChat({
         baseUrl: llm.baseUrl,
@@ -642,11 +819,11 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       }
 
       if (stepUsage) { addUsage(turnUsage, stepUsage); stepUsage = null; }
-      emit({ type: 'status', phase: 'step_end', turn: 1, step, usage: lastUsage ?? undefined });
+      emit({ type: 'status', phase: 'step_end', turn: 1, step, turnId, runId, stepId, usage: lastUsage ?? undefined });
       await defaultHookRegistry.run('afterModelResponse', { step, textChars: stepText.length, hasToolCalls: calls.size > 0, usage: lastUsage ?? null });
-      appendEvent(memberDir, sessionId, { type: 'step/end', step, usage: lastUsage ?? null, ms: Date.now() - stepStartedAt });
+      appendEvent(memberDir, sessionId, { type: 'step/end', step, turnId, runId, stepId, usage: lastUsage ?? null, ms: Date.now() - stepStartedAt });
       // 每一步的正文也落盘，别等整轮结束（面板重启会打断 finally）。
-      if (stepText !== '') appendEvent(memberDir, sessionId, { type: 'step/text', step, text: stepText });
+      if (stepText !== '') appendEvent(memberDir, sessionId, { type: 'step/text', step, turnId, runId, stepId, text: stepText });
 
       if (calls.size === 0) {
         // 交回正文的这一轮也要进历史，否则下一轮模型看不到自己上次回答了什么
@@ -695,11 +872,12 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const assistantMessage = withReasoning({
         role: 'assistant',
         content: stepText === '' ? null : stepText,
-        tool_calls: assistantCalls,
+        tool_calls: persistedToolCalls(assistantCalls),
       }, stepReasoning, llm);
       messages.push(assistantMessage);
       await appendHistoryLocked(memberDir, sessionId, [assistantMessage], { lineId });
       pendingToolCalls = new Set(assistantCalls.map((call) => call.id));
+      for (const call of assistantCalls) pendingCallMeta.set(call.id, { tool: call.function.name, runId, stepId });
 
       if (!signatureCount) signatureCount = new Map();
       for (const call of assistantCalls) {
@@ -725,36 +903,48 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       for (const { call, args } of toolCalls) {
         // 事件/日志里的参数副本脱敏（敏感字段打码、凭据形态打码）；真正执行仍用未脱敏的 args。
         const safeArgs = scrubToolInput(args);
-        emit({ type: 'tool_call', callId: call.id, tool: call.function.name, input: safeArgs, at: Date.now() });
+        emit({ type: 'tool_call', callId: call.id, tool: call.function.name, input: safeArgs, at: Date.now(), turnId, runId, stepId });
         appendEvent(memberDir, sessionId, {
-          type: 'tool/call', callId: call.id, tool: call.function.name,
+          type: 'tool/call', callId: call.id, tool: call.function.name, turnId, runId, stepId,
           input: JSON.stringify(safeArgs).slice(0, 600),
         });
       }
 
       const executeToolCall = async ({ call, args, argsError }) => {
         const toolStartedAt = Date.now();
+        const startedIso = new Date(toolStartedAt).toISOString();
+        const baseJournal = {
+          turnId, runId, stepId, callId: call.id, tool: call.function.name,
+          startedAt: startedIso, argsDigest: resultDigest(JSON.stringify(scrubToolInput(args ?? {}))),
+        };
         let resultText = '';
         let resultImages = [];
         let status = 'completed';
         // 参数坏了就不执行：回一条结构化 tool_result 让模型自己改，
         // 而不是把坏参数当空对象跑下去（可能触发工具的默认行为或误操作）。
         if (argsError) {
+          toolJournal.setCall(call.id, { ...baseJournal, state: 'failed_confirmed', status: 'error', finishedAt: new Date().toISOString() });
           return { call, status: 'error', resultText: argsError, resultImages, ms: Date.now() - toolStartedAt };
         }
         const tool = chatTools.find((item) => item.name === call.function.name);
         if (!tool) {
           status = 'error';
           resultText = `没有这个工具：${call.function.name}`;
+          toolJournal.setCall(call.id, { ...baseJournal, state: 'failed_confirmed', status: 'error', finishedAt: new Date().toISOString() });
         } else {
           await defaultHookRegistry.run('beforeToolCall', { callId: call.id, tool: call.function.name });
+          if (signal?.aborted) {
+            toolJournal.setCall(call.id, { ...baseJournal, state: 'not_dispatched', status: 'error', finishedAt: new Date().toISOString() });
+            throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
+          }
+          // 派发前先持久化 dispatching / dispatched：进程崩溃后恢复屏障据此知道可能已有副作用。
+          toolJournal.setCall(call.id, { ...baseJournal, state: 'dispatching' });
           try {
-            if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
-            // remember 由委员级 MCP 提供，它自己不知道当前会话；这里补给来源会话。
             // remember 与交接工具由 MCP 提供，它们不知道当前会话：这里补给它们。
             const toolArgs = /(?:^|__)(remember|handoff_update|handoff_read)$/.test(tool.name)
               ? { ...args, session_id: sessionId }
               : args;
+            toolJournal.setCall(call.id, { ...baseJournal, state: 'dispatched', dispatchedAt: new Date().toISOString() });
             const out = await tool.execute(toolArgs, { signal, sessionId, memberDir, member });
             if (typeof out === 'string') resultText = out;
             else if (out && typeof out === 'object' && typeof out.text === 'string') {
@@ -763,16 +953,21 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
             } else resultText = out === undefined || out === null ? '' : JSON.stringify(out);
           } catch (error) {
             status = 'error';
-            if (error?.name === 'AbortError') throw error; // 停止不是工具出错，不能吞
+            if (error?.name === 'AbortError') {
+              toolJournal.setCall(call.id, { ...baseJournal, state: 'cancel_requested', status: 'cancelled' });
+              toolJournal.setCall(call.id, { ...baseJournal, state: 'outcome_unknown', status: 'unknown' });
+              throw error; // 停止不是工具出错，不能吞；结果未知不能伪装为未执行
+            }
             resultText = String(error?.message ?? error);
           }
         }
-        return { call, status, resultText, resultImages, ms: Date.now() - toolStartedAt };
+        return { call, status, resultText, resultImages, ms: Date.now() - toolStartedAt, runId, stepId };
       };
 
       const finishToolCall = async (outcome) => {
         const { call, status, resultText, ms } = outcome;
         const resultImages = Array.isArray(outcome.resultImages) ? outcome.resultImages : [];
+        const finishedAt = new Date().toISOString();
         // 1) 安全处理：凭据形态脱敏（不只脱敏输入参数，输出同样要过一遍）。
         const sanitized = redactSensitiveText(String(resultText ?? ''));
         // 2) 按类别治理：大输出按类别保留摘录 + 原文落盘；小输出原样保留。
@@ -782,19 +977,40 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         const vision = Array.isArray(llm.input) ? llm.input.includes('image') : true;
         const built = buildToolMessageContent({ text: governed.text, images, vision });
         const imageMeta = images.filter((item) => typeof item.mimeType === 'string').map((item) => ({ mimeType: item.mimeType, bytes: item.bytes, path: item.path }));
+        const toolMessage = { role: 'tool', tool_call_id: call.id, content: built.content };
+        const journalMessage = journalToolMessage(built);
+        // 4) 先持久化 result_received 与可恢复结果，再写历史；完成事件最后才发。
+        const currentCall = toolJournal.getCall(call.id) ?? {};
+        toolJournal.setCall(call.id, {
+          ...currentCall, turnId, runId: currentCall.runId ?? outcome.runId, stepId: currentCall.stepId ?? outcome.stepId,
+          callId: call.id, tool: call.function.name, state: 'result_received', status,
+          finishedAt, ms, resultDigest: resultDigest(governed.text),
+          bytes: Buffer.byteLength(String(resultText ?? ''), 'utf8'),
+          resultMessage: journalMessage,
+          ...(governed.savedFile ? { resultRef: governed.savedFile } : {}),
+        });
+        messages.push(toolMessage);
+        try {
+          await appendHistoryLocked(memberDir, sessionId, [toolMessage], { lineId });
+        } catch (error) {
+          // 已收到结果但历史未落盘：保留 result_received 日志，供下一轮安全恢复；绝不自动重派发。
+          throw Object.assign(new Error(`TOOL_RESULT_PERSIST_FAILED:${call.id}:${error?.message ?? error}`), {
+            code: 'TOOL_RESULT_PERSIST_FAILED', callId: call.id, cause: error,
+          });
+        }
+        // 5) 历史落盘后、对外宣布完成前，再持久化 result_persisted。
+        toolJournal.setCall(call.id, { ...(toolJournal.getCall(call.id) ?? currentCall), state: 'result_persisted', historyPersisted: true, persistedAt: new Date().toISOString() });
+        pendingToolCalls.delete(call.id);
         emit({
-          type: 'tool_result', callId: call.id, status, ms,
+          type: 'tool_result', callId: call.id, status, ms, turnId, runId: outcome.runId ?? currentCall.runId ?? null, stepId: outcome.stepId ?? currentCall.stepId ?? null,
           result: governed.text.length > 4000 ? `${governed.text.slice(0, 4000)}…（界面显示截断，全文见文件）` : governed.text,
           bytes: Buffer.byteLength(resultText, 'utf8'), at: Date.now(),
           ...(imageMeta.length > 0 ? { images: imageMeta } : {}),
           ...(governed.savedFile ? { fullResultFile: governed.savedFile } : {}),
         });
-        const toolMessage = { role: 'tool', tool_call_id: call.id, content: built.content };
-        messages.push(toolMessage);
-        await appendHistoryLocked(memberDir, sessionId, [toolMessage], { lineId });
-        pendingToolCalls.delete(call.id);
         appendEvent(memberDir, sessionId, {
           type: 'tool/result', callId: call.id, tool: call.function.name, status,
+          turnId, runId: outcome.runId ?? currentCall.runId ?? null, stepId: outcome.stepId ?? currentCall.stepId ?? null,
           ms, bytes: Buffer.byteLength(resultText, 'utf8'),
           ...(governed.category ? { outputCategory: governed.category, outputTruncated: governed.truncated } : {}),
           ...(imageMeta.length > 0 ? { images: imageMeta.length } : {}),
@@ -828,14 +1044,50 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       throw new Error(`STEP_LIMIT:跑满 ${maxSteps} 步还没交回正文；把任务拆小，或直接汇报当前进展`);
     }
   } catch (error) {
-    // 补齐没执行的 tool_call，保持 assistant(tool_calls) 与 tool 结果成对。
+    // 补齐未回填的 tool_call，保持 assistant(tool_calls) 与 tool 结果成对。
+    // 严格区分：未派发 → not_dispatched；已派发但未收到/未确认结果 → outcome_unknown（绝不写成「没有执行」）。
+    let existingHistory = null;
+    try { existingHistory = new Set(loadHistory(memberDir, sessionId).filter((m) => m?.role === 'tool' && m.tool_call_id).map((m) => String(m.tool_call_id))); } catch { existingHistory = new Set(); }
     for (const callId of pendingToolCalls) {
-      const note = '本轮中止：工具没有执行';
-      const toolMessage = { role: 'tool', tool_call_id: callId, content: note };
-      messages.push(toolMessage);
-      await appendHistoryLocked(memberDir, sessionId, [toolMessage], { lineId });
-      emit({ type: 'tool_result', callId, status: 'error', result: note, at: Date.now() });
-      appendEvent(memberDir, sessionId, { type: 'tool/result', callId, status: 'error', skipped: true });
+      const meta = pendingCallMeta.get(callId) ?? {};
+      let entry = null;
+      try { entry = toolJournal.getCall(callId); } catch { entry = null; }
+      const state = entry?.state ?? 'prepared';
+      const unsafe = UNSAFE_RECOVERY_STATES.has(state);
+      const note = unsafe
+        ? `工具已派发但结果未知（状态：${state}）：本轮只停止等待，不能确认操作没有发生；不要自动重试，请先人工核实结果`
+        : (state === 'result_received' ? '工具结果已收到但历史落盘未完成：已保留恢复日志，不要自动重试' : (state === 'failed_confirmed' ? '工具执行失败（已确认未派发/未产生未决副作用）' : '本轮中止：工具没有派发（未执行，无副作用）'));
+      const stored = entry?.resultMessage && typeof entry.resultMessage.content !== 'undefined'
+        ? { role: 'tool', tool_call_id: callId, content: entry.resultMessage.content }
+        : noteToolMessage(callId, note);
+      const toolMessage = { role: 'tool', tool_call_id: callId, content: stored.content };
+      let historyPersisted = existingHistory.has(callId);
+      if (!historyPersisted) {
+        messages.push(toolMessage);
+        try {
+          await appendHistoryLocked(memberDir, sessionId, [toolMessage], { lineId });
+          historyPersisted = true;
+          existingHistory.add(callId);
+        } catch { historyPersisted = false; /* 恢复日志保留结果，下一轮屏障会再安全恢复 */ }
+      }
+      try {
+        if (!entry) {
+          toolJournal.setCall(callId, { turnId, runId: meta.runId ?? null, stepId: meta.stepId ?? null, callId, tool: meta.tool ?? '', state: historyPersisted ? (unsafe ? 'outcome_unknown' : 'not_dispatched') : 'prepared', resultMessage: journalToolMessage({ content: stored.content }), historyPersisted, finishedAt: new Date().toISOString() });
+        } else if (state === 'result_received') {
+          if (historyPersisted) toolJournal.setCall(callId, { ...entry, state: 'result_persisted', historyPersisted: true, persistedAt: new Date().toISOString() });
+          else toolJournal.setCall(callId, { ...entry, state: 'result_received', historyPersisted: false });
+        } else if (unsafe) {
+          toolJournal.setCall(callId, { ...entry, state: 'outcome_unknown', resultMessage: journalToolMessage({ content: stored.content }), historyPersisted, finishedAt: new Date().toISOString() });
+        } else if (state === 'prepared') {
+          toolJournal.setCall(callId, { ...entry, state: historyPersisted ? 'not_dispatched' : 'prepared', resultMessage: journalToolMessage({ content: stored.content }), historyPersisted, finishedAt: new Date().toISOString() });
+        } else {
+          toolJournal.setCall(callId, { ...entry, resultMessage: entry.resultMessage ?? journalToolMessage({ content: stored.content }), historyPersisted });
+        }
+      } catch { /* 日志写失败保留原日志；恢复屏障仍能识别未决状态 */ }
+      const outcome = unsafe ? 'unknown' : (state === 'result_received' ? 'result_received' : 'not_dispatched');
+      const emitNote = unsafe ? note : (state === 'result_received' ? '工具结果已收到但历史未落盘：恢复日志已保留，不要自动重试' : note);
+      emit({ type: 'tool_result', callId, status: 'error', result: emitNote, at: Date.now(), turnId, runId: meta.runId ?? null, stepId: meta.stepId ?? null, outcome });
+      appendEvent(memberDir, sessionId, { type: 'tool/result', callId, status: 'error', turnId, runId: meta.runId ?? null, stepId: meta.stepId ?? null, skipped: outcome !== 'not_dispatched' && !unsafe, outcome });
     }
     pendingToolCalls.clear();
     turnError = String(error?.message ?? error);
@@ -843,8 +1095,10 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
     throw error;
   } finally {
     if (ownRuntime) active.close();
+    if (toolJournal) { try { toolJournal.finish(turnError ? 'failed' : (signal?.aborted ? 'cancelled' : 'completed')); } catch { /* 日志失败不覆盖主异常 */ } }
     appendEvent(memberDir, sessionId, {
       type: 'turn/end',
+      turnId,
       reason: turnError ? 'error' : 'completed',
       error: turnError ?? undefined,
       durationMs: Date.now() - startedAt,
@@ -875,10 +1129,11 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
     } : null,
     // 上下文分区计划（14 个分区，含优先级/信任级别/预算/是否可压缩/可丢弃/可恢复/适用范围）。
     sections: contextPlan ? contextPlan.sections : null,
-    overBudget: contextPlan ? contextPlan.overWindow : null,
+    overBudget: lastRequestBudget ? lastRequestBudget.total > (lastRequestBudget.window ?? Infinity) : (contextPlan ? contextPlan.overWindow : null),
+    requestBudget: lastRequestBudget,
     budgetSuggestions: contextPlan ? contextPlan.suggestions : null,
   };
   await defaultHookRegistry.run('turn.completed', { sessionId, lineId, answerChars: answer.length, usage: lastUsage ?? null, durationMs: Date.now() - startedAt });
-  emit({ type: 'final', sessionId, reason: { kind: 'completed' }, model: llm.model, provider: member?.model?.provider ?? null, contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null, role: llm.role ?? null, text: answer, usage: lastUsage ?? undefined, turnUsage: { ...turnUsage }, durationMs: Date.now() - startedAt, firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null, mcpMs: active.stats?.mcpMs ?? null, context: contextInfo });
+  emit({ type: 'final', sessionId, turnId, reason: { kind: 'completed' }, model: llm.model, provider: member?.model?.provider ?? null, contextWindow: Number(llm.contextWindow) > 0 ? Number(llm.contextWindow) : null, role: llm.role ?? null, permissionLevel: permissionLevelOf(turnMember), researchPlan: planMode ? planStage : null, text: answer, usage: lastUsage ?? undefined, turnUsage: { ...turnUsage }, durationMs: Date.now() - startedAt, firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null, mcpMs: active.stats?.mcpMs ?? null, context: contextInfo });
   return answer;
 }

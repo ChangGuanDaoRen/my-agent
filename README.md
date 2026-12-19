@@ -138,7 +138,11 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
 - 委员目录 `data/members/<id>/` 保存 `member.json`、`persona.md`、`brief.md`、`memory/`、`kernel/`、`handoff/`、`plans/`、`sessions/`。
 - 四档权限（不再分委员类型，一律中央委员）：`profile.permissionLevel` = restricted（受限制，默认：全盘读＋读类 MCP，其余工具均不可用）/ executable（可执行：在受限制基础上，已接 agent-toolkit 且注册工作区时可用其全部工具）/ user（用户：用户化身，可用内置写、process_run 与全部已接 MCP）/ admin（管理员：同用户档，走管理员提升进程，UAC 确认；主 Host 保持普通用户）。权限切换在委员页发送框「上下文」左侧按钮就地切换（也可在设置页、`POST /api/members/:id/permissions`）；切换需确认，有活动任务时拒绝。Toolkit Workspace 是任务执行资源，不是身份或 Windows 用户；旧 `workspaces` 仍兼容，多工作区任务由会话执行上下文给出，每个工作区一套执行引擎服务名（稳定由目录名决定）。
 - 面板路由：概览 `/`、委员页 `/member/<id>`、全局设置 `/settings`、统计 `/stats`；主要 API 覆盖委员/会话/模型/MCP/技能/记忆/上传；默认只监听 `127.0.0.1`，对外暴露需 `MY_AGENT_TOKEN`。
-- 模型配置在 `models.json`（用户文件，不进仓库），密钥从 vault 读取（`keyEnv`）；支持模型角色与思考档位映射；API Key 不进日志与响应。
+- 模型配置在 `models.json`（用户文件，不进仓库），密钥从 vault 读取（`keyEnv`）；API Key 不进日志与响应。
+- **模型口径（2026-12-19 起）**：
+  - 只保留一个提供者 `ai-gateway-hub`（`http://127.0.0.1:18787/v1`，`keyEnv=AI_GATEWAY_HUB_API_KEY`）；默认与 `title` 均固定为 `workbuddy/deepseek-v4.1-flash`。既有委员的旧提供引用已迁移到网关（原 work-hub 模型按 `workbuddy/<原模型>` 映射，不存在对应的落到固定 Flash；备份在 `data/backups/model-gateway-*`）。
+  - 会话主循环由委员选择模型/思考档位（委员页模型按钮每次点击从网关 `/v1/models` 实时拉可用模型与 `reasoning_efforts`，刷新思考强度选项）。
+  - **除会话选择模型之外的模型调用一律固定 Gateway DeepSeek Flash + 最高思考档位**：旁白（`server/narrate.mjs`）、自动/重新生成会话标题（`server/session-title.mjs`，默认输出预算相应调到 512 token 给推理留余量）、上下文压缩摘要（Context Manager）、agent-toolkit（经 `AGENT_TOOLKIT_LLM_*` 注入）全部使用 `thinkingLevel=max`（发 `thinking:{type:'enabled'}` + `reasoning_effort:'max'`）。不随会话选择的反代内核/提供方切换；固定模型配置缺失时对应辅助功能失败/缺席，不退回会话模型。
 
 ## 第三轮安全与机制改动（2026-12-17）
 
@@ -215,3 +219,18 @@ npm run ui:check    # 面板界面冒烟：连接共享 Chrome 的 CDP 127.0.0.1
 - **运行中队列撤回限制**：`steer`/`followup` 条目在回合边界被内核 `takeQueue` 取走后立即写入会话历史，队列文件不保留副本，后端无法真正撤回已取走的条目；面板 `×` 只能删除仍在队列里的条目，已取走的会如实提示「已生效，撤不掉」。要撤销已生效的内容请用「删除最近一轮」或编辑/截断（原文保留可审计），不要依赖后端撤回。
 - UI 验收只使用 agent-browser 的共享 Chrome（CDP `127.0.0.1:9235`，同一 profile）；Chrome 未运行时 `npm run ui:check` 报「浏览器验收未完成」并以退出码 2 结束，不得用 Edge/其他浏览器/临时 profile 替代，也不能把未运行的 UI 检查说成通过。CI（`windows-latest`）只跑 `npm test`，界面检查需要本机共享 Chrome。
 - 公网入口由独立项目 `../cloudflared` 负责；my-agent 不内嵌也不直接 spawn cloudflared，只在远程入口监听成功时申请命名管道租约（`MY_AGENT_NO_CLOUDFLARED=1` 可关闭），由 supervisor 按租约自动启停。内置远程入口只监听回环地址，凭据从 `MY_KEY_DIR/vault.json` 的 `my-remote` 区读取。
+
+## 2026-12-19 稳定性与执行安全加固（P0/P1/P2）
+
+- **CI 与运行时指纹**：`kernel/runtime-fingerprint.mjs` 改为递归扫描 `kernel/**/*.mjs` 的相对路径 + 文件内容 SHA-256（读取前后核对 size/mtimeNs，扫描中变化/读失败返回空串）；隐藏文件与 `.bak-*` 不参与。`tests/no-auto-scroll.test.mjs`、`tests/ui-stream-scroll.test.mjs` 读取源码后统一规范化 CRLF/LF，不强行改源码换行。
+- **MCP 严格权限与受控浏览器**：`kernel/mcp/policy.mjs` 的 restricted 只按「已知 server + 精确工具名」白名单放行，删除名称前缀/后缀启发式；未知服务/未知工具一律拒绝。并行安全独立使用完全限定名白名单，未知工具默认串行。`browser.launch` 作为独立受控例外（`CONTROLLED_MCP_ALLOWED`），四档与 research/planning 阶段均允许，但不算只读、不并行；`eval/fetch/harvest/quit` 等仍拒绝。远程 `readOnlyHint`/annotations/instructions 不作授权依据。
+- **工具执行状态机与恢复屏障**（`kernel/tool-journal.mjs`、`kernel/agent.mjs`）：每个 turn 独立日志 `turns/<sessionId>/tools/<turnId>.json`，状态 `prepared → dispatching → dispatched → result_received → result_persisted`，另有 `not_dispatched / failed_confirmed / cancel_requested / outcome_unknown`。先持久化脱敏结果再追加历史，最后才发 `tool_result`；已派发后取消/断连保守记 `outcome_unknown`，绝不写成「工具没有执行」。下一轮模型调用前执行恢复屏障：`result_received` 幂等补历史、`not_dispatched/failed_confirmed` 补配对结果，`dispatched/cancel_requested/outcome_unknown` 未人工确认（`acknowledgeUnknownCall`）时阻断并禁止自动重试。`tool_calls.arguments` 落盘前进敏感字段脱敏。原子写使用 tmp + fsync + rename，不允许 rename 失败后退回覆盖。
+- **Turn Journal**（`server/turn-journal.mjs`）：改为每轮独立文件 `turns/<sessionId>/<turnId>.json`，不再覆盖旧中断证据；`readJournalReport` 区分 missing / corrupt / invalid / read_error；`reconcileJournal` 将中断轮次的 pendingCalls 标为 `outcome_unknown`。
+- **Context Budget 真正拦截请求**（`kernel/context/budget.mjs`、`kernel/agent.mjs`）：每次调用 `streamChat` 前用 `evaluateRequestBudget` 对实际 messages（含附件/图片）、工具 Schema、输出预留与 2% 安全余量做预算；超限先触发 Context Manager 压缩旧历史并重算，仍超限抛 `CONTEXT_BUDGET_EXCEEDED` 且不发送超预算请求；原始 JSONL 只追加不被压缩改写，Host 规则/权限段保留。
+- **Host Generation / Drain**（`server/runner.mjs`）：新增 generationId 与 `active → draining → stopping → dead`；源码指纹变化只把旧 Host 标 draining、不再接新请求、不 reject/kill 在途任务；空闲后结束 stdin 优雅退出，无法优雅退出则保留状态不默认强杀。新请求由新 generation 承担。
+- **Session 队列状态准确化**：内核 serve 明确发 `status phase=queued` 与 `running`；`server/runtime.mjs` 区分 `queued` Set，`isRunning` 不含 queued，新增 `isQueued`；会话 API/store/UI 标注「排队中」，停止排队请求不触发模型/工具；本轮仍保留单内核串行调度，未在缺乏 invocation-scoped context 时并行化多会话。
+- **文件锁安全回收与 fencing**（`kernel/lockfile.mjs`）：只有确认 owner PID 已退出才可回收过期锁；PID 存活（即使 mtime 很老）、PID 缺失/锁损坏/token 缺失一律等待或 `LOCKED`，不默认删除。回收/释放走原子 rename + token 二次核对，必要时 COPYFILE_EXCL 放回不覆盖新锁；`withFileLock(fn)` 传入 `fence.assertOwner()`，`assertLockOwner` 可检测 `LOCK_OWNERSHIP_LOST`。明确是本地文件锁，不是分布式锁。
+- **管理员进程全异步**（`server/elevation.mjs`）：移除 `spawnSync`，PowerShell 启动与 `taskkill` 改用 `spawn` 异步收集并带超时；`killProcessTree` 等目标进程确实退出才返回 `exited/ok`；保留 UAC/握手/一次性令牌与主 Host 普通用户边界。
+- **MCP 协议与内容完整性**（`kernel/mcp/client.mjs`、`kernel/mcp/manager.mjs`）：`tools/list` 支持 `nextCursor` 全分页、cursor 循环检测、按名去重保序；识别 JSON-RPC notification（`notifications/tools/list_changed` 标脏），只在回合边界 `refreshTools` 刷新增/改/删，通知不授权。结果支持 text/image/audio/resource_link/embedded resource/structuredContent；图片按魔数校验 MIME、base64 编码长度先检查；音频/二进制资源存 `temp/mcp-results/artifacts` 或明确说明模型不能直接读取；支持 `outputSchema` 基本校验（type/required/properties/items/enum/const/范围/anyOf/oneOf），失败抛 `MCP_OUTPUT_SCHEMA_INVALID`。多工作区执行前比较目标后端工具是否存在与 input/output schema 签名，不一致返回 `WORKSPACE_TOOL_SCHEMA_MISMATCH`。
+- **Prompt loadPolicy 生效与 Trace**：`kernel/prompt/composer.mjs` 按 `always / metadata-only / on-demand / task-match` 装载：MCP 长自述截为概览、Memory 仅在任务相关/规划/显式传入时加载、Handoff/Goals 依会话状态、research-plan 仅 planMode；meta.sections 增加 `loadReason`。`prompt/structure` 与事件携带 `turnId/runId/stepId/callId`、composerVersion、权限档位、researchPlan 与工具 Schema hash；不落 API Key/明文敏感参数。
+- **已知限制**：本地估算不是模型真实 tokenizer 计数；外部 MCP 自身不支持幂等时 Host 不能保证其副作用幂等，`outcome_unknown` 只能核实后继续；MCP `subscriptions/listen` 动态订阅未实现，仅支持工具列表变更通知在回合边界刷新；`outputSchema` 只实现常用 JSON Schema 子集；多工作区不一致工具目前暴露主定义并在调用时明确返回 mismatch（不做静默重路由）；文件工具路径检查仍非 OS 沙箱（TOCTOU 仍存在）；锁机制只覆盖本机文件锁；管理员真实 UAC 弹窗仍仅按 `docs/UAC-MANUAL-ACCEPTANCE.md` 人工验收，自动化使用 Direct 模式。

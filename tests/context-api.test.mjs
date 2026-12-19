@@ -15,6 +15,7 @@ let runner;
 let appendEvent;
 let server;
 let modelServer;
+const summaryBodies = [];
 let base;
 let member;
 let session;
@@ -53,7 +54,9 @@ before(async () => {
   await fsp.mkdir(path.join(home, 'data'), { recursive: true });
   // 假摘要模型
   modelServer = http.createServer(async (req, res) => {
-    for await (const _chunk of req) { /* drain */ }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    try { summaryBodies.push(JSON.parse(raw)); } catch { summaryBodies.push(null); }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'API 测试摘要：前 6 条已核对。' } }] })}\n\n`);
     res.write(`data: ${JSON.stringify({ choices: [{ delta: {} }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`);
@@ -63,7 +66,10 @@ before(async () => {
   await new Promise((resolve) => modelServer.listen(0, '127.0.0.1', resolve));
   await fsp.writeFile(path.join(home, 'models.json'), JSON.stringify({
     default: { provider: 'ctx-p', model: 'ctx-m' },
-    providers: { 'ctx-p': { baseURL: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: 'test-key', models: [{ id: 'ctx-m', contextWindow: 20000, maxTokens: 1000 }] } },
+    providers: {
+      'ctx-p': { baseURL: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: 'test-key', models: [{ id: 'ctx-m', contextWindow: 20000, maxTokens: 1000 }] },
+      'ai-gateway-hub': { baseURL: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: 'test-key', models: [{ id: 'workbuddy/deepseek-v4.1-flash', contextWindow: 128000, maxTokens: 1000, reasoning: true }] },
+    },
   }), 'utf8');
   store = await import('../server/store.mjs');
   api = await import('../server/api.mjs');
@@ -126,6 +132,11 @@ test('预览 → 指定区间压缩 → 原文不改写 → 展开原文 → 搜
   const compact = await request('POST', `/api/members/${member.id}/sessions/${session.id}/context/compact`, { fromId: 'm-1', toId: 'm-6' });
   assert.equal(compact.status, 200, JSON.stringify(compact.data));
   assert.equal(compact.data.ok, true);
+  const compactBody = summaryBodies.at(-1);
+  assert.equal(compactBody?.model, 'workbuddy/deepseek-v4.1-flash', '压缩摘要固定 Gateway DeepSeek Flash');
+  assert.deepEqual(compactBody?.thinking, { type: 'enabled' }, '压缩摘要固定最高思考（thinking enabled）');
+  assert.equal(compactBody?.reasoning_effort, 'max', '压缩摘要固定最高思考（reasoning_effort=max）');
+  assert.equal(compact.data.block.model, 'workbuddy/deepseek-v4.1-flash');
   assert.equal(compact.data.block.fromId, 'm-1');
   assert.equal(compact.data.block.toId, 'm-6');
   // 原文只追加：原文件内容保持为前缀（压缩不改写历史），后面只多了一条 context/compacted 审计事件

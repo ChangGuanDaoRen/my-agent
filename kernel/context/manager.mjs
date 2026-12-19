@@ -532,7 +532,7 @@ function resolveRangeForCompact(messages, state, budget, options = {}) {
  *   running             会话是否正在跑；true 直接拒绝（不在模型请求进行中改写活动上下文）
  */
 export async function compactNow({
-  memberDir, sessionId, llm, emit, onUsage, signal, options = {},
+  memberDir, sessionId, llm, summaryLlm = undefined, emit, onUsage, signal, options = {},
 } = {}) {
   if (options.running === true) {
     throw new ContextError('SESSION_RUNNING', '会话正在运行：等这一轮结束再压缩，不会在模型请求进行中改写活动上下文');
@@ -573,7 +573,13 @@ export async function compactNow({
     keepTokens: budget.keepTokens,
   });
 
-  const { summary, usage } = await summarizeMessages(rangeMessages, llm, { signal, emit, onUsage });
+  // summaryLlm 显式传入时（生产固定 Gateway DeepSeek Flash）绝不退回会话模型；只有缺省（测试/内部旧调用）才用 llm。
+  const summaryModel = summaryLlm === undefined ? llm : summaryLlm;
+  if (!summaryModel || typeof summaryModel.model !== 'string' || summaryModel.model === '') {
+    emit?.({ type: 'status', phase: 'compact_failed', reason: 'summary_model_unavailable', fromId, toId });
+    return { ok: false, reason: 'summary_model_unavailable', message: '固定摘要模型配置不可用（Gateway DeepSeek Flash）', fromId, toId, activeTokens: activeTokensBefore };
+  }
+  const { summary, usage } = await summarizeMessages(rangeMessages, summaryModel, { signal, emit, onUsage });
   if (String(summary ?? '').trim() === '') {
     emit?.({ type: 'status', phase: 'compact_failed', reason: 'empty_summary', fromId, toId });
     return { ok: false, reason: 'empty_summary', fromId, toId, activeTokens: activeTokensBefore };
@@ -600,8 +606,8 @@ export async function compactNow({
       messages: rangeMessages.length,
     },
     createdAt: new Date().toISOString(),
-    model: llm?.model ?? '',
-    provider: llm?.provider ?? '',
+    model: summaryModel?.model ?? '',
+    provider: summaryModel?.provider ?? '',
     tokensBefore,
     tokensAfter: 0,
     tokenSource: TOKEN_SOURCE_ESTIMATE,
@@ -716,9 +722,9 @@ export async function compactNow({
 }
 
 /** 指定消息区间压缩（对 compactNow 的语义包装）。 */
-export async function compactRange({ memberDir, sessionId, range = {}, llm, emit, onUsage, signal, options = {} } = {}) {
+export async function compactRange({ memberDir, sessionId, range = {}, llm, summaryLlm = undefined, emit, onUsage, signal, options = {} } = {}) {
   return compactNow({
-    memberDir, sessionId, llm, emit, onUsage, signal,
+    memberDir, sessionId, llm, summaryLlm, emit, onUsage, signal,
     options: { ...options, fromId: range.fromId, toId: range.toId, trigger: options.trigger ?? 'range' },
   });
 }
@@ -1035,7 +1041,7 @@ export function evaluateBlockCompression({ memberDir, sessionId, blockId } = {})
  * runTurn 每轮开头调用：算活动投影；超过阈值（且模型窗口够大）时自动压缩较早历史。
  * 摘要失败时活动投影保持原样（不丢消息）。
  */
-export async function prepareActiveContext({ memberDir, sessionId, llm = {}, emit, onUsage, signal, force = false, branchId = null, activeMessages = null } = {}) {
+export async function prepareActiveContext({ memberDir, sessionId, llm = {}, summaryLlm = undefined, emit, onUsage, signal, force = false, branchId = null, activeMessages = null } = {}) {
   let messages;
   if (Array.isArray(activeMessages)) {
     messages = withMessageIds(activeMessages);
@@ -1068,7 +1074,7 @@ export async function prepareActiveContext({ memberDir, sessionId, llm = {}, emi
   if (!picked.ok) { info.reason = picked.reason; return { messages: projection, state, info }; }
   try {
     const result = await compactNow({
-      memberDir, sessionId, llm, emit, onUsage, signal,
+      memberDir, sessionId, llm, summaryLlm, emit, onUsage, signal,
       options: { range: { start: picked.start, end: picked.end }, trigger: 'auto', force: true, branchId: effectiveBranch, messages },
     });
     if (result.ok) {

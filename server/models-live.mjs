@@ -4,10 +4,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { safeFetchText } from './net-policy.mjs';
+import { safeFetchText, isLoopbackBaseUrl } from './net-policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(HERE, '..');
+const CODE_ROOT = path.resolve(HERE, '..');
+const ROOT = process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGENT_HOME) : CODE_ROOT;
 const CATALOG = path.join(ROOT, 'models.json');
 const LIVE = path.join(ROOT, 'data', 'models-live.json');
 const KEY_DIR = process.env.MY_KEY_DIR ?? path.join('C:', 'my', 'key');
@@ -34,13 +35,19 @@ function levelsOf(model) {
   return Object.keys(map).length > 0 ? map : null;
 }
 
-export async function refreshModelCapabilities() {
+/**
+ * 从各 provider 上游的 /models 拉取当前可用模型与思考档位。
+ * providerNames 传入时只刷新这些 provider（模型按钮点一次只打当前上游），其它 provider 保留缓存。
+ * 返回 { capabilities, status }；status 记录每个被刷新 provider 的 ok/count/error，供前端如实提示。
+ */
+export async function refreshModelCapabilities({ providerNames = null } = {}) {
   let catalog = { providers: {} };
   try {
     catalog = JSON.parse(fs.readFileSync(CATALOG, 'utf8'));
   } catch {
-    return {};
+    return { capabilities: {}, status: {} };
   }
+  const wanted = Array.isArray(providerNames) && providerNames.length > 0 ? new Set(providerNames) : null;
 
   // 以旧缓存为底：某个 provider 偶尔连不上时，不要把上次拿到的档位一起抹掉。
   let previous = {};
@@ -55,32 +62,44 @@ export async function refreshModelCapabilities() {
   }
   if (previous.__models) lists.__models = previous.__models;
 
+  const status = {};
   for (const [name, provider] of Object.entries(catalog.providers ?? {})) {
-    if (!provider.baseURL) continue;
+    if (wanted && !wanted.has(name)) continue;
+    status[name] = { ok: false, count: 0, error: null };
+    if (!provider.baseURL) { status[name].error = '没有 baseURL'; continue; }
     try {
       const key = keyOf(provider);
-      // SSRF 防护：与 provider 发现/测试路由共用同一套公网目标校验（server/net-policy.mjs）。
-      const response = await safeFetchText(`${provider.baseURL.replace(/\/$/, '')}/models`, {
+      // 已保存 provider 的主机是回环时允许（与 provider 测试路由同一口径）；
+      // 其它私网地址仍由 safeFetchText 拒绝。
+      const allowLoopback = await isLoopbackBaseUrl(provider.baseURL);
+      const url = `${provider.baseURL.replace(/\/$/, '')}/models`;
+      const response = await safeFetchText(url, {
         headers: key ? { authorization: `Bearer ${key}` } : {},
         timeoutMs: 6000,
+        allowLoopback,
       });
-      if (!response.ok) continue;
+      if (!response.ok) {
+        status[name].error = `HTTP ${response.status}`;
+        continue;
+      }
       let data;
-      try { data = JSON.parse(response.text); } catch { continue; }
+      try { data = JSON.parse(response.text); } catch { status[name].error = '返回的不是 JSON'; continue; }
       const list = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
       const info = {};
       for (const model of list) {
         const map = levelsOf(model);
         if (map) info[model.id] = { reasoning: true, thinkingLevelMap: map };
       }
-      // 模型列表本身也实时记下来：手机端换模型时，面板下拉跟着变。
+      // 模型列表本身也实时记下来：上游换模型时，模型按钮里的下拉跟着变。
       const ids = list.map((model) => model?.id).filter((id) => typeof id === 'string' && id !== '');
       if (ids.length > 0) lists.__models = { ...(lists.__models ?? {}), [name]: ids };
       // 连上了就以这次的返回为准：模型不再声明档位时，旧缓存不能留着冒充。
       if (Object.keys(info).length > 0) out[name] = info;
       else delete out[name];
-    } catch {
-      // 该 provider 不返回能力或连不上：保留旧缓存，不影响启动。
+      status[name] = { ok: true, count: ids.length, error: null };
+    } catch (error) {
+      status[name].error = String(error?.message ?? error).slice(0, 200);
+      // 该 provider 连不上：保留旧缓存，不影响其它 provider。
     }
   }
 
@@ -91,5 +110,5 @@ export async function refreshModelCapabilities() {
     fs.mkdirSync(path.dirname(LIVE), { recursive: true });
     fs.writeFileSync(LIVE, next, 'utf8');
   }
-  return out;
+  return { capabilities: out, status };
 }
