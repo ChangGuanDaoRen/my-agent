@@ -71,6 +71,9 @@ export function createRunPersistence({
     const milestone = options.saveProjection === true || (options.saveProjection !== false && [
       'run/created', 'run/started', 'run/queued', 'run/waiting', 'run/interrupted', 'run/resumed',
       'run/completed', 'run/failed', 'run/cancelled', 'checkpoint/created', 'recovery/applied',
+      'interruption/created', 'interruption/resolved', 'interruption/cancelled',
+      'approval/requested', 'approval/decided', 'approval/invalidated',
+      'run/resume_requested', 'run/resume_rejected', 'child/requested', 'child/result_recorded', 'child/cancelled',
     ].includes(type));
     if (!appended.duplicate && milestone) {
       try {
@@ -145,6 +148,21 @@ export function createRunPersistence({
     },
     recordRecovery(recovery) {
       return append('recovery/applied', { recovery }, cleanRefs({ turnId, taskId, runId }));
+    },
+    recordInterruption(interruption, type = 'interruption/created') {
+      return append(type, { interruption }, cleanRefs({ turnId, taskId, runId, stepId: interruption.stepId ?? undefined }));
+    },
+    recordApproval(approval, type = 'approval/requested') {
+      return append(type, { approval }, cleanRefs({ turnId, taskId, runId, stepId: approval.stepId, actionId: approval.actionId }));
+    },
+    recordResumeRequest(resumeRequest, type = 'run/resume_requested') {
+      return append(type, { resumeRequest }, cleanRefs({ turnId, taskId, runId, interruptionId: resumeRequest.interruptionId }));
+    },
+    recordChildRequest(childRequest) {
+      return append('child/requested', { childRequest }, cleanRefs({ turnId, taskId, runId, stepId: childRequest.parentStepId }));
+    },
+    recordChildResult(childResult) {
+      return append('child/result_recorded', { childResult }, cleanRefs({ turnId, taskId, runId, stepId: childResult.parentStepId ?? undefined }));
     },
     async readLog() { return readRunEventLog({ memberDir, sessionId, runId }); },
     inspectLog() { return inspectRunEventLog({ memberDir, sessionId, runId }); },

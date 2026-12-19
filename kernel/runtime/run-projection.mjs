@@ -7,6 +7,10 @@ import {
   validateRun, validateStep, validateAction,
   validateObservation, validateCheckpoint,
 } from '../domain/entities.mjs';
+import {
+  validateInterruption, validateApproval, validateResumeRequest,
+  validateChildRunRequest, validateChildResult, transitionChildRunRequest, canTransitionApproval,
+} from '../domain/interruptions.mjs';
 import { canTransitionRun, canTransitionStep, canTransitionAction } from '../domain/states.mjs';
 import { atomicWriteFileSync } from './fs-atomic.mjs';
 import {
@@ -32,6 +36,7 @@ export const RUN_EVENT_TYPES = Object.freeze([
   'step/failed',
   'step/cancelled',
   'step/skipped',
+  'step/waiting',
   'model/generation_completed',
   'action/proposed',
   'action/dispatch_started',
@@ -42,6 +47,17 @@ export const RUN_EVENT_TYPES = Object.freeze([
   'observation/recorded',
   'checkpoint/created',
   'recovery/applied',
+  'interruption/created',
+  'interruption/resolved',
+  'interruption/cancelled',
+  'approval/requested',
+  'approval/decided',
+  'approval/invalidated',
+  'run/resume_requested',
+  'run/resume_rejected',
+  'child/requested',
+  'child/result_recorded',
+  'child/cancelled',
 ]);
 
 export const RUN_EVENT_SET = new Set(RUN_EVENT_TYPES);
@@ -66,6 +82,7 @@ const STEP_EVENT_STATUS = Object.freeze({
   'step/failed': 'failed',
   'step/cancelled': 'cancelled',
   'step/skipped': 'skipped',
+  'step/waiting': 'waiting',
 });
 
 const ACTION_EVENT_STATUS = Object.freeze({
@@ -116,6 +133,17 @@ export function emptyRunProjection() {
     activeStepId: null,
     pendingActions: [],
     pendingReconciliation: [],
+    interruptions: {},
+    interruptionOrder: [],
+    pendingInterruptionId: null,
+    approvals: {},
+    approvalOrder: [],
+    resumeRequests: {},
+    resumeRequestOrder: [],
+    childRequests: {},
+    childRequestOrder: [],
+    childResults: {},
+    childResultOrder: [],
     lastEventSequence: 0,
     lastEventId: null,
     lastCheckpoint: null,
@@ -372,6 +400,110 @@ export function applyRunEvent(projectionInput, rawEvent) {
   } else if (event.type === 'observation/recorded') {
     const observation = validateObservation(payload.observation);
     applyObservation(projection, event, observation);
+  } else if (event.type === 'interruption/created') {
+    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'interruption/created 之前必须有 Run');
+    const interruption = validateInterruption(payload.interruption);
+    if (interruption.runId !== projection.runId) throw fail('RUN_PROJECTION_INTERRUPTION_RUN_MISMATCH', 'Interruption.runId 不一致');
+    if (interruption.status !== 'pending') throw fail('RUN_PROJECTION_INTERRUPTION_EVENT_MISMATCH', 'interruption/created 必须为 pending');
+    if (projection.interruptions[interruption.interruptionId]) throw fail('RUN_PROJECTION_INTERRUPTION_DUPLICATE', `Interruption 已存在：${interruption.interruptionId}`);
+    if (projection.interruptions[projection.pendingInterruptionId]?.status === 'pending') {
+      throw fail('RUN_PROJECTION_INTERRUPTION_PENDING', '同一 Run 不能同时存在多个 pending Interruption');
+    }
+    if (projection.run.status !== 'running') throw fail('RUN_PROJECTION_INTERRUPTION_RUN_STATE', `只有 running Run 可以创建等待对象，当前 ${projection.run.status}`);
+    if (interruption.stepId && projection.steps[interruption.stepId]) {
+      // step 可为当前 Action Step，允许尚未终态。
+    }
+    projection.interruptions[interruption.interruptionId] = clone(interruption);
+    projection.interruptionOrder.push(interruption.interruptionId);
+    projection.pendingInterruptionId = interruption.interruptionId;
+  } else if (event.type === 'interruption/resolved' || event.type === 'interruption/cancelled') {
+    const interruption = validateInterruption(payload.interruption);
+    const old = projection.interruptions[interruption.interruptionId];
+    if (!old) throw fail('RUN_PROJECTION_INTERRUPTION_MISSING', `Interruption 不存在：${interruption.interruptionId}`);
+    if (interruption.runId !== projection.runId) throw fail('RUN_PROJECTION_INTERRUPTION_RUN_MISMATCH', 'Interruption.runId 不一致');
+    const target = event.type === 'interruption/resolved' ? 'resolved' : 'cancelled';
+    if (interruption.status !== target) throw fail('RUN_PROJECTION_INTERRUPTION_EVENT_MISMATCH', `${event.type} 的 Interruption 必须是 ${target}，实际 ${interruption.status}`);
+    if (old.status !== 'pending') throw fail('RUN_PROJECTION_INTERRUPTION_TERMINAL', `Interruption 已处于终态 ${old.status}，不能再次变更`);
+    projection.interruptions[interruption.interruptionId] = clone(interruption);
+    if (projection.pendingInterruptionId === interruption.interruptionId) projection.pendingInterruptionId = null;
+  } else if (event.type === 'approval/requested') {
+    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'approval/requested 之前必须有 Run');
+    const approval = validateApproval(payload.approval);
+    if (approval.runId !== projection.runId) throw fail('RUN_PROJECTION_APPROVAL_RUN_MISMATCH', 'Approval.runId 不一致');
+    const action = projection.actions[approval.actionId];
+    if (!action) throw fail('RUN_PROJECTION_ACTION_MISSING', `Approval 引用的 Action 不存在：${approval.actionId}`);
+    if (action.runId !== approval.runId || action.stepId !== approval.stepId) throw fail('RUN_PROJECTION_APPROVAL_ACTION_MISMATCH', 'Approval 与 Action 的 runId/stepId 不一致');
+    if (approval.status !== 'pending') throw fail('RUN_PROJECTION_APPROVAL_EVENT_MISMATCH', 'approval/requested 必须为 pending');
+    if (projection.approvals[approval.approvalId]) throw fail('RUN_PROJECTION_APPROVAL_DUPLICATE', `Approval 已存在：${approval.approvalId}`);
+    if (projection.approvalOrder.some((id) => projection.approvals[id]?.actionId === approval.actionId && projection.approvals[id]?.status === 'pending')) {
+      throw fail('RUN_PROJECTION_APPROVAL_PENDING', '同一 Action 不能同时存在多个 pending Approval');
+    }
+    projection.approvals[approval.approvalId] = clone(approval);
+    projection.approvalOrder.push(approval.approvalId);
+  } else if (event.type === 'approval/decided' || event.type === 'approval/invalidated') {
+    const approval = validateApproval(payload.approval);
+    const old = projection.approvals[approval.approvalId];
+    if (!old) throw fail('RUN_PROJECTION_APPROVAL_MISSING', `Approval 不存在：${approval.approvalId}`);
+    if (approval.runId !== projection.runId) throw fail('RUN_PROJECTION_APPROVAL_RUN_MISMATCH', 'Approval.runId 不一致');
+    if (old.status === approval.status) throw fail('RUN_PROJECTION_APPROVAL_DUPLICATE_STATE', `Approval 状态未变化：${approval.status}`);
+    const target = event.type === 'approval/invalidated' ? 'invalidated' : approval.status;
+    if (target === 'invalidated' && approval.status !== 'invalidated') throw fail('RUN_PROJECTION_APPROVAL_EVENT_MISMATCH', 'approval/invalidated 必须是 invalidated');
+    if (event.type === 'approval/decided' && !['approved', 'denied', 'cancelled'].includes(approval.status)) {
+      throw fail('RUN_PROJECTION_APPROVAL_EVENT_MISMATCH', `approval/decided 状态不合法：${approval.status}`);
+    }
+    if (!canTransitionApproval(old.status, approval.status)) {
+      throw fail('RUN_PROJECTION_APPROVAL_ILLEGAL_TRANSITION', `Approval 不能从 ${old.status} 转为 ${approval.status}`);
+    }
+    projection.approvals[approval.approvalId] = clone(approval);
+  } else if (event.type === 'run/resume_requested') {
+    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'run/resume_requested 之前必须有 Run');
+    const request = validateResumeRequest(payload.resumeRequest);
+    if (request.runId !== projection.runId) throw fail('RUN_PROJECTION_RESUME_RUN_MISMATCH', 'ResumeRequest.runId 不一致');
+    if (projection.run.status !== 'waiting') throw fail('RUN_PROJECTION_RESUME_RUN_STATE', `只有 waiting Run 可以创建 ResumeRequest，当前 ${projection.run.status}`);
+    const interruption = projection.interruptions[request.interruptionId];
+    if (!interruption) throw fail('RUN_PROJECTION_INTERRUPTION_MISSING', `ResumeRequest 引用的 Interruption 不存在：${request.interruptionId}`);
+    if (interruption.runId !== projection.runId) throw fail('RUN_PROJECTION_INTERRUPTION_RUN_MISMATCH', 'Interruption.runId 不一致');
+    if (interruption.status !== 'resolved') throw fail('RUN_PROJECTION_INTERRUPTION_UNRESOLVED', `Interruption 尚未解决：${interruption.status}`);
+    if (request.status !== 'pending') throw fail('RUN_PROJECTION_RESUME_EVENT_MISMATCH', '新 ResumeRequest 必须为 pending');
+    if (projection.resumeRequests[request.resumeRequestId]) throw fail('RUN_PROJECTION_RESUME_DUPLICATE', `ResumeRequest 已存在：${request.resumeRequestId}`);
+    if (projection.resumeRequestOrder.some((id) => projection.resumeRequests[id]?.idempotencyKey === request.idempotencyKey)) {
+      throw fail('RUN_PROJECTION_RESUME_IDEMPOTENCY_DUPLICATE', `ResumeRequest idempotencyKey 重复：${request.idempotencyKey}`);
+    }
+    projection.resumeRequests[request.resumeRequestId] = clone(request);
+    projection.resumeRequestOrder.push(request.resumeRequestId);
+  } else if (event.type === 'run/resume_rejected') {
+    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'run/resume_rejected 之前必须有 Run');
+    const request = validateResumeRequest(payload.resumeRequest);
+    const old = projection.resumeRequests[request.resumeRequestId];
+    if (!old) throw fail('RUN_PROJECTION_RESUME_MISSING', `ResumeRequest 不存在：${request.resumeRequestId}`);
+    if (request.runId !== projection.runId || old.runId !== request.runId) throw fail('RUN_PROJECTION_RESUME_RUN_MISMATCH', 'ResumeRequest.runId 不一致');
+    if (request.status !== 'rejected') throw fail('RUN_PROJECTION_RESUME_EVENT_MISMATCH', 'run/resume_rejected 必须为 rejected');
+    if (old.status !== 'pending') throw fail('RUN_PROJECTION_RESUME_TERMINAL', `ResumeRequest 已处于 ${old.status}`);
+    projection.resumeRequests[request.resumeRequestId] = clone(request);
+  } else if (event.type === 'child/requested') {
+    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'child/requested 之前必须有 Run');
+    const req = validateChildRunRequest(payload.childRequest);
+    if (req.parentRunId !== projection.runId) throw fail('RUN_PROJECTION_CHILD_PARENT_MISMATCH', 'ChildRunRequest.parentRunId 不一致');
+    if (projection.childRequests[req.requestId]) throw fail('RUN_PROJECTION_CHILD_DUPLICATE', `ChildRunRequest 已存在：${req.requestId}`);
+    projection.childRequests[req.requestId] = clone(req);
+    projection.childRequestOrder.push(req.requestId);
+  } else if (event.type === 'child/result_recorded') {
+    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'child/result_recorded 之前必须有 Run');
+    const result = validateChildResult(payload.childResult);
+    if (result.parentRunId !== projection.runId) throw fail('RUN_PROJECTION_CHILD_PARENT_MISMATCH', 'ChildResult.parentRunId 不一致');
+    if (result.requestId && !projection.childRequests[result.requestId]) throw fail('RUN_PROJECTION_CHILD_REQUEST_MISSING', `ChildResult 引用的 ChildRunRequest 不存在：${result.requestId}`);
+    if (projection.childResults[result.childRunId]) throw fail('RUN_PROJECTION_CHILD_RESULT_DUPLICATE', `ChildResult 已存在：${result.childRunId}`);
+    projection.childResults[result.childRunId] = clone(result);
+    projection.childResultOrder.push(result.childRunId);
+  } else if (event.type === 'child/cancelled') {
+    if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'child/cancelled 之前必须有 Run');
+    const requestId = payload.requestId;
+    const old = projection.childRequests[requestId];
+    if (!old) throw fail('RUN_PROJECTION_CHILD_REQUEST_MISSING', `ChildRunRequest 不存在：${String(requestId)}`);
+    if (old.status !== 'cancelled') {
+      const next = transitionChildRunRequest(old, 'cancelled', { at: event.occurredAt });
+      projection.childRequests[requestId] = clone(next);
+    }
   } else if (event.type === 'checkpoint/created') {
     if (!projection.run) throw fail('RUN_PROJECTION_RUN_MISSING', 'checkpoint/created 之前必须有 Run');
     const checkpoint = validateCheckpoint(payload.checkpoint);
@@ -430,6 +562,11 @@ export function verifyProjection(projection) {
   for (const action of Object.values(projection.actions ?? {})) validateAction(action);
   for (const observation of Object.values(projection.observations ?? {})) validateObservation(observation);
   for (const checkpoint of projection.checkpoints ?? []) validateCheckpoint(checkpoint);
+  for (const interruption of Object.values(projection.interruptions ?? {})) validateInterruption(interruption);
+  for (const approval of Object.values(projection.approvals ?? {})) validateApproval(approval);
+  for (const request of Object.values(projection.resumeRequests ?? {})) validateResumeRequest(request);
+  for (const request of Object.values(projection.childRequests ?? {})) validateChildRunRequest(request);
+  for (const result of Object.values(projection.childResults ?? {})) validateChildResult(result);
   return true;
 }
 
@@ -516,6 +653,10 @@ export function projectionSummary(projection) {
     pendingActions: (projection?.pendingActions ?? []).map((item) => ({ actionId: item.actionId, status: item.status, name: item.name })),
     pendingReconciliation: (projection?.pendingReconciliation ?? []).map((item) => ({ actionId: item.actionId, status: item.status, name: item.name })),
     lastCheckpointId: projection?.lastCheckpoint?.checkpointId ?? null,
+    pendingInterruptionId: projection?.pendingInterruptionId ?? null,
+    pendingApprovalIds: (projection?.approvalOrder ?? []).map((id) => projection.approvals?.[id]).filter((a) => a?.status === 'pending').map((a) => a.approvalId),
+    pendingResumeRequestIds: (projection?.resumeRequestOrder ?? []).map((id) => projection.resumeRequests?.[id]).filter((r) => r?.status === 'pending').map((r) => r.resumeRequestId),
+    childRequestIds: projection?.childRequestOrder ?? [],
   };
 }
 

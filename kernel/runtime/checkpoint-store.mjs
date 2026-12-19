@@ -81,6 +81,11 @@ export function sanitizeCheckpointSnapshot(snapshot = {}) {
     actions: Array.isArray(sanitized.actions) ? sanitized.actions : [],
     observations: Array.isArray(sanitized.observations) ? sanitized.observations : [],
     toolJournalRefs: Array.isArray(sanitized.toolJournalRefs) ? sanitized.toolJournalRefs : [],
+    interruptions: Array.isArray(sanitized.interruptions) ? sanitized.interruptions : [],
+    approvals: Array.isArray(sanitized.approvals) ? sanitized.approvals : [],
+    resumeRequests: Array.isArray(sanitized.resumeRequests) ? sanitized.resumeRequests : [],
+    childRequests: Array.isArray(sanitized.childRequests) ? sanitized.childRequests : [],
+    childResults: Array.isArray(sanitized.childResults) ? sanitized.childResults : [],
   };
 }
 
@@ -102,7 +107,8 @@ export function buildCheckpointSnapshot({
   messages = [], historyCursor = null, promptFingerprints = null,
   toolJournalRefs = [], executionParams = null, model = null,
   task = taskId, resumeInfo = null, sessionMode = 'normal', researchStage = null,
-  permissionLevel = null, extra = {},
+  permissionLevel = null, interruptions = [], approvals = [], resumeRequests = [],
+  childRequests = [], childResults = [], extra = {},
 } = {}) {
   const maxSeq = steps.reduce((max, step) => Math.max(max, Number(step?.sequence) || 0), 0);
   const raw = {
@@ -129,6 +135,11 @@ export function buildCheckpointSnapshot({
     permissionLevel,
     model: sanitizeModel(model ?? {}),
     resumeInfo: clone(resumeInfo),
+    interruptions: clone(interruptions ?? []),
+    approvals: clone(approvals ?? []),
+    resumeRequests: clone(resumeRequests ?? []),
+    childRequests: clone(childRequests ?? []),
+    childResults: clone(childResults ?? []),
     ...clone(extra),
   };
   return sanitizeCheckpointSnapshot(raw);
@@ -241,6 +252,11 @@ export async function createCheckpointForRun({
     steps: Object.values(projection.steps ?? {}).sort((a, b) => a.sequence - b.sequence),
     actions: Object.values(projection.actions ?? {}).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.actionId.localeCompare(b.actionId)),
     observations: Object.values(projection.observations ?? {}),
+    interruptions: projection.interruptionOrder.map((id) => projection.interruptions[id]).filter(Boolean),
+    approvals: projection.approvalOrder.map((id) => projection.approvals[id]).filter(Boolean),
+    resumeRequests: projection.resumeRequestOrder.map((id) => projection.resumeRequests[id]).filter(Boolean),
+    childRequests: projection.childRequestOrder.map((id) => projection.childRequests[id]).filter(Boolean),
+    childResults: projection.childResultOrder.map((id) => projection.childResults[id]).filter(Boolean),
     reason: reason || snapshotData?.reason || '',
   });
   const baseCheckpoint = createCheckpoint({
