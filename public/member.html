@@ -17,17 +17,20 @@
           <div class="column" id="transcript"></div>
           <div class="composer">
             <div class="queue-row hidden" id="queueRow"></div>
-            <div class="ccard">
-              <textarea id="input" rows="1" placeholder="给委员发消息…" aria-label="给委员发消息"></textarea>
-              <div class="cbar">
-                <div class="left" id="cbarLeft"></div>
-                <div class="right" id="cbarRight"></div>
+            <div class="ccard-wrap">
+              <div class="ccard">
+                <textarea id="input" rows="1" placeholder="给委员发消息…" aria-label="给委员发消息"></textarea>
+                <div class="cbar">
+                  <div class="left" id="cbarLeft"></div>
+                  <div class="right" id="cbarRight"></div>
+                </div>
               </div>
+              <!-- 跳到底部：在发送框（.ccard）右边外面、与发送键同一水平线（12-19 委员长要求） -->
+              <button class="jump-bottom" id="jumpBottom" type="button" title="跳到最底部" aria-label="跳到最底部">↓</button>
             </div>
             <div class="cusage" id="cusage" title=""></div>
           </div>
         </div>
-        <button class="tobottom" id="tobottom" title="回到底部">↓</button>
       </div>
     </main>
   </div>

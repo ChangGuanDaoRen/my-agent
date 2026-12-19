@@ -36,6 +36,11 @@ export function readJournal(memberDirPath, sessionId) {
   }
 }
 
+/** 节流判定（可单测）：force 时必写；否则距离上次写入不足 intervalMs 就跳过。 */
+export function shouldPersist(now, lastWrite, { force = false, intervalMs = 150 } = {}) {
+  return force || lastWrite === 0 || now - lastWrite >= intervalMs;
+}
+
 function blankUsage() {
   return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, steps: 0 };
 }
@@ -70,7 +75,7 @@ export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId,
   let lastWrite = 0;
   const persist = (force = true) => {
     const now = Date.now();
-    if (!force && now - lastWrite < 150) return;
+    if (!shouldPersist(now, lastWrite, { force })) return;
     lastWrite = now;
     writeJournal(dir, sessionId, state);
   };
@@ -79,6 +84,8 @@ export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId,
   function observe(event) {
     if (!event || typeof event !== 'object' || finished) return;
     let dirty = false;
+    // 工具调用/结果是中断识别的关键状态，必须即时落盘；高频的 status/text 走节流。
+    let force = false;
     if (event.type === 'status' && event.phase) {
       state.phase = String(event.phase);
       if (event.phase === 'step_end' && event.usage) addUsage(state.usage, event.usage);
@@ -91,6 +98,7 @@ export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId,
         state.pendingCalls.push({ ...entry });
       }
       dirty = true;
+      force = true;
     } else if (event.type === 'tool_result' && event.callId) {
       const pending = state.pendingCalls.find((item) => item.callId === event.callId);
       state.pendingCalls = state.pendingCalls.filter((item) => item.callId !== event.callId);
@@ -104,13 +112,14 @@ export function createTurnJournal({ memberDir: dir, memberId, sessionId, turnId,
       const tool = state.tools.find((item) => item.callId === event.callId);
       if (tool) { tool.status = event.status ?? 'completed'; tool.finishedAt = Date.now(); }
       dirty = true;
+      force = true;
     } else if (event.type === 'text') {
       state.phase = 'replying';
       dirty = true;
     } else if (event.type === 'thinking') {
       if (state.phase === 'starting' || state.phase === 'step_start') state.phase = 'thinking';
     }
-    if (dirty) persist(true);
+    if (dirty) persist(force);
   }
 
   function finish({ status, usage = null, error = '' } = {}) {

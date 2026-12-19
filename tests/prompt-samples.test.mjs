@@ -71,19 +71,20 @@ test('样本：中央委员普通对话 / 挂载 toolkit', async () => {
   assert.equal(withTk.text.includes('调度顺序：'), false, '中央委员不给执行引擎调度指导');
 });
 
-test('样本：特派委员 restricted / user / admin、研究阶段 / 规划阶段', async () => {
+test('样本：四档权限（受限制/可执行/用户/管理员）、研究阶段 / 规划阶段', async () => {
   const { root, memberDir } = fixture();
-  for (const level of ['restricted', 'user', 'admin']) {
+  const labels = { restricted: '中央委员（受限制档）', executable: '中央委员（可执行档）', user: '中央委员（用户档）', admin: '中央委员（管理员档）' };
+  for (const level of ['restricted', 'executable', 'user', 'admin']) {
     const member = {
-      id: 'm-d', kind: 'dispatched', profile: { permissionLevel: level }, skills: [], mcp: ['agent-toolkit-a'],
+      id: 'm-d', profile: { permissionLevel: level }, skills: [], mcp: ['agent-toolkit-a'],
       executionContext: { task: '改代码', workspaces: ['C:/work/a'], cwd: 'C:/work/a', resources: [], env: {} },
     };
     const out = await composeSystemPrompt({ member, memberDir, sessionId: `s-${level}`, root, runtime: toolkit(), text: '开始', planMode: true, researchStage: 'research' });
     assertSectionStandard(out.meta);
-    assert.ok(out.text.includes('特派委员'));
+    assert.ok(out.text.includes(labels[level]), `${level}: 提示词应写明档位`);
     assert.ok(out.meta.sections.some((s) => s.id === 'research-plan' && s.loadPolicy === 'task-match'));
     assert.equal(out.meta.researchPlan, 'research');
-    assert.ok(out.meta.sections.some((s) => s.id === 'execution-engine'), '挂了 toolkit 的特派委员有执行引擎段');
+    assert.ok(out.meta.sections.some((s) => s.id === 'execution-engine'), `${level}: 挂了 toolkit 应有执行引擎段`);
   }
   const planning = await composeSystemPrompt({
     member: { id: 'm-d', kind: 'dispatched', profile: { permissionLevel: 'restricted' }, skills: [], mcp: ['agent-toolkit-a'], executionContext: { task: '规划', workspaces: ['C:/work/a'], cwd: 'C:/work/a', resources: [], env: {} } },

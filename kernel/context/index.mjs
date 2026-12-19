@@ -2,6 +2,7 @@
 export {
   ContextError, readContextState, contextStateFile, canonicalHistoryFile, messageIdAt, messageIndexFromId,
   pinsForBranch, setPinsForBranch, blocksForBranch, normalizeBranchId, addBranch,
+  assertContextUsable, repairContextState,
 } from './store.mjs';
 export {
   compactBudget,

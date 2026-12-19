@@ -9,6 +9,7 @@
 // 新实现不再改写原文，旧备份文件保留在原地不删除、不迁移。
 import fs from 'node:fs';
 import path from 'node:path';
+import { withFileLock } from '../lockfile.mjs';
 
 export const CONTEXT_STATE_VERSION = 2;
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -208,44 +209,28 @@ function sleep(ms) {
 
 /**
  * 同一会话的 Context State 写入用锁文件串行化（跨进程：内核进程与面板进程可能同时写）。
- * 锁文件用 O_EXCL 创建；超过 staleMs 的锁视为上次进程崩掉留下的残留，清掉重试。
- * 拿不到锁就报 CONTEXT_LOCKED，不静默覆盖别人的修改。
- * 等待用 setTimeout（非阻塞），不占用事件循环。
+ * 锁的实现（owner token、心跳、原子回收、所有权校验释放）在 kernel/lockfile.mjs。
+ * 拿不到锁就报 CONTEXT_LOCKED，不静默覆盖别人的修改；等待用 setTimeout，不占用事件循环。
  */
 export async function withContextLock(memberDir, sessionId, fn, { timeoutMs = 3000, staleMs = 20000 } = {}) {
-  const dir = contextDir(memberDir);
-  await fs.promises.mkdir(dir, { recursive: true });
-  const lockFile = path.join(dir, `${assertSessionId(sessionId)}.lock`);
-  const started = Date.now();
-  let handle = null;
-  for (;;) {
-    try {
-      handle = await fs.promises.open(lockFile, 'wx');
-      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
-      break;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      try {
-        const stat = await fs.promises.stat(lockFile);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          await fs.promises.rm(lockFile, { force: true });
-          continue;
-        }
-      } catch { /* 锁刚好被释放 */ }
-      if (Date.now() - started > timeoutMs) {
-        throw new ContextError('CONTEXT_LOCKED', '同一会话的上下文状态正在被另一个进程修改，稍后再试');
-      }
-      await sleep(25);
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    try { await handle?.close(); } catch { /* ignore */ }
-    try { await fs.promises.rm(lockFile, { force: true }); } catch { /* ignore */ }
-  }
+  const lockFile = path.join(contextDir(memberDir), `${assertSessionId(sessionId)}.lock`);
+  return withFileLock(lockFile, fn, {
+    timeoutMs,
+    staleMs,
+    onLocked: () => new ContextError('CONTEXT_LOCKED', '同一会话的上下文状态正在被另一个进程修改，稍后再试'),
+  });
 }
 
+/** Context State 损坏时的统一拒绝：任何普通写入/压缩/保护操作都不能把损坏状态当空状态盖掉原文件。 */
+export function assertContextUsable(state, action = '修改') {
+  if (state && state.corrupt) {
+    const detail = state.corrupt.message ?? state.corrupt.code ?? 'unknown';
+    throw new ContextError('CONTEXT_CORRUPT', `Context State 文件损坏（${detail}），已拒绝${action}；原文件保留，先修复或备份后再试`);
+  }
+  return state;
+}
+
+/** 原子写 JSON：临时文件 + rename。rename 失败直接抛错，绝不退回直接写原文件（那会绕过原子性、可能写坏原文件）。 */
 function atomicWriteJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
@@ -255,25 +240,54 @@ function atomicWriteJson(file, value) {
     fs.renameSync(tmp, file);
   } catch (error) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    // 改名失败时退回直接写：不能因为临时文件问题丢掉这次状态更新
-    fs.writeFileSync(file, body, 'utf8');
+    throw new ContextError('CONTEXT_WRITE_FAILED', `写 Context State 失败（原文件未动）：${error?.message ?? error}`);
   }
 }
 
 export function writeContextState(memberDir, sessionId, state) {
+  // 磁盘上是一个损坏文件时，必须先走 repairContextState 明确修复并留备份；不允许普通写入把它覆盖掉。
+  const existing = readContextState(memberDir, sessionId);
+  if (existing.corrupt) assertContextUsable(existing, '写入');
   const next = normalizeState({ ...state, updatedAt: new Date().toISOString() }, sessionId);
   atomicWriteJson(contextStateFile(memberDir, sessionId), next);
   return next;
 }
 
-/** 在锁内完成 read → mutate → write；mutate 返回 false 表示不改写。 */
+/** 在锁内完成 read → mutate → write；mutate 返回 false 表示不改写。损坏状态直接拒绝（不静默修成空状态）。 */
 export function mutateContextState(memberDir, sessionId, mutate) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
+    assertContextUsable(state, '写入');
     const result = mutate(state);
     if (result === false) return { state, changed: false };
     const saved = writeContextState(memberDir, sessionId, state);
     return { state: saved, changed: true };
+  });
+}
+
+/**
+ * 显式修复损坏的 Context State：先把原文件复制成独立备份（<sid>.json.corrupt-<时间>.bak），
+ * 再写入一份空状态。原来的损坏文件一个字节都不改。返回备份路径供界面/日志展示。
+ */
+export async function repairContextState(memberDir, sessionId) {
+  return withContextLock(memberDir, sessionId, () => {
+    const file = contextStateFile(memberDir, sessionId);
+    let text = null;
+    try { text = fs.readFileSync(file, 'utf8'); } catch (error) {
+      if (error?.code === 'ENOENT') { return { repaired: false, reason: 'missing' }; }
+      throw new ContextError('CONTEXT_CORRUPT', `仍然读不了 Context State（${error?.code ?? error}），无法备份，未修复`);
+    }
+    let ok = false;
+    try { JSON.parse(text); ok = true; } catch { ok = false; }
+    if (ok) return { repaired: false, reason: 'healthy' };
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backup = `${file}.corrupt-${stamp}.bak`;
+    fs.copyFileSync(file, backup);
+    const blank = blankContextState(sessionId);
+    blank.updatedAt = new Date().toISOString();
+    blank.repairedFrom = path.basename(backup);
+    atomicWriteJson(file, blank);
+    return { repaired: true, backup };
   });
 }
 

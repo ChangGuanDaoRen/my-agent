@@ -1,10 +1,10 @@
 // Prompt Composer 的上下文模块：运行环境 + 任务执行上下文（唯一一份角色/权限/工作区描述）
-// + 执行引擎（仅在确需执行引擎时给特派委员完整指导）+ brief / remember / memory 使用口径 / 用户偏好。
+// + 执行引擎（受限制档说明不放行；可执行/用户/管理员档在确需执行引擎时给完整指导）+ brief / remember / memory 使用口径 / 用户偏好。
 // 规则：同一事实只在一个 section 里讲；不再像旧版那样在 envSection 与 workshopSection 各讲一遍角色和权限。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { permissionPolicyOf } from '../permissions.mjs';
+import { permissionPolicyOf, PERMISSION_LEVEL_LABELS } from '../permissions.mjs';
 
 const NL = String.fromCharCode(10);
 
@@ -17,22 +17,25 @@ function readText(file) {
 }
 
 function permissionLabel(policy) {
-  if (policy.kind === 'central') return '中央委员';
-  const level = policy.permissionLevel === 'user' ? '用户权限' : policy.permissionLevel === 'admin' ? '管理员权限' : '受限';
-  return `特派委员（${level}档位）`;
+  const label = PERMISSION_LEVEL_LABELS[policy.permissionLevel] ?? '受限制';
+  return `中央委员（${label}档）`;
 }
 
 function roleSectionText(policy) {
   const mode = policy.researchPlanning
-    ? '研究规划模式可用（特派专属；研究阶段只调查，规划阶段出 Plan，不执行修改）'
-    : '研究规划模式不可用（中央委员没有研究规划模式）';
-  if (policy.kind === 'central') {
-    return `角色与权限：中央委员（智囊团/参谋，负责分析、讨论、评审与提供意见；不是项目经理、总调度器或工作流负责人）。读取全盘（秘密目录除外，受 Windows ACL 限制）。${mode}。`;
+    ? '研究规划模式可用（会话模式，所有中央委员都能开启；研究阶段只调查，规划阶段出 Plan，不执行修改）'
+    : '研究规划模式不可用';
+  const level = policy.permissionLevel;
+  if (level === 'restricted') {
+    return `角色与权限：${permissionLabel(policy)}。读取全盘（秘密目录除外，受 Windows ACL 限制）；可以使用读类 MCP 工具。除此之外的写文件、执行命令、agent-toolkit 等工具均不可用。${mode}。`;
   }
-  if (policy.permissionLevel === 'restricted') {
-    return `角色与权限：${permissionLabel(policy)}。读取全盘（秘密目录除外，受 Windows ACL 限制）；中央区域 C:/central 可直接写；受限档位下工作区里的项目修改与命令执行只能通过 agent-toolkit Toolkit 能力完成，没有 process_run，不能用内置 write/edit 绕过 Toolkit 写工作区。${mode}。`;
+  if (level === 'executable') {
+    return `角色与权限：${permissionLabel(policy)}。读取全盘（秘密目录除外，受 Windows ACL 限制）与读类 MCP 工具同受限制档；若已连接 agent-toolkit 且注册了工作区，可在注册工作区使用 agent-toolkit 全部工具。其余写文件与命令执行工具仍不可用。${mode}。`;
   }
-  return `角色与权限：${permissionLabel(policy)}。全盘读取与写入（秘密目录除外，仍受 Windows ACL 限制），以当前 Windows 身份长期运行；可直接使用 process_run 或内置文件工具，agent-toolkit 可选（复杂/需恢复/需验证/需交付的任务用）。${mode}。`;
+  if (level === 'admin') {
+    return `角色与权限：${permissionLabel(policy)}。以管理员权限的提升进程长期运行（由用户确认并经 UAC 开启）；可使用内置写、process_run 与全部已接 MCP（秘密目录除外，仍受 Windows ACL 限制）。${mode}。`;
+  }
+  return `角色与权限：${permissionLabel(policy)}。以当前 Windows 用户身份长期运行，是用户的化身；在用户授权下可执行所能做到的一切：内置写文件、process_run 与全部已接 MCP（秘密目录除外，仍受 Windows ACL 限制）。${mode}。`;
 }
 
 function envSection({
@@ -42,21 +45,18 @@ function envSection({
   const policy = permissionPolicyOf(member);
   const now = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short' }).format(new Date());
   const targets = Array.isArray(workspaces) ? workspaces.filter(Boolean) : [];
-  const roots = policy.kind === 'central'
-    ? (writeRoots.length ? writeRoots : policy.writeRoots)
-    : (policy.allowAnyWrite ? [] : (writeRoots.length ? writeRoots : policy.writeRoots));
   const lines = [
     '## 运行环境（每轮现场生成，变了以这里为准）',
     `- 现在：${now}（北京时间）；系统：${os.type()} ${os.release()}（${process.platform}、${os.arch()}）`,
     `- 进程目录（Host 进程 cwd）：${cwd || '（未配置）'}`,
     `- ${roleSectionText(policy)}`,
   ];
-  if (policy.kind === 'central') {
-    lines.push(`- 可写目录（中央写入权；内置 write/edit 强制边界）：${roots.join('、') || '（未配置，写操作会被拒）'}。中央资料/笔记/分析报告/决策草稿可直接写，不强制走 staging。`);
-  } else if (policy.permissionLevel === 'restricted') {
-    lines.push(`- 可写目录：${(roots.length ? roots : ['C:/central']).join('、')}（中央区域直接写）。`);
-  } else {
+  if (policy.allowAnyWrite) {
     lines.push('- 可写范围：除秘密目录外的路径（秘密目录在文件/搜索入口拒绝）；写边界以代码为准。');
+  } else if (policy.permissionLevel === 'executable') {
+    lines.push('- 可写范围：无。内置 write/edit 与 process_run 不可用；注册工作区内的写入与执行只能通过 agent-toolkit（可执行档）。');
+  } else {
+    lines.push('- 可写范围：无。受限制档只能读（全盘，秘密目录除外）与使用读类 MCP 工具；写文件、执行命令、agent-toolkit 都不可用，需要时由用户改权限档位。');
   }
   if (executionContext) {
     lines.push(
@@ -82,9 +82,10 @@ function envSection({
 }
 
 /**
- * 执行引擎说明：
- *   - 中央委员：不给执行引擎操作指南（参谋/评审不是工作流负责人），挂载了也只说明能力属性。
- *   - 特派委员：只在确实挂了 agent-toolkit/工作区执行引擎进程时给完整调度指导；没挂就说明未挂载，不编造工具。
+ * 执行引擎说明（按四档权限）：
+ *   - 受限制：agent-toolkit 不放行（挂载了也只说明不放行，不给调度指导）。
+ *   - 可执行：只在确实挂了 agent-toolkit/工作区执行引擎进程时给完整调度指导；没挂就说明未挂载，不编造工具。
+ *   - 用户/管理员：同可执行，且 Toolkit 是可选项。
  * 工作区 → 工具前缀映射只在有执行引擎时列一次。
  */
 function executionEngineSection({ member = {}, workspaces = [], workshopServers = [], mounted = [] }) {
@@ -94,13 +95,12 @@ function executionEngineSection({ member = {}, workspaces = [], workshopServers 
     .filter((item) => item && item.serverName && item.workspace && targets.includes(item.workspace));
   const hasToolkit = toolkitServers.length > 0 || mounted.includes('agent-toolkit') || mounted.includes('my-workshop');
 
-  if (policy.kind === 'central') {
+  if (policy.permissionLevel === 'restricted') {
     if (!hasToolkit) return '';
     return [
-      '## 执行引擎（已挂载 agent-toolkit；中央委员仅作能力参考）',
-      '- 中央委员是参谋/评审者，不承担工作流负责人或项目执行职责；需要确定性多步执行/交付时，把工序与验收方案交用户或承担该任务的特派委员。',
-      targets.length ? `- 当前会话任务工作区（执行资源）：${targets.join('、')}（仅作上下文，不代表身份）。` : '',
-    ].filter(Boolean).join(NL);
+      '## 执行引擎（已挂 agent-toolkit；受限制档不放行）',
+      '- 当前为受限制档：agent-toolkit 工具不可用。需要执行时由用户把该委员改到可执行档（并注册工作区）或用户档。',
+    ].join(NL);
   }
 
   const lines = [];
@@ -110,19 +110,27 @@ function executionEngineSection({ member = {}, workspaces = [], workshopServers 
     return lines.join(NL);
   }
 
-  lines.push('## 执行引擎（agent-toolkit；特派委员任务）');
+  lines.push('## 执行引擎（agent-toolkit）');
   if (targets.length) {
     lines.push('工作区 → 执行引擎工具前缀：');
     for (const dir of targets) {
       const found = toolkitServers.find((item) => item.workspace === dir);
       lines.push(found ? `- ${dir} → mcp__${found.serverName}__` : `- ${dir}：未挂对应执行引擎进程（未绑定时不能用它执行工作区操作）`);
     }
-    lines.push('- 工作区不止一个时用对应前缀调用，不要把工作区 A 的工序跑到 B；runId 只在所属工作区数据根下有意义，汇报要带工作区归属。');
+    const prefixes = [...new Set(toolkitServers.map((item) => item.serverName))];
+    if (targets.length > 1 && prefixes.length === 1) {
+      // 多工作区收敛：工具名共用一套，工作区通过 workspace 参数路由（不传用当前任务主工作区）。
+      const defaultTarget = toolkitServers.find((item) => item.workspaceDefault)?.workspace
+        ?? targets.find((dir) => toolkitServers.some((item) => item.workspace === dir)) ?? targets[0];
+      lines.push(`- 多个工作区共用同一套 mcp__${prefixes[0]}__ 工具：调用任一工具时带 workspace 参数选择工作区（不传用当前任务主工作区 ${defaultTarget}）；不要把工作区 A 的工序跑到 B；runId 只在所属工作区数据根下有意义，汇报要带工作区归属。`);
+    } else if (targets.length > 1) {
+      lines.push('- 工作区不止一个时用对应前缀调用，不要把工作区 A 的工序跑到 B；runId 只在所属工作区数据根下有意义，汇报要带工作区归属。');
+    }
   } else {
     lines.push('- 当前任务未指定工作区；需要执行引擎时由任务执行上下文指定工作区。');
   }
-  lines.push(policy.permissionLevel === 'restricted'
-    ? '执行入口：受限档位下 agent-toolkit 是工作区操作的主要入口；需要确定性多步处理、模型生成/语义判定、结构化校验、并行或可恢复执行时交给工作流引擎，不要自己重写 Workflow Runtime。'
+  lines.push(policy.permissionLevel === 'executable'
+    ? '执行入口：可执行档下 agent-toolkit 是注册工作区操作的主要入口（写入与执行都走它）；需要确定性多步处理、模型生成/语义判定、结构化校验、并行或可恢复执行时交给工作流引擎，不要自己重写 Workflow Runtime。'
     : '执行分工：简单直接的任务直接用 Host 文件工具或 process_run；复杂、长时间、需暂停恢复/验证/交付的任务交给 agent-toolkit（可选，不为用而用，也不放弃它的恢复与验证能力）。');
 
   const primary = toolkitServers[0]?.serverName ?? (mounted.includes('agent-toolkit') ? 'agent-toolkit' : 'my-workshop');
@@ -130,7 +138,7 @@ function executionEngineSection({ member = {}, workspaces = [], workshopServers 
   return lines.join(NL);
 }
 
-// 只有已挂执行引擎的特派委员才收到这段操作指导（可注入 primary 服务名做测试）。
+// 只有已挂执行引擎且档位放行（可执行/用户/管理员）的委员才收到这段操作指导（可注入 primary 服务名做测试）。
 export function toolkitWorkflowGuidance(primary = 'agent-toolkit') {
   const prefix = `mcp__${primary}__`;
   return [

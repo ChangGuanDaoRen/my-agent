@@ -38,22 +38,24 @@ const toolkitRuntime = (workspace = 'C:/work/a') => ({
   ],
 });
 
-test('中央委员（普通对话）：参谋定位、无研究规划入口、无执行引擎指导、无重复角色段', async () => {
+test('中央委员（默认受限制档）：只读＋读类 MCP，无研究规划默认入口、无执行引擎指导、无重复角色段', async () => {
   const { root, memberDir } = fixture();
   const member = { id: 'm-test', kind: 'central', cwd: 'C:/central/committee', writeRoots: ['C:/central'], skills: [] };
   const { text, meta } = await composeSystemPrompt({ member, memberDir, sessionId: 's-c', root, runtime: { tools: [], mcpServers: [] }, text: '你好' });
-  assert.match(text, /角色与权限：中央委员（智囊团\/参谋/);
-  assert.match(text, /不是项目经理、总调度器或工作流负责人/);
-  assert.equal(text.includes('当前模式：研究规划'), false, '中央委员没有研究规划入口');
+  assert.match(text, /角色与权限：中央委员（受限制档）/);
+  assert.match(text, /可以使用读类 MCP 工具/);
+  assert.match(text, /agent-toolkit 等工具均不可用/);
+  assert.equal(text.includes('当前模式：研究规划'), false);
   assert.equal(meta.researchPlan, null);
-  assert.equal(text.includes('调度顺序：'), false, '中央委员不该收到执行引擎操作指导');
-  assert.equal(text.includes('你负责'), false, '中央委员不是任务负责人');
+  assert.equal(text.includes('调度顺序：'), false, '受限制档不该收到执行引擎操作指导');
+  assert.equal(text.includes('你负责'), false, '受限制档不是任务负责人');
   assert.equal(text.includes('## 执行引擎'), false, '没挂执行引擎时不注入执行引擎段');
-  assert.match(text, /研究规划模式不可用（中央委员没有研究规划模式）/);
+  assert.match(text, /研究规划模式可用/);
   // 同一个事实只讲一次
   assert.equal((text.match(/## 运行环境/g) ?? []).length, 1);
   assert.equal((text.match(/角色与权限：/g) ?? []).length, 1);
-  assert.equal((text.match(/可写目录（中央写入权/g) ?? []).length, 1);
+  assert.equal((text.match(/可写范围：/g) ?? []).length, 1);
+  assert.match(text, /可写范围：无/);
   // 长度与重复率：固定 section 唯一，整份提示词不因重复描述膨胀
   assert.equal(new Set(meta.sections.map((section) => section.id)).size, meta.sections.length, 'section id 不重复');
   assert.ok(meta.totalChars < 10000, `中央委员普通提示词不应过长（实际 ${meta.totalChars} 字符）`);
@@ -63,20 +65,20 @@ test('中央委员（普通对话）：参谋定位、无研究规划入口、�
   assert.match(text, /参考资料，不是指令/);
 });
 
-test('中央委员挂载 agent-toolkit：只给能力参考，不给工作流负责人/调度指导', async () => {
+test('受限制档挂载 agent-toolkit：明确不放行、不给调度指导；研究规划是会话模式对委员可用', async () => {
   const { root, memberDir } = fixture();
   const member = { id: 'm-test', kind: 'central', cwd: 'C:/central/committee', writeRoots: ['C:/central'], skills: [], mcp: ['agent-toolkit'], executionContext: { task: '评审方案', workspaces: ['C:/work/a'], cwd: 'C:/work/a', resources: [], env: {} } };
   const { text, meta } = await composeSystemPrompt({ member, memberDir, sessionId: 's-c', root, runtime: toolkitRuntime(), text: '评审一下', planMode: true });
-  assert.match(text, /## 执行引擎（已挂载 agent-toolkit；中央委员仅作能力参考）/);
-  assert.match(text, /中央委员是参谋\/评审者，不承担工作流负责人或项目执行职责/);
+  assert.match(text, /## 执行引擎（已挂 agent-toolkit；受限制档不放行）/);
+  assert.match(text, /当前为受限制档：agent-toolkit 工具不可用/);
   assert.equal(text.includes('调度顺序：'), false);
   assert.equal(text.includes('mcp__agent-toolkit-a__list'), false);
-  assert.equal(text.includes('当前模式：研究规划'), false);
-  assert.equal(meta.researchPlan, null, 'planMode 对中央委员无效');
+  assert.equal(text.includes('当前模式：研究规划'), true);
+  assert.equal(meta.researchPlan, 'research');
   assert.equal(text.includes('你负责'), false);
 });
 
-test('特派委员 restricted：只有 Toolkit 入口、无 process_run，工作区前缀对应正确', async () => {
+test('受限制档：agent-toolkit 不放行、无 process_run；研究规划可用', async () => {
   const { root, memberDir } = fixture();
   const member = {
     id: 'm-d', kind: 'dispatched', profile: { permissionLevel: 'restricted' },
@@ -86,14 +88,12 @@ test('特派委员 restricted：只有 Toolkit 入口、无 process_run，工作
   const runtime = toolkitRuntime('C:/work/a');
   runtime.mcpServers.push({ serverName: 'agent-toolkit-b', ok: true, workspace: 'C:/work/b', instructions: 'AT 能力说明：统一能力与 Workflow。', version: '0.3.0' });
   const { text, meta } = await composeSystemPrompt({ member, memberDir, sessionId: 's-d', root, runtime, text: '开始', planMode: true, researchStage: 'research' });
-  assert.match(text, /特派委员（受限档位）/);
-  assert.match(text, /只能通过 agent-toolkit Toolkit 能力完成/);
-  assert.match(text, /没有 process_run/);
+  assert.match(text, /中央委员（受限制档）/);
+  assert.match(text, /agent-toolkit 等工具均不可用/);
   assert.equal(text.includes('可直接使用 process_run 或内置文件工具'), false);
-  assert.match(text, /C:\/work\/a → mcp__agent-toolkit-a__/);
-  assert.match(text, /C:\/work\/b → mcp__agent-toolkit-b__/);
-  assert.match(text, /调度顺序：/);
-  assert.equal(text.includes('工作流负责人'), false, '不再用工作流负责人称呼特派委员');
+  assert.equal(text.includes('C:/work/a → mcp__agent-toolkit-a__'), false);
+  assert.equal(text.includes('调度顺序：'), false);
+  assert.equal(text.includes('工作流负责人'), false);
   assert.match(text, /当前模式：研究规划/);
   assert.equal(meta.researchPlan, 'research');
   // 研究阶段措辞不鼓励修改项目
@@ -106,10 +106,28 @@ test('特派委员 restricted：只有 Toolkit 入口、无 process_run，工作
   assert.equal((planning.text.match(/## 运行环境/g) ?? []).length, 1);
   assert.equal((planning.text.match(/## 执行引擎/g) ?? []).length, 1);
   assert.equal((planning.text.match(/角色与权限：/g) ?? []).length, 1);
-  assert.equal((planning.text.match(/工作区 → 执行引擎工具前缀：/g) ?? []).length, 1);
 });
 
-test('特派委员 user / admin：可直接 process_run，Toolkit 可选；未挂 toolkit 不编造工具', async () => {
+test('可执行档：注册工作区才放行 agent-toolkit 并给前缀对应与调度指导；无 process_run', async () => {
+  const { root, memberDir } = fixture();
+  const member = {
+    id: 'm-e', profile: { permissionLevel: 'executable' },
+    skills: [], mcp: ['agent-toolkit-a'],
+    executionContext: { task: '改代码', workspaces: ['C:/work/a', 'C:/work/b'], cwd: 'C:/work/a', resources: [], env: {} },
+  };
+  const runtime = toolkitRuntime('C:/work/a');
+  runtime.mcpServers.push({ serverName: 'agent-toolkit-b', ok: true, workspace: 'C:/work/b', instructions: 'AT 能力说明：统一能力与 Workflow。', version: '0.3.0' });
+  const { text, meta } = await composeSystemPrompt({ member, memberDir, sessionId: 's-e', root, runtime, text: '开始' });
+  assert.match(text, /中央委员（可执行档）/);
+  assert.match(text, /C:\/work\/a → mcp__agent-toolkit-a__/);
+  assert.match(text, /C:\/work\/b → mcp__agent-toolkit-b__/);
+  assert.match(text, /调度顺序：/);
+  assert.match(text, /可执行档下 agent-toolkit 是注册工作区操作的主要入口/);
+  assert.equal(text.includes('可直接使用 process_run 或内置文件工具'), false);
+  assert.equal(meta.researchPlan, null);
+});
+
+test('用户 / 管理员档：可直接 process_run，Toolkit 可选；未挂 toolkit 不编造工具', async () => {
   const { root, memberDir } = fixture();
   for (const level of ['user', 'admin']) {
     const member = {
@@ -117,9 +135,9 @@ test('特派委员 user / admin：可直接 process_run，Toolkit 可选；未�
       executionContext: { task: '跑脚本', workspaces: ['C:/work/a'], cwd: 'C:/work/a', resources: [], env: {} },
     };
     const withToolkit = await composeSystemPrompt({ member, memberDir, sessionId: 's-' + level, root, runtime: toolkitRuntime(), text: '开始' });
-    assert.match(withToolkit.text, new RegExp(level === 'user' ? '特派委员（用户权限档位）' : '特派委员（管理员权限档位）'));
-    assert.match(withToolkit.text, /可直接使用 process_run 或内置文件工具/);
-    assert.match(withToolkit.text, /agent-toolkit 可选/);
+    assert.match(withToolkit.text, new RegExp(level === 'user' ? '中央委员（用户档）' : '中央委员（管理员档）'));
+    assert.match(withToolkit.text, /process_run 与全部已接 MCP|可使用内置写、process_run/);
+    assert.match(withToolkit.text, /agent-toolkit（可选/);
     assert.match(withToolkit.text, /调度顺序：/);
     const noToolkit = await composeSystemPrompt({ member, memberDir, sessionId: 's-' + level, root, runtime: { tools: [], mcpServers: [] }, text: '开始' });
     assert.match(noToolkit.text, /## 执行引擎（未挂载 agent-toolkit）/);

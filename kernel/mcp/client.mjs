@@ -8,6 +8,7 @@
 //   3. 工具结果超过 100KB 落盘 temp/mcp-results/，上下文里只留头尾与文件路径；
 //   4. 关闭、超时、服务器错误都带 server 名，便于定位是哪个 MCP 挂了。
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import pathMod from 'node:path';
 import readline from 'node:readline';
@@ -303,10 +304,27 @@ export function connect(spec, options = {}) {
   return session;
 }
 
-/** 从 tools/call 的返回里取出内容；失败时抛错，让上层看到原因。
+/** 把 MCP tools/call 的 content 拆成 text / image / 其他类型（其他类型记名字，不静默丢掉）。
+ *  图片按 MCP ImageContent 原样保留：{ mimeType, data(base64) }。 */
+export function extractMcpContent(result) {
+  const parts = Array.isArray(result?.content) ? result.content : [];
+  const texts = [];
+  const images = [];
+  const other = [];
+  for (const part of parts) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text' && typeof part.text === 'string') texts.push(part.text);
+    else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
+      images.push({ mimeType: String(part.mimeType || 'image/png'), data: part.data });
+    } else other.push(String(part.type ?? 'unknown'));
+  }
+  return { texts, images, other };
+}
+
+/** 从 tools/call 的返回里取出文本；失败时抛错，让上层看到原因。
  *  服务器给了 structuredContent 就用它（省掉从文本里猜 JSON 结构）；
  *  没有才退回 text 通道，老服务器照样能接。 */
-export async function textOf(result, options = {}) {
+async function textBodyOf(result, options = {}) {
   const parts = Array.isArray(result?.content) ? result.content : [];
   const text = parts.filter((part) => part?.type === 'text').map((part) => part.text).join(String.fromCharCode(10));
   if (result?.isError) {
@@ -325,7 +343,8 @@ export async function textOf(result, options = {}) {
   if (!clipped.clipped) return body;
 
   // 超过上限就落盘全文；写不进去也不能让这次调用失败。
-  const name = `${options.serverName ?? 'mcp'}-${options.toolName ?? 'result'}-${Date.now().toString(36)}.txt`
+  // 文件名带随机后缀：并发调用同一毫秒也不会互相覆盖。
+  const name = `${options.serverName ?? 'mcp'}-${options.toolName ?? 'result'}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}.txt`
     .replace(/[^A-Za-z0-9._-]/g, '_');
   const file = pathMod.join(RESULT_DIR, name);
   let note = '';
@@ -333,8 +352,53 @@ export async function textOf(result, options = {}) {
     await fs.mkdir(RESULT_DIR, { recursive: true });
     await fs.writeFile(file, body, 'utf8');
     note = `（完整结果 ${clipped.bytes} 字节，全文在 ${file}；需要时用 read 分段读）`;
+    pruneResultDir().catch(() => {});
   } catch (error) {
     note = `（完整结果 ${clipped.bytes} 字节，落盘失败：${error?.message ?? error}）`;
   }
   return `${clipped.text}\n\n${note}`;
+}
+
+/** temp/mcp-results 清理：只保留最近 RESULT_KEEP_FILES 个文件，或删掉超过 RESULT_KEEP_DAYS 天的旧文件。 */
+const RESULT_KEEP_FILES = 200;
+const RESULT_KEEP_DAYS = 7;
+export async function pruneResultDir(dir = RESULT_DIR) {
+  let names = [];
+  try { names = await fs.readdir(dir); } catch { return { removed: 0 }; }
+  const rows = [];
+  for (const name of names) {
+    if (name.endsWith('.tmp') || name === 'images') continue;
+    try {
+      const stat = await fs.stat(pathMod.join(dir, name));
+      if (stat.isFile()) rows.push({ name, mtimeMs: stat.mtimeMs, size: stat.size });
+    } catch { /* 文件刚被删 */ }
+  }
+  rows.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const cutoff = Date.now() - RESULT_KEEP_DAYS * 24 * 3600 * 1000;
+  let removed = 0;
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (index >= RESULT_KEEP_FILES || row.mtimeMs < cutoff) {
+      try { await fs.rm(pathMod.join(dir, row.name), { force: true }); removed += 1; } catch { /* ignore */ }
+    }
+  }
+  return { removed };
+}
+
+/** 兼容旧调用：只要文本。 */
+export async function textOf(result, options = {}) {
+  const { images, other } = extractMcpContent(result);
+  const body = await textBodyOf(result, options);
+  const extra = other.length > 0 ? `\n（结果里还有 ${other.length} 个未识别的内容类型：${[...new Set(other)].join('、')}）` : '';
+  // 有图片但调用方只要文本时：不能假装没有图片——明确写出来（图片本体由 toolResultOf 的调用方处理）。
+  const imageNote = images.length > 0 ? `\n（结果里还有 ${images.length} 张图片${extra ? '' : ''}）` : '';
+  return `${body}${extra}${imageNote}`;
+}
+
+/** 工具结果（多模态）：{ text, images }。图片是 MCP ImageContent 的 { mimeType, data(base64) } 数组。 */
+export async function toolResultOf(result, options = {}) {
+  const { images, other } = extractMcpContent(result);
+  const body = await textBodyOf(result, options);
+  const extra = other.length > 0 ? `\n（结果里还有 ${other.length} 个未识别的内容类型：${[...new Set(other)].join('、')}）` : '';
+  return { text: `${body}${extra}`, images };
 }

@@ -70,12 +70,12 @@ export function isPlanAllowed(tool, options = {}) {
 }
 
 
-// 按委员类型×权限档位过滤 MCP 工具：
-// - user/admin 特派委员：全部可用；
-// - 受限特派委员与中央委员：只读/信息类 MCP 可直接用；agent-toolkit 是受限档位的工作区执行入口，
-//   允许全部 Toolkit 工具（由 Toolkit 工作区边界约束）；其他可修改/控制外部系统的 MCP 工具默认拒绝。
+// 按四档权限过滤 MCP 工具（委员不再分类型）：
+// - user/admin：全部可用（内置写与 process_run 由 permissionPolicy.directExec/allowAnyWrite 控制）；
+// - restricted：只放行读类 MCP 工具（本地白名单 + 读动词启发式）；agent-toolkit 等执行类工具一律拒绝；
+// - executable：在 restricted 基础上放行 agent-toolkit（只在注册工作区，由 Toolkit 进程与 workspace 路由白名单约束）。
 // 工作区型服务在多个工作区时会被复制成 `<服务名>-<目录slug>`（见 workshops.mjs）：
-// 策略白名单必须按前缀认它，否则多工作区机器上受限档位与规划模式会把 Toolkit 全部拒掉。
+// 策略白名单必须按前缀认它，否则多工作区机器上可执行档与规划模式会把 Toolkit 全部拒掉。
 const TOOLKIT_SERVERS = new Set(['agent-toolkit', 'my-workshop']);
 const TOOLKIT_SERVER_PATTERN = /^(agent-toolkit|my-workshop)-[a-z0-9][a-z0-9-]*$/i;
 
@@ -84,8 +84,27 @@ export function isToolkitServer(server) {
   return TOOLKIT_SERVERS.has(name) || TOOLKIT_SERVER_PATTERN.test(name);
 }
 
-const SYSTEM_INFO_SERVERS = new Set(['memory', 'search', 'machine']);
+// 读类 MCP 工具白名单（Host 本地策略；不信任 MCP 自报的 readOnlyHint/annotations）。
+// 受限制档只放行这张表；可执行档在此基础上多出 agent-toolkit；用户与管理员档全部放行。
+// browser 只放页面与标签的只读查询：launch/eval/fetch/harvest 会启动进程、改页面或写文件，不属读类。
+export const READ_ONLY_MCP = {
+  memory: new Set(['memory_context', 'memory_search', 'memory_get', 'memory_recall']),
+  search: new Set(['search', 'fetch']),
+  machine: new Set(['machine_sections', 'machine_get', 'machine_search']),
+  github: new Set([
+    'github_get_me', 'github_get_rate_limit', 'github_get_repo', 'github_list_repos',
+    'github_list_issues', 'github_get_issue', 'github_list_pull_requests', 'github_get_pull_request',
+    'github_search_code', 'github_search_repositories', 'github_search_issues', 'github_get_file',
+    'github_list_commits', 'github_list_branches',
+  ]),
+  browser: new Set(['doctor', 'tabs']),
+};
+
+// 受限制与可执行档不能调用内置写工具（写文件/执行命令）；用户与管理员档才放行。
+export const BUILTIN_WRITE_TOOLS = new Set(['write', 'edit']);
+
 const READ_ONLY_PREFIX = /^(get|list|search|read|status|stats|info|inspect|describe|doctor|tabs|sections|query|find)/i;
+const NON_READ_WORD = /eval|harvest|fetch|write|append|send|delete|update|create|run|exec/i;
 
 function planAllowedTools(server) {
   if (PLAN_ALLOWED_MCP[server]) return PLAN_ALLOWED_MCP[server];
@@ -93,20 +112,28 @@ function planAllowedTools(server) {
   return null;
 }
 
+/** 读类 MCP 工具判定：已知服务查白名单；未知服务按读动词启发式（不含写/执行动词）。 */
+export function isReadOnlyMcpTool(server, shortName) {
+  const known = READ_ONLY_MCP[server];
+  if (known) return known.has(shortName);
+  if (isToolkitServer(server)) return false;
+  return READ_ONLY_PREFIX.test(shortName) && !NON_READ_WORD.test(shortName);
+}
+
 export function isToolAllowedForMember(tool, member) {
   const name = String(tool?.name ?? '');
   if (name === '') return false;
-  if (!name.startsWith('mcp__')) return true;
   const policy = permissionPolicyOf(member);
-  if (policy.kind === 'dispatched' && (policy.permissionLevel === 'user' || policy.permissionLevel === 'admin')) return true;
+  if (!name.startsWith('mcp__')) {
+    // 内置写工具（write/edit）要用户档及以上；其余内置工具由各自门禁控制（process_run 看 directExec）。
+    if (BUILTIN_WRITE_TOOLS.has(name)) return policy.allowAnyWrite === true;
+    return true;
+  }
+  if (policy.permissionLevel === 'user' || policy.permissionLevel === 'admin') return true;
   const at = name.indexOf('__', 5);
   if (at <= 5) return false;
   const server = name.slice(5, at);
   const shortName = name.slice(at + 2);
-  if (policy.kind === 'dispatched' && isToolkitServer(server)) return true;
-  if (SYSTEM_INFO_SERVERS.has(server)) return true;
-  const planAllowed = planAllowedTools(server);
-  if (planAllowed && planAllowed.has(shortName)) return true;
-  // 未知服务/未知工具在受限与中央角色下默认拒绝，避免新挂一个 MCP 就绕过受限档位。
-  return READ_ONLY_PREFIX.test(shortName) && !/eval|harvest|fetch|write|append|send|delete|update|create|run|exec/i.test(shortName);
+  if (isToolkitServer(server)) return policy.toolkit === true;
+  return isReadOnlyMcpTool(server, shortName);
 }

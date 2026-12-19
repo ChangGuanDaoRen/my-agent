@@ -9,10 +9,10 @@ export const CODE_ROOT = path.resolve(HERE, '..', '..');
 
 export function resolveRulesRoot({ root } = {}) {
   if (process.env.MY_AGENT_RULES_DIR) return path.resolve(process.env.MY_AGENT_RULES_DIR);
-  if (process.env.MY_AGENT_HOME && !root) return path.join(path.resolve(process.env.MY_AGENT_HOME), 'data', 'rules');
-  const base = root ? path.resolve(root) : CODE_ROOT;
-  const home = process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGENT_HOME) : '';
-  if (home && base === home) return path.join(base, 'data', 'rules');
+  const base = root ? path.resolve(root) : (process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGENT_HOME) : CODE_ROOT);
+  // 生产里 runner.mjs / run.mjs 把 MY_AGENT_HOME 设成仓库根（等于 CODE_ROOT）。
+  // 这时 data/rules 并不存在；与「没设 MY_AGENT_HOME」一样回退到同级 agent-rules，
+  // 否则全局/Host 规则加载为空（生产实测 global/host ENOENT）。
   if (base === CODE_ROOT) return path.resolve(CODE_ROOT, '..', 'agent-rules');
   return path.join(base, 'data', 'rules');
 }

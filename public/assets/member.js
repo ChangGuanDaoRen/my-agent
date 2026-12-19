@@ -21,7 +21,15 @@ let member = null;
 let currentSession = null;
 let streaming = false;
 let live = null;
-let pinned = false;
+/**
+ * 当前这一页是否正看着一轮在跑：
+ *   · streaming=true —— 自己发的 POST 流还在读；
+ *   · live 非空 —— 实时区在（包括刷新/断线后由全局 SSE 接上的被动 live，ensurePassiveLive 只在会话 running 时创建）。
+ * 停止入口（/stop 不依赖 streaming）、发送键图标、Esc、/stop 命令都以它为准，不能只看 streaming。
+ */
+function turnRunning() {
+  return Boolean(streaming || live);
+}
 let lastSent = null;
 // 编辑历史用户消息：发送前先截断到该消息之前，再把新内容作为新消息发出。
 let pendingEdit = null;
@@ -31,11 +39,11 @@ let planMode = false;
 let researchStage = 'research';
 let researchStageBusy = false;
 try { planMode = localStorage.getItem(PLAN_KEY) === '1'; } catch { /* 隐私模式 */ }
-const PERMISSION_LABELS = { restricted: '受限', user: '用户权限', admin: '管理员权限', central: '中央' };
-function researchPlanningAllowed() { return member?.kind === 'dispatched'; }
+const PERMISSION_LABELS = { restricted: '受限制', executable: '可执行', user: '用户', admin: '管理员' };
+function researchPlanningAllowed() { return true; }
 function permissionLabelOf(m) {
   if (!m) return '';
-  return m.kind === 'central' ? '中央委员' : `特派委员 · ${PERMISSION_LABELS[m.permissionLevel] ?? '受限'}`;
+  return `中央委员 · ${PERMISSION_LABELS[m.permissionLevel] ?? '受限制'}`;
 }
 function syncResearchStageFromSession() {
   const phase = currentSession?.researchPlan?.phase === 'planning' ? 'planning' : 'research';
@@ -44,6 +52,16 @@ function syncResearchStageFromSession() {
 let composerKey = '';
 // 运行中队列：steer（下一轮请求前注入）与 followup（这一轮结束后执行）
 let queueItems = [];
+let queueSignature = '';
+
+// 读侧显示标题：空串/纯空白或旧版自动生成留下的字面量「空」→ 默认占位；不把污染标题显示给用户。
+function displaySessionTitle(session) {
+  if (!session) return '未选会话';
+  const raw = String(session.title ?? '').trim();
+  if (raw === '') return '新会话';
+  if (raw === '空' && session.titleSource !== 'manual' && session.titleLocked !== true) return '新会话';
+  return raw;
+}
 
 // 把当前会话写进地址栏：刷新、复制链接、从概览点进来都回到同一段对话。
 function setSessionInUrl(session) {
@@ -395,10 +413,9 @@ async function recoverOutbox() {
     const current = outboxFind(pending.id);
     if (!current || current.state !== pending.state) continue;
     if (verdict.outcome === 'accepted') {
+      // 已确认发出的那条：直接丢掉 outbox 记录即可，不再显示输入区上方的「已发出」提示栏
+      // （via 'running' 与 'transcript' 都不显示；2026-12-19 委员长当场要求）。
       outboxDrop(pending.id);
-      sendNotice(verdict.via === 'running'
-        ? '上一次那条消息其实已经发出去了（这一轮还在跑），跑完会出现在下面的记录里。'
-        : '上一次那条消息其实已经发出去了（刷新前就发成功了），下面是已保存的对话。');
       continue;
     }
     if (verdict.outcome === 'not-accepted') {
@@ -495,7 +512,7 @@ function iconStop() {
 
 /* ---------------- 载入 ---------------- */
 
-async function load({ transcript = true, state: refreshState = true } = {}) {
+async function load({ transcript = true, state: refreshState = true, toBottom = false } = {}) {
   closeCommandMenu();
   const [stateData, memberData] = await Promise.all([
     refreshState || !state ? api('/api/models') : Promise.resolve(null),
@@ -535,7 +552,7 @@ async function load({ transcript = true, state: refreshState = true } = {}) {
   await loadQueue();
   if (!streaming && !live) setStatus(member.status === 'running' ? 'run' : 'idle', member.status === 'running' ? '运行中' : '空闲');
   // 轮次结束时只刷新外壳；重画 transcript 会把已展开的工具步骤折回去并闪一下。
-  if (transcript) renderTranscript();
+  if (transcript) renderTranscript({ toBottom });
 }
 
 /* ---------------- 侧栏 ---------------- */
@@ -547,15 +564,8 @@ function renderSide() {
   side.innerHTML = '';
 
   const top = el('div', 'side-top');
-  top.append(el('div', 'mark', member.name.slice(0, 1)));
-  const who = el('div', 'who');
-  const envInfo = member.executionEnvironment;
-  const envLabel = member.kind === 'dispatched'
-    ? ` · ${envInfo?.mode === 'elevated' ? (envInfo.state === 'running' ? '提升环境已启动' : '提升环境未启动') : (envInfo?.state === 'ready' ? '执行环境就绪' : '执行环境')}`
-    : '';
-  who.append(el('div', 'n', member.name), el('div', 'm', `${permissionLabelOf(member)} · ${member.model.model}${envLabel}`));
-  if (member.tagline) who.append(el('div', 'm tag', member.tagline));
-  top.append(who);
+  // 卡头只显示委员名称（12-19 委员长要求）：头像方块、权限、模型、执行环境、简介全都不显示。
+  top.append(el('div', 'n', member.name));
   side.append(top);
 
   const fresh = el('button', 'side-new', '＋ 新会话');
@@ -563,14 +573,24 @@ function renderSide() {
   side.append(fresh, el('div', 'side-label', '会话'));
 
   const list = el('div', 'side-list');
-  if (!member.sessions.length) list.append(el('div', 'empty-note', '还没有会话；发第一条消息会自动建一个'));
-  const ordered = [...member.sessions].sort((a, b) => ((a.archived ? 1 : 0) - (b.archived ? 1 : 0))
-    || (b.running ? 1 : 0) - (a.running ? 1 : 0)
-    || String(b.updatedAt ?? b.createdAt).localeCompare(String(a.updatedAt ?? a.createdAt)));
+  // 空会话（一条消息都没有的「新会话」）不进列表，除非是当前正在看的那个或正在跑：
+  // 连点「＋ 新会话」或用接口建出来的空会话会把真会话挤到下面（12-19 实测堆了 11 个同名空会话）。
+  const isEmptySession = (session) => (session.messageCount ?? session.transcript?.length ?? 0) === 0;
+  const ordered = [...member.sessions]
+    .filter((session) => !isEmptySession(session) || session.id === currentSession?.id || session.running)
+    .sort((a, b) => ((a.archived ? 1 : 0) - (b.archived ? 1 : 0))
+      || (b.running ? 1 : 0) - (a.running ? 1 : 0)
+      || String(b.updatedAt ?? b.createdAt).localeCompare(String(a.updatedAt ?? a.createdAt)));
+  if (!ordered.length) list.append(el('div', 'empty-note', '还没有会话；发第一条消息会自动建一个'));
   for (const session of ordered) {
     const row = el('button', `side-item${currentSession?.id === session.id ? ' on' : ''}${session.archived ? ' archived' : ''}`);
     row.dataset.sid = session.id;
-    row.append(el('span', 't', session.title));
+    row.append(el('span', 't', displaySessionTitle(session)));
+    if (session.archived) {
+      const badge = el('span', 'arch-badge', '已归档');
+      badge.title = '已归档：可在会话菜单里取消归档';
+      row.append(badge);
+    }
     // 一个会话最多一个点：正在跑就显示空心环（这时候「未读」没意义），否则才提示未读实心点。
     if (session.running) {
       const dot = el('span', 'run-dot', '');
@@ -594,7 +614,8 @@ function renderSide() {
       toggleDrawer(false);
       renderSide();
       renderHead();
-      renderTranscript();
+      // 切会话＝新进入一个会话页面：滚到底。
+      renderTranscript({ toBottom: true });
       renderComposer();
       updateBusy();
       if (!streaming && !live) setStatus(member.status === 'running' ? 'run' : 'idle', member.status === 'running' ? '运行中' : '空闲');
@@ -617,8 +638,12 @@ function renderHead() {
   // 返回键统一放左上角第一项：先去控制台，再看当前所在。
   const back = el('button', 'crumb back', '← 委员会控制台');
   back.onclick = () => { location.href = '/'; };
-  const here = el('span', 'crumb now', `${member.name} · ${currentSession?.title ?? '未选会话'}`);
-  here.title = here.textContent;
+  const hereText = `${member.name} · ${currentSession ? displaySessionTitle(currentSession) : '未选会话'}`;
+  const here = el('span', 'crumb now');
+  // 文本包一层 span 才能出省略号：.crumb 是 inline-flex，text-overflow 对弹性容器里的匿名文本不生效，
+  // 原来会话名被硬切掉一段且没有省略号（12-19 截图）。
+  here.append(el('span', 'crumb-text', hereText));
+  here.title = hereText;
   titles.append(back, el('span', 'sep', '/'), here);
   head.append(titles);
 
@@ -722,7 +747,7 @@ const liveState = {
   sessionUsage: null,       // 本会话累计
   lastMeta: null,           // 最近一轮：{ model, provider, contextWindow, context, durationMs, firstTokenMs, toolCalls, step }
   tools: [],       // 当前这一轮的工具流水
-  thinking: '',    // 当前这一轮的思考原文（内部，不展示）
+  thinking: '',    // 当前这一轮的思考原文（界面在实时「思考」块里展示，见 paintLiveThink）
   firstTokenMs: null,
   step: 0,
   toolCalls: 0,
@@ -920,7 +945,10 @@ let usageSignature = '';
 
 function usageSummaryData(running) {
   const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
-  const turn = running ? liveState.turnUsage : liveState.usageTotal;
+  // 运行中但这一轮还没拿到任何用量读数（刚发消息、等首字、首步还没回来）时，退回上一轮的完整读数：
+  // 底部条保持「输入/输出/缓存/上下文/本会话/本轮/耗时/首字/工具」整行，不塌成「本会话 + 耗时」残行。
+  const liveTurn = Boolean(running) && n(liveState.turnUsage?.total_tokens) > 0;
+  const turn = liveTurn ? liveState.turnUsage : liveState.usageTotal;
   const session = liveState.sessionUsage;
   const meta = liveState.lastMeta ?? {};
   const items = [];
@@ -940,23 +968,23 @@ function usageSummaryData(running) {
   }
   if (session && n(session.total_tokens) > 0) items.push({ k: 'all', t: `本会话 ${fmtTokens(n(session.total_tokens))}` });
   if (turn && n(turn.total_tokens) > 0) items.push({ k: 'turn', t: `本轮 ${fmtTokens(n(turn.total_tokens))}` });
-  const elapsed = running
+  const elapsed = liveTurn
     ? (liveState.turnStartedAt ? Date.now() - liveState.turnStartedAt : null)
     : (Number.isFinite(meta.durationMs) ? meta.durationMs : null);
   if (Number.isFinite(elapsed) && elapsed >= 0) items.push({ k: 'time', t: `耗时 ${fmtDuration(elapsed)}` });
-  const firstToken = running ? liveState.firstTokenMs : (Number.isFinite(meta.firstTokenMs) ? meta.firstTokenMs : liveState.firstTokenMs);
+  const firstToken = liveTurn ? liveState.firstTokenMs : (Number.isFinite(meta.firstTokenMs) ? meta.firstTokenMs : liveState.firstTokenMs);
   if (Number.isFinite(firstToken)) items.push({ k: 'ttft', t: `首字 ${firstToken < 1000 ? `${Math.round(firstToken)}ms` : `${(firstToken / 1000).toFixed(1)}s`}` });
-  const toolSteps = running ? liveState.toolCalls : (Number.isFinite(meta.toolCalls) ? meta.toolCalls : null);
+  const toolSteps = liveTurn ? liveState.toolCalls : (Number.isFinite(meta.toolCalls) ? meta.toolCalls : null);
   if (Number.isFinite(toolSteps) && toolSteps > 0) items.push({ k: 'tool', t: `工具 ${toolSteps} 步` });
   const cost = costBreakdown(turn, meta);
   if (cost.known) items.push({ k: 'cost', t: `费用 ≈ ${cost.total.toFixed(4)}（本地估算）` });
-  return { items, turn, session, meta };
+  return { items, turn, session, meta, liveTurn };
 }
 
 function usageDetailGroups(running) {
   const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
   const data = usageSummaryData(running);
-  const { turn, session, meta } = data;
+  const { turn, session, meta, liveTurn } = data;
   const groups = [];
 
   const turnRows = [];
@@ -1016,15 +1044,15 @@ function usageDetailGroups(running) {
   groups.push({ id: 'context', title: '上下文与压缩', rows: ctxRows });
 
   const perfRows = [];
-  const elapsed = running
+  const elapsed = liveTurn
     ? (liveState.turnStartedAt ? Date.now() - liveState.turnStartedAt : null)
     : (Number.isFinite(meta.durationMs) ? meta.durationMs : null);
   if (Number.isFinite(elapsed) && elapsed >= 0) perfRows.push(['本轮耗时', fmtDuration(elapsed)]);
-  const ft = running ? liveState.firstTokenMs : (Number.isFinite(meta.firstTokenMs) ? meta.firstTokenMs : liveState.firstTokenMs);
+  const ft = liveTurn ? liveState.firstTokenMs : (Number.isFinite(meta.firstTokenMs) ? meta.firstTokenMs : liveState.firstTokenMs);
   if (Number.isFinite(ft)) perfRows.push(['首 Token 时间', ft < 1000 ? `${Math.round(ft)}ms` : `${(ft / 1000).toFixed(1)}s`]);
-  const steps = running ? liveState.step : meta.step;
+  const steps = liveTurn ? liveState.step : meta.step;
   if (Number.isFinite(steps) && steps > 0) perfRows.push(['模型请求步数', `${steps} 步`]);
-  const tools = running ? liveState.toolCalls : meta.toolCalls;
+  const tools = liveTurn ? liveState.toolCalls : meta.toolCalls;
   if (Number.isFinite(tools) && tools >= 0) perfRows.push(['工具调用步数', `${tools} 步${liveState.toolFailures ? `（失败 ${liveState.toolFailures}）` : ''}`]);
   if (!perfRows.length) perfRows.push(['状态', '还没有性能读数']);
   groups.push({ id: 'perf', title: '响应性能', rows: perfRows });
@@ -1060,6 +1088,10 @@ function paintUsage() {
   if (signature === usageSignature && node.firstChild) return;
   usageSignature = signature;
   const hadFocus = document.activeElement?.classList?.contains('cusage-toggle');
+  // #cusage 在 #scroll 的吸底输入卡里：清空重建会改内容高度，浏览器可能把 scrollTop 夹小（看起来跳了一下）。
+  // 记录重建前的滚动位置，重建完原样写回（同一条同步任务内，不暴露中间帧）。
+  const scrollBox = $('scroll');
+  const prevScrollTop = scrollBox ? scrollBox.scrollTop : 0;
   node.innerHTML = '';
   node.classList.toggle('on', hasAny);
 
@@ -1097,7 +1129,8 @@ function paintUsage() {
     detail.append(sec);
   }
   node.append(detail);
-  if (hadFocus) toggle.focus();
+  if (hadFocus) toggle.focus({ preventScroll: true });
+  if (scrollBox && scrollBox.scrollTop !== prevScrollTop) scrollBox.scrollTop = prevScrollTop;
   if (usageOpen && !liveState.context && !liveState.contextLoading && Date.now() - (liveState.contextFetchedAt || 0) > 15000) refreshContextState();
 }
 
@@ -1391,8 +1424,17 @@ async function reloadContextMessages() {
   paintContextModal();
 }
 
+function sessionHasContent(session = currentSession) {
+  if (!session) return false;
+  return (session.messageCount ?? session.transcript?.length ?? 0) > 0;
+}
+
 async function openContextModal() {
   if (!currentSession) { toast('先建一个会话'); return; }
+  if (!sessionHasContent(currentSession)) {
+    toast('这个会话还没有内容：先发一条消息，再来管理上下文');
+    return;
+  }
   closeContextModal();
   const mask = el('div', 'modal');
   mask.setAttribute('role', 'dialog');
@@ -1578,15 +1620,39 @@ function ensureLiveTicker() {
 
 /* my-workshop 回执：不丢进 pre 里让人自己读 JSON，做成一张卡（状态、逐步、用量、产物、验收）。
    数据只来自这一次工具结果，不额外轮询；面板链接由 MY_AGENT_WORKSHOP_URL 配置，没配就不显示。 */
+/* 复制到剪贴板：优先 Clipboard API，失败时回退到选区 + execCommand。
+   旧实现只有 navigator.clipboard.writeText，失败就一句「复制失败」，用户不知道是
+   内容为空、权限被拒还是页面失焦（2026-12-18 面板实测「复制整轮」失败且无原因）。
+   现在：空内容直接说「没有可复制的内容」；权限问题回退 execCommand；都失败才报失败原因。 */
 function copyText(value, label) {
   const text = String(value ?? '');
-  if (!text) return;
+  if (text.trim() === '') { toast('没有可复制的内容'); return; }
   const done = () => toast(`${label ?? '已复制'}`);
+  const fallback = (reason) => {
+    try {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      area.style.pointerEvents = 'none';
+      document.body.append(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      if (ok) { done(); return; }
+    } catch { /* 落到下面的失败提示 */ }
+    toast(`复制失败：${reason}`);
+  };
   if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).then(done, () => toast('复制失败'));
+    navigator.clipboard.writeText(text).then(done, (error) => {
+      const name = String(error?.name ?? '');
+      if (name === 'NotAllowedError') fallback('浏览器不允许访问剪贴板，请检查页面是否在前台');
+      else fallback(name || String(error?.message ?? '未知错误'));
+    });
     return;
   }
-  toast('这个浏览器不支持剪贴板');
+  fallback('这个浏览器不支持剪贴板接口');
 }
 
 /** 面板链接（纯函数在 workshop-card.js，这里只把当前 state 的配置喂进去）。 */
@@ -1860,13 +1926,20 @@ function updateThinkRow(node, text, summary = '') {
   const body = String(text ?? '');
   const summaryText = String(summary ?? '');
   const displayBody = body || summaryText;
+  // 标题与 thinkRow 同口径：有原文就叫「思考」，只有可读摘要才叫「思考摘要」。
+  const isSummaryOnly = summaryText !== '' && (body === '' || body === summaryText);
+  const nameNode = node.querySelector('.think-head .name');
+  if (nameNode) {
+    const nextName = isSummaryOnly ? '思考摘要' : '思考';
+    if (nameNode.textContent !== nextName) nameNode.textContent = nextName;
+  }
   const bodyNode = node.querySelector('.think-body');
   if (bodyNode && bodyNode.textContent !== displayBody) {
     bodyNode.textContent = displayBody;
-    bodyNode.scrollTop = bodyNode.scrollHeight;
   }
   const previewNode = node.querySelector('.think-preview');
-  if (previewNode) previewNode.textContent = summaryText || displayBody;
+  const previewText = summaryText || displayBody;
+  if (previewNode && previewNode.textContent !== previewText) previewNode.textContent = previewText;
   const argNode = node.querySelector('.think-head .arg');
   if (argNode) argNode.textContent = `${displayBody.trim().length} 字`;
 }
@@ -1923,12 +1996,18 @@ function stepsBlock(steps) {
   const box = el('div', 'steps');
   const pending = new Map();
   const thinking = [];
+  const thinkingSummary = [];
   const cards = [];   // 画成卡的结果放到过程外面：那是这次的主要结果，默认就该看见
   let anyFailure = false;
   for (const step of steps) {
     // 思考統一放到最后（2026-12-13 委员长习惯：上面滚工具，下面看思考）。
     // 以前是按到达顺序插：思考往往在工具之前，就把它顶到上面了。
-    if (step.kind === 'thinking') { thinking.push(step.text ?? ''); continue; }
+    // 新旧形状都认：旧记录只有 text；新记录 text 是原文、summary 是可读摘要（折叠预览用摘要，展开看原文）。
+    if (step.kind === 'thinking') {
+      thinking.push(step.text ?? '');
+      if (step.summary) thinkingSummary.push(step.summary);
+      continue;
+    }
     if (step.kind === 'call') {
       pending.set(step.callId, step);
       const placeholder = stepRow(step, null);
@@ -1964,7 +2043,12 @@ function stepsBlock(steps) {
     wrap.append(proc);
   }
   for (const row of cards) wrap.append(row);
-  if (thinking.length) wrap.append(thinkRow(thinking.join('')));
+  // 没有思考内容的轮次不生成空块；两者都有时只画一个 thinkRow（预览用摘要、展开看原文，不重复堆两份）。
+  const thinkBody = thinking.join('');
+  const thinkSummary = thinkingSummary.join('');
+  if (thinkBody.trim() || thinkSummary.trim()) {
+    wrap.append(thinkRow(thinkBody.trim() ? thinkBody : thinkSummary, { summary: thinkSummary }));
+  }
   return wrap;
 }
 
@@ -2164,32 +2248,56 @@ function fmtTime(iso) {
   return `${date} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/* ---------------- 滚动 ----------------
+   自动滚动只发生在三种情况（12-19 委员长要求）：
+   1) 新进入一个会话页面（初次打开、侧栏切会话、新建/建好会话）；
+   2) 在发送框发送消息；
+   3) 点发送框右边、「↓」跳到底部按钮（在框外，与发送键同一水平线）。
+   流式输出、思考刷新、工具行、轮次结束、断流重画 transcript 都不自动滚动。 */
+function scrollToBottom() {
+  const box = $('scroll');
+  if (!box) return;
+  const jump = () => { box.scrollTop = box.scrollHeight; };
+  jump();
+  // 内容高度下一帧才落定（折行、输入卡高度）：补一帧，避免滚到底还差一截。
+  requestAnimationFrame(jump);
+}
+
 let renderSeq = 0;
-async function renderTranscript() {
+async function renderTranscript({ toBottom = false } = {}) {
   const mine = ++renderSeq;
   const box = $('transcript');
-  // 重渲染会清空 DOM，滚动位置必须自己保存：用户停在底部才跟到底，
-  // 正在往上翻就恢复原比例，不把他的视线拽走（2026-12-12 用户要求）。
+  // 滚动位置由下面的逻辑管：进入页面时滚到底（toBottom），其余重画只按原比例恢复位置。
+  // 而且重建期间不能先清空 #transcript：清空后内容高度塌陷，#scroll 的 scrollTop 会被浏览器夹到 0，
+  // 大会话重建要几秒，肉眼就是「滑着滑着跳回顶部」（2026-12-19 用户实测）。
+  // 现在先把新内容建在离线片段里，加载完一次性替换，再恢复 scrollTop——中间没有「空内容」帧暴露给用户。
   const scrollBox = $('scroll');
   const prevRatio = scrollBox.scrollHeight > 0 ? scrollBox.scrollTop / scrollBox.scrollHeight : 0;
-  const wasBottom = pinned;
-  box.innerHTML = '';
-  live = null;
-  // 切会话/重渲染时清掉上一段会话的运行态，避免状态串线（工具数、失败数、当前工具、上下文）。
-  liveState.tool = null;
-  liveState.toolCalls = 0;
-  liveState.toolFailures = 0;
-  liveState.toolMs = 0;
-  liveState.step = 0;
-  liveState.currentTool = '';
-  liveState.activity = '';
-  liveState.thinking = '';
-  liveState.compaction = null;
-  liveState.context = null;
-  liveState.contextLoading = false;
-  liveState.contextFetchedAt = 0;
+  // 刷新/断线后由全局 SSE 建起来的被动实时区（live）：重建期间不能丢（工具行、思考块都挂在它下面），
+  // 历史重建完把它接回最下面，顺序仍是「历史 → 实时区」。
+  // 只保留「属于当前会话」的 live：从正在跑的会话切到另一个会话（或新建会话）时，上一段的
+  // 实时区（工具行/思考块）不能挂到新会话下面，也不能让新会话被当成「运行中」。
+  // 12-19 实测：刷新后点「＋ 新会话」，空「新会话」页里显示着上一会话的工具行和停止按钮。
+  if (live && live.sessionId !== currentSession?.id) live = null;
+  const keepLive = live;
+  if (!keepLive) {
+    live = null;
+    // 切会话/重渲染时清掉上一段会话的运行态，避免状态串线（工具数、失败数、当前工具、上下文）。
+    liveState.tool = null;
+    liveState.toolCalls = 0;
+    liveState.toolFailures = 0;
+    liveState.toolMs = 0;
+    liveState.step = 0;
+    liveState.currentTool = '';
+    liveState.activity = '';
+    liveState.thinking = '';
+    liveState.compaction = null;
+    liveState.context = null;
+    liveState.contextLoading = false;
+    liveState.contextFetchedAt = 0;
+  }
   if (!currentSession) {
-    box.append(el('div', 'empty-note', '还没有会话。直接在下面说第一句话，会话会自动建好。'));
+    box.replaceChildren(el('div', 'empty-note', '还没有会话。直接在下面说第一句话，会话会自动建好。'));
     return;
   }
   try {
@@ -2202,7 +2310,9 @@ async function renderTranscript() {
       const row = document.querySelector(`.side-item[data-sid="${currentSession.id}"]`);
       row?.querySelector('.unread-dot')?.remove();
     }
-    if (!data.transcript.length) box.append(el('div', 'empty-note', `和${member.name}的第一轮对话，从下面输入框开始。`));
+    // 新内容先建在离线片段里（不碰 #transcript 现有高度；全部建完再一次性替换）。
+    const out = document.createDocumentFragment();
+    if (!data.transcript.length) out.append(el('div', 'empty-note', `和${member.name}的第一轮对话，从下面输入框开始。`));
     let lastUser = null;
     for (const [index, item] of data.transcript.entries()) {
       // 空 Assistant 记录（旧数据/中断留下的空壳）不生成空白气泡；有没有回答由下面的 gap-note 说明。
@@ -2225,10 +2335,10 @@ async function renderTranscript() {
         };
       // 单条渲染失败不能把整段对话吞掉：画一条说明，其余照常显示。
       try {
-        box.append(renderTurn(item, turnCtx));
+        out.append(renderTurn(item, turnCtx));
       } catch (error) {
         console.error('这一条渲染失败', error);
-        box.append(el('div', 'gap-note', `这一条没能渲染出来（数据可能不完整）：${error?.message ?? error}`));
+        out.append(el('div', 'gap-note', `这一条没能渲染出来（数据可能不完整）：${error?.message ?? error}`));
       }
       // 刷新后如果某条用户消息后面没有有效回答（面板/内核中途重启、轮次被中断），别留一片空白：
       // 不能只看下一条 role 是不是 assistant——空壳 Assistant 不算回答；要有正文、工具过程或明确失败。
@@ -2242,19 +2352,20 @@ async function renderTranscript() {
         if (!answered) {
           const isLast = index === data.transcript.length - 1;
           if (!(isLast && currentSession?.running)) {
-            box.append(el('div', 'gap-note', '这一轮没有留下回答（面板或内核中途重启/中断）'));
+            out.append(el('div', 'gap-note', '这一轮没有留下回答（面板或内核中途重启/中断）'));
           }
         }
       }
     }
-    if (wasBottom) {
-      scrollToBottom();
-      setTimeout(scrollToBottom, 120);
-    } else {
-      scrollBox.scrollTop = prevRatio * scrollBox.scrollHeight;
-    }
-    // 默认不替人往下滚：停在原处，右下角箭头提示还有新内容
-    $('tobottom')?.classList.toggle('on', !nearBottom());
+    // 一次性替换：历史在前，正在跑的实时区（keepLive 或等待期间新建的 live）接在最后。
+    // 替换与 scrollTop 恢复在同一个同步任务里完成，浏览器不会先画出「高度塌陷 → 跳顶」的中间帧。
+    const liveTurn = live?.turn ?? null;
+    if (liveTurn?.parentNode) liveTurn.remove();
+    if (liveTurn) box.replaceChildren(out, liveTurn);
+    else box.replaceChildren(out);
+    // 只有「新进入会话页面」才滚到底（进入时传 toBottom）；其余重画按原比例恢复位置，不往底部跳。
+    if (toBottom) scrollToBottom();
+    else scrollBox.scrollTop = prevRatio * scrollBox.scrollHeight;
     // 从 transcript 还原用量（刷新后也认账）：本会话累计 + 最后一轮的最后一步（算上下文）。
     liveState.sessionUsage = data.transcript.reduce((sum, item) => (
       item.role === 'assistant' ? mergeUsage(sum, item.usageTotal ?? item.usage) : sum
@@ -2264,7 +2375,10 @@ async function renderTranscript() {
     const assistants = data.transcript.filter((item) => item.role === 'assistant');
     const withUsage = [...assistants].reverse().find((item) => item.usage);
     const withTotal = [...assistants].reverse().find((item) => item.usageTotal ?? item.usage);
-    const lastMetaItem = [...assistants].reverse().find((item) => item.usage || item.usageTotal || Number.isFinite(item.durationMs) || Number.isFinite(item.contextWindow) || item.context);
+    const metaCandidate = [...assistants].reverse().find((item) => item.usage || item.usageTotal || Number.isFinite(item.durationMs) || Number.isFinite(item.contextWindow) || item.context);
+    // 最近一轮没有用量读数（失败/停止/刚开始跑）时，元信息跟着「真正有读数的上一轮」走：
+    // 否则底部只剩「本会话 X 耗时 Y」这种残行（12-19 委员长：残行上一边去，底部一直按完整行显示）。
+    const lastMetaItem = withUsage ?? withTotal ?? metaCandidate;
     liveState.usage = withUsage?.usage ?? null;
     liveState.usageTotal = withTotal?.usageTotal ?? withTotal?.usage ?? null;
     liveState.usageContextWindow = Number.isFinite(withUsage?.contextWindow) ? withUsage.contextWindow : null;
@@ -2287,6 +2401,8 @@ async function renderTranscript() {
     if (currentSession?.id) refreshContextState();
     // 刷新后接上正在跑的轮次：不等事件，先把实时区建出来（内核可能在等首字，几十秒没事件）。
     if (!streaming && !live && currentSession?.running) ensurePassiveLive();
+    // 发停止按钮状态重画：被动 live 建起来之后发送键要显示成「停止」（turnRunning() 看 live）。
+    updateBusy();
     // Turn Journal：上一轮被强杀/中断时，在会话末尾给出中断状态与未完成调用提示。
     paintJournal(data.journal);
   } catch (error) {
@@ -2304,44 +2420,6 @@ function paintJournal(journal) {
   const note = el('div', 'gap-note journal-interrupted',
     `上一轮被中断（${journal.turnId ?? '未知轮次'}）${names ? `；未完成的工具调用：${names}。结果未知，不要自动重试，先核对结果` : '；没有未完成的工具调用'}`);
   box.append(note);
-}
-
-/* ---------------- 滚动：只有停在底部时才跟随 ---------------- */
-
-function nearBottom() {
-  const scroll = $('scroll');
-  return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
-}
-
-function scrollToBottom() {
-  const scroll = $('scroll');
-  const jump = () => { scroll.scrollTop = scroll.scrollHeight; };
-  jump();
-  // 内容高度是异步变化的（字体、图片、输入卡自动增高、流式追加）：
-  // 同步滚一次之后，在接下来两帧再补齐，避免「滚到底差一截」。
-  requestAnimationFrame(() => {
-    jump();
-    requestAnimationFrame(jump);
-  });
-  pinned = true;
-  $('tobottom').classList.remove('on');
-}
-
-// 内容或输入卡变高时，只要还停在底部就重新贴底。
-// 覆盖：切换会话后字体加载、流式长文本、输入框多行自动增高。
-function watchHeights() {
-  if (typeof ResizeObserver !== 'function') return;
-  const ro = new ResizeObserver(() => {
-    if (pinned) scrollToBottom();
-  });
-  ro.observe($('transcript'));
-  ro.observe(document.querySelector('.composer'));
-  // 顶部常驻实时区已移除；用量区展开/收起会改变输入卡高度，composer 已被观察，无需再盯旧元素。
-}
-
-function follow() {
-  if (pinned) scrollToBottom();
-  else $('tobottom').classList.add('on');
 }
 
 /* ---------------- 输入区 ---------------- */
@@ -2378,9 +2456,9 @@ function renderComposer() {
 
   const primary = el('button', 'send');
   primary.id = 'primary';
-  primary.onclick = () => { if (streaming) stopTurn(); else sendTurn(); };
+  primary.onclick = () => { if (turnRunning()) stopTurn(); else sendTurn(); };
   // 运行中：发送键仍是停止；另外给两个明确的动作，手机上没有 Alt 键也能用。
-  if (streaming) {
+  if (turnRunning()) {
     const steer = el('button', 'pill queue-add', '追加指令');
     steer.title = '在当前工具结束后、下一次模型请求前注入';
     steer.onclick = () => queueTurn('steer');
@@ -2389,19 +2467,77 @@ function renderComposer() {
     followup.onclick = () => queueTurn('followup');
     right.append(steer, followup);
   }
-  // 上下文管理入口：放在「研究规划」按钮左侧（中央委员没有研究规划，也照样有这个入口）。
+  // 权限切换入口：发送框「上下文」按钮左侧，就地切四档（受限制 / 可执行 / 用户 / 管理员）。
+  const permSwitch = renderPermissionSwitch();
+  if (permSwitch) right.append(permSwitch);
+  // 上下文管理入口：放在「研究规划」按钮左侧。
   const ctxBtn = el('button', 'pill ctx-manage-btn', '上下文');
   ctxBtn.type = 'button';
-  ctxBtn.setAttribute('aria-label', '打开上下文管理');
-  ctxBtn.title = '查看上下文占用、压缩块、保护与版本（不改写原文）';
+  const ctxReady = sessionHasContent(currentSession);
+  ctxBtn.disabled = !ctxReady;
+  ctxBtn.setAttribute('aria-label', ctxReady ? '打开上下文管理' : '空会话没有上下文可管理');
+  ctxBtn.title = ctxReady
+    ? '查看上下文占用、压缩块、保护与版本（不改写原文）'
+    : '空会话还没有上下文可管理；先发一条消息';
   ctxBtn.onclick = () => openContextModal();
   right.append(ctxBtn);
-  // 研究规划是特派委员专属模式；入口只在特派委员界面显示。
+  // 研究规划是会话模式，所有中央委员都能开启。
   const planToggle = renderPlanToggle();
   if (planToggle) right.append(planToggle);
   right.append(primary);
   // 重建发送键后要把图标/禁用状态一起同步；只调 syncSendState 会在运行中显示成箭头。
   updateBusy();
+}
+
+// 权限切换入口：发送框「上下文」左侧，就地切四档（受限制 / 可执行 / 用户 / 管理员）。
+const PERMISSION_OPTIONS = [
+  ['restricted', '受限制', '读全盘＋读类 MCP；其余工具都不能用'],
+  ['executable', '可执行', '受限制＋已接 agent-toolkit 且注册工作区时用其全部工具'],
+  ['user', '用户', '以当前 Windows 用户身份运行（用户化身）'],
+  ['admin', '管理员', '管理员权限提升进程（UAC 确认）'],
+];
+function renderPermissionSwitch() {
+  if (!member) return null;
+  const level = member.permissionLevel ?? 'restricted';
+  const wrap = el('span', 'perm-controls');
+  wrap.style.cssText = 'position:relative;display:inline-block';
+  const button = el('button', `pill perm-toggle${level === 'admin' ? ' on' : ''}`, `权限：${PERMISSION_LABELS[level] ?? '受限制'}`);
+  button.id = 'permToggle';
+  button.type = 'button';
+  button.title = '切换该委员的权限档位（受限制 / 可执行 / 用户 / 管理员）；点这里就地切换';
+  let menu = null;
+  const closeMenu = () => { if (menu) { menu.remove(); menu = null; } };
+  button.onclick = () => {
+    if (menu) { closeMenu(); return; }
+    menu = el('div', 'perm-menu');
+    menu.style.cssText = 'position:absolute;bottom:36px;right:0;z-index:30;background:#fff;border:1px solid rgba(0,0,0,0.12);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,0.12);padding:6px;min-width:250px;display:flex;flex-direction:column;gap:4px;';
+    for (const [value, name, desc] of PERMISSION_OPTIONS) {
+      const item = el('button', `perm-item${value === level ? ' on' : ''}`);
+      item.type = 'button';
+      item.style.cssText = `text-align:left;border:0;background:${value === level ? 'rgba(0,0,0,0.05)' : 'transparent'};border-radius:8px;padding:8px 10px;cursor:pointer`;
+      const title = el('b', '', name);
+      const note = el('span', '', desc);
+      note.style.cssText = 'display:block;font-size:11px;color:inherit;opacity:.65;margin-top:2px';
+      item.append(title, note);
+      item.onclick = async () => {
+        closeMenu();
+        if (value === level) return toast('权限档位没有变化');
+        if (!confirm(`把「${member.name}」的权限档位改为「${name}」？切换会重启它的执行环境；有任务在跑时会拒绝切换。`)) return;
+        if (value === 'admin' && !confirm('管理员档位会启动独立的 Windows 提升进程，接下来会弹出 UAC。确认继续？')) return;
+        try {
+          await api(`/api/members/${member.id}/permissions`, { method: 'POST', body: JSON.stringify({ permissionLevel: value, confirm: true }) });
+          toast(`权限档位已切换为 ${name}`);
+          await load();
+        } catch (error) {
+          toast(`切换失败：${error.message}`);
+        }
+      };
+      menu.append(item);
+    }
+    wrap.append(menu);
+  };
+  wrap.append(button);
+  return wrap;
 }
 
 function renderPlanToggle() {
@@ -2411,8 +2547,8 @@ function renderPlanToggle() {
   button.id = 'planToggle';
   button.type = 'button';
   button.title = planMode
-    ? '研究规划（特派委员专属）：只研究与规划，不修改项目、不执行命令；点一下退出'
-    : '研究规划（特派委员专属）：先研究再做计划；不会实际修改项目或执行命令';
+    ? '研究规划：只研究与规划，不修改项目、不执行命令；点一下退出'
+    : '研究规划：先研究再做计划；不会实际修改项目或执行命令';
   button.setAttribute('aria-pressed', String(planMode));
   button.onclick = togglePlanMode;
   wrap.append(button);
@@ -2437,13 +2573,13 @@ function updatePlanButton() {
   button.classList.toggle('on', planMode);
   button.setAttribute('aria-pressed', String(planMode));
   button.title = planMode
-    ? '研究规划（特派委员专属）：只研究与规划，不修改项目、不执行命令；点一下退出'
-    : '研究规划（特派委员专属）：先研究再做计划；不会实际修改项目或执行命令';
+    ? '研究规划：只研究与规划，不修改项目、不执行命令；点一下退出'
+    : '研究规划：先研究再做计划；不会实际修改项目或执行命令';
   updateBusy();
 }
 
 function togglePlanMode() {
-  if (!researchPlanningAllowed()) return toast('研究规划是特派委员专属模式，中央委员没有这个模式');
+  if (!researchPlanningAllowed()) return toast('研究规划不可用');
   planMode = !planMode;
   try { localStorage.setItem(PLAN_KEY, planMode ? '1' : '0'); } catch { /* 隐私模式 */ }
   if (planMode) syncResearchStageFromSession();
@@ -2581,27 +2717,38 @@ function syncSendState() {
   const primary = $('primary');
   const input = $('input');
   if (!primary || !input) return;
-  if (streaming) { primary.disabled = false; return; }
+  if (turnRunning()) { primary.disabled = false; return; }
   primary.disabled = input.value.trim() === '' && pendingAttachments.length === 0;
 }
 
 function updateBusy() {
   const primary = $('primary');
   const input = $('input');
+  const busy = turnRunning();
   if (primary) {
     primary.innerHTML = '';
-    primary.append(streaming ? iconStop() : iconArrow());
-    primary.title = streaming ? '停止' : (COARSE_POINTER ? '发送' : '发送（Enter）');
-    primary.setAttribute('aria-label', streaming ? '停止' : '发送');
+    primary.append(busy ? iconStop() : iconArrow());
+    primary.title = busy ? '停止' : (COARSE_POINTER ? '发送' : '发送（Enter）');
+    primary.setAttribute('aria-label', busy ? '停止' : '发送');
     // 没有会话也能直接发：sendTurn 会先自动建会话
-    primary.disabled = streaming ? false : (($('input')?.value.trim() ?? '') === '' && pendingAttachments.length === 0);
-    primary.classList.toggle('busy', streaming);
+    primary.disabled = busy ? false : (($('input')?.value.trim() ?? '') === '' && pendingAttachments.length === 0);
+    primary.classList.toggle('busy', busy);
   }
   if (input) {
     // 运行中不再锁输入框：人可以先把下一句打好，等这一轮结束再发。
     input.disabled = false;
-    input.placeholder = streaming ? '运行中：Enter 追加指令，Alt+Enter 排到下一轮…'
+    input.placeholder = busy ? '运行中：Enter 追加指令，Alt+Enter 排到下一轮…'
       : planMode ? `研究规划（${researchStage === 'planning' ? '规划阶段' : '研究阶段'}）：只研究/规划，不执行修改…` : '给委员发消息…';
+  }
+  // 空会话（新建还没发过消息）没有上下文可管理：禁用入口，有了第一条消息再放开。
+  const ctxBtn = document.querySelector('.ctx-manage-btn');
+  if (ctxBtn) {
+    const ctxReady = sessionHasContent(currentSession);
+    ctxBtn.disabled = !ctxReady;
+    ctxBtn.setAttribute('aria-label', ctxReady ? '打开上下文管理' : '空会话没有上下文可管理');
+    ctxBtn.title = ctxReady
+      ? '查看上下文占用、压缩块、保护与版本（不改写原文）'
+      : '空会话还没有上下文可管理；先发一条消息';
   }
 }
 
@@ -2610,7 +2757,7 @@ async function ensureSession() {
   const data = await api(`/api/members/${member.id}/sessions`, { method: 'POST', body: '{}' });
   currentSession = data.session;
   setSessionInUrl(currentSession);
-  await load({ state: false });
+  await load({ state: false, toBottom: true });
   return currentSession;
 }
 
@@ -2625,6 +2772,38 @@ async function markSessionRead(sessionId) {
       document.querySelector(`.side-item[data-sid="${sessionId}"] .unread-dot`)?.remove();
     }
   } catch { /* 标记失败不影响对话 */ }
+}
+
+/** 把队列列表写进界面：只有内容真的变了才重画（轮询节流刷新时不抖 DOM）。 */
+function setQueueItems(items) {
+  const next = Array.isArray(items) ? items : [];
+  const signature = `${currentSession?.id ?? ''}|${JSON.stringify(next.map((item) => [item?.id, item?.kind, item?.text]))}`;
+  if (signature === queueSignature) return;
+  queueSignature = signature;
+  queueItems = next;
+  renderQueueRow();
+}
+
+// 内核在回合边界取走队列条目后不会单独通知前端（它只发 steer_applied/followup_started 事件）。
+// 除了这两个事件，再在工具/状态事件之后节流（1 秒最多一次）刷一次 GET …/queue，空队列就被隐藏。
+let lastQueueCheck = 0;
+let queueCheckTimer = null;
+function refreshQueueSoon(force = false) {
+  if (!member || !currentSession) return;
+  const now = Date.now();
+  const wait = 1000 - (now - lastQueueCheck);
+  if (force || wait <= 0) {
+    if (queueCheckTimer) { clearTimeout(queueCheckTimer); queueCheckTimer = null; }
+    lastQueueCheck = now;
+    loadQueue();
+    return;
+  }
+  if (queueCheckTimer) return;
+  queueCheckTimer = setTimeout(() => {
+    queueCheckTimer = null;
+    lastQueueCheck = Date.now();
+    loadQueue();
+  }, wait);
 }
 
 function renderQueueRow() {
@@ -2646,12 +2825,19 @@ function renderQueueRow() {
     remove.setAttribute('aria-label', '撤掉这条');
     remove.onclick = async () => {
       if (!currentSession) return;
+      remove.disabled = true;
       try {
         const out = await api(`/api/members/${member.id}/sessions/${currentSession.id}/queue/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
-        queueItems = Array.isArray(out?.items) ? out.items : [];
-        renderQueueRow();
-        toast('已撤掉');
-      } catch (error) { toast(`撤不掉：${error.message}`); }
+        // 队列是「回合边界取走即删」：内核在每一步开始前就会把 steer 取走写进历史。
+        // 所以点「×」时这条可能已经生效了，DELETE 返回 removed:false——这时必须说清楚，
+        // 不能照旧提示「已撤掉」再让用户以为内容没进模型（2026-12-18 实测：撤不掉且内容被当成本轮回答）。
+        setQueueItems(out?.items);
+        if (out?.removed) toast('已撤掉');
+        else toast('这条已经不在队列里（多半已被这一轮取走生效），撤不掉；要撤销已生效的内容请用「删除最近一轮」');
+      } catch (error) {
+        remove.disabled = false;
+        toast(`撤不掉：${error.message}`);
+      }
     };
     chip.append(remove);
     row.append(chip);
@@ -2659,12 +2845,13 @@ function renderQueueRow() {
 }
 
 async function loadQueue() {
-  if (!member || !currentSession) { queueItems = []; renderQueueRow(); return; }
+  if (!member || !currentSession) { setQueueItems([]); return; }
+  let next = [];
   try {
     const out = await api(`/api/members/${member.id}/sessions/${currentSession.id}/queue`);
-    queueItems = Array.isArray(out?.items) ? out.items : [];
-  } catch { queueItems = []; }
-  renderQueueRow();
+    next = Array.isArray(out?.items) ? out.items : [];
+  } catch { next = []; }
+  setQueueItems(next);
 }
 
 /** 运行中把这句话放进队列：steer 在下一轮模型请求前注入，followup 等这一轮结束再跑。 */
@@ -2817,11 +3004,12 @@ async function sendTurn(payload) {
   // 过程（工具、思考）在上，正文在下；与历史记录（renderTurn → stepsBlock）同一顺序。
   turn.append(steps, body);
   box.append(turn);
-  live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '', thinkingSummary: '' };
+  live = { sessionId: currentSession?.id ?? '', turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '', thinkingSummary: '' };
   live.body.hidden = true;
   // 等首字期间先不占位（见 ensurePassiveLive 的说明）：有内容再显示这一轮
   turn.hidden = true;
-  // 不替人往下滚：新内容在上方长大，右下角箭头提示还没看
+  // 发送消息＝三种自动滚到底之一（12-19 委员长要求）：只在这一刻滚一次，之后流式长高不再跟着滚。
+  scrollToBottom();
 
   streaming = true;
   lastPaint = 0;
@@ -2876,6 +3064,9 @@ async function sendTurn(payload) {
     failure = error;
   } finally {
     streaming = false;
+    // live 要在 updateBusy 之前释放：turnRunning() 看 streaming || live，
+    // 否则正常收尾这一刻还会把发送键画成「停止」。
+    live = null;
     // 这里以前多写了一句 liveState.usage = event.usage —— event 在这个作用域里不存在，
     // 每轮结束都会抛 TypeError，后面收尾（状态行、发送键、未读、侧栏刷新）全被跳过。
     // usage 已经在 done 分支里记下了，这里不需要它。
@@ -2889,7 +3080,6 @@ async function sendTurn(payload) {
     // finally 里抛出去会直接顶掉失败处理，人就永远等不到提示。
     try { await loadQueue(); } catch { /* 队列读不到不影响这次收尾 */ }
     try { if (!document.hidden) await markSessionRead(currentSession?.id); } catch { /* 同上 */ }
-    live = null;
     // 正常收尾时只刷新侧栏/头部；中途断流才重画 transcript 补上真实状态。
     try { await load({ transcript: !receivedDone, state: false }); } catch { /* 同上 */ }
   }
@@ -2958,7 +3148,30 @@ function paintLive(text, force = false) {
   live.body.innerHTML = hasBody ? html : '';
   live.body.hidden = !hasBody;
   if (hasBody) revealLive();
-  follow();
+}
+
+let lastThinkPaint = 0;
+/**
+ * 实时思考：默认收起、标题「思考」，展开看原文；沿用 thinkRow（与历史回放同一形状）。
+ * 流式 reasoning_content 可能一秒钟几十上百个增量，DOM 更新限到 120ms 一次；首次立即出现。
+ * 两种思考都有时不堆两份：折叠预览用 thinking_summary，展开正文用 reasoning_content 原文。
+ */
+function paintLiveThink(force = false) {
+  if (!live) return;
+  const raw = live.thinkingText ?? '';
+  const summary = live.thinkingSummary ?? '';
+  if (raw.trim() === '' && summary.trim() === '') return;
+  const now = Date.now();
+  if (!force && live.thinkNode && now - lastThinkPaint < 120) return;
+  lastThinkPaint = now;
+  const body = raw.trim() !== '' ? raw : summary;
+  if (!live.thinkNode) {
+    live.thinkNode = thinkRow(body, { summary });
+    live.steps.append(live.thinkNode);
+  } else {
+    updateThinkRow(live.thinkNode, body, summary);
+  }
+  revealLive();
 }
 
 /** 这一轮开始有内容了才让它占位（等首字期间不显示空块；status/心跳不触发展开）。 */
@@ -2980,24 +3193,26 @@ function revealLive() {
 function handle(event) {
   if (!live) return;
   if (Number.isInteger(event?.seq) && currentSession) noteSeq(currentSession.id, event.seq);
+  // 内核在回合边界把队列条目取走/开始跑 follow-up 时会发这两个事件：立刻刷新排队条（空则隐藏）。
+  if (event.type === 'steer_applied' || event.type === 'followup_started') {
+    refreshQueueSoon(true);
+    return;
+  }
+  // 没有队列事件时也兜底：工具/状态事件之后节流（1 秒最多一次）刷一次 GET …/queue，取走的 chip 不会一直挂着。
+  if (event.type === 'tool_pending' || event.type === 'tool_call' || event.type === 'tool_result' || event.type === 'status') {
+    refreshQueueSoon();
+  }
   if (event.type === 'thinking') {
-    // 原始 reasoning_content 是内部推理：只做内部记录，不生成面向用户的思考组件。
+    // reasoning_content 原文：展示在实时「思考」块里（默认收起，展开看原文）；只作展示，不进提示词。
     live.thinkingText += event.text ?? '';
     liveState.thinking = live.thinkingText;
+    paintLiveThink();
     return;
   }
   if (event.type === 'thinking_summary') {
-    // 优先展示模型明确给出的用户可读摘要（reasoning_summary / thinking_summary）。
+    // 模型明确给出的用户可读摘要（reasoning_summary）：折叠预览优先用它；与原文同在一个「思考」块里。
     live.thinkingSummary = (live.thinkingSummary ?? '') + (event.text ?? '');
-    if (live.thinkingSummary.trim() === '') return;
-    if (!live.thinkNode) {
-      live.thinkNode = thinkRow(live.thinkingSummary, { summary: live.thinkingSummary });
-      live.steps.append(live.thinkNode);
-    } else {
-      updateThinkRow(live.thinkNode, live.thinkingSummary, live.thinkingSummary);
-    }
-    revealLive();
-    follow();
+    paintLiveThink();
     return;
   }
   if (event.type === 'status') {
@@ -3053,7 +3268,6 @@ function handle(event) {
       }
       live.narrateNode.textContent = text;
       revealLive();
-      follow();
     }
     return;
   }
@@ -3085,12 +3299,10 @@ function handle(event) {
       live.body.hidden = true;
       liveState.activity = activityForTool(tool, input, 'running');
       setStatus('run', liveState.activity);
-      live.steps.scrollTop = live.steps.scrollHeight;
     } else {
       repaintStrip(true);
     }
     revealLive();
-    follow();
     return;
   }
   if (event.type === 'tool_result') {
@@ -3114,7 +3326,6 @@ function handle(event) {
     setStatus('run', liveState.tool ? liveState.activity : (liveState.activity || '等模型…'));
     revealLive();
     repaintStrip(true);
-    follow();
     return;
   }
   if (event.type === 'done') {
@@ -3136,7 +3347,8 @@ function handle(event) {
       step: liveState.step,
     };
     if (Number.isFinite(event.firstTokenMs)) liveState.firstTokenMs = event.firstTokenMs;
-    // 完成后思考默认收起（折叠时只露三行预览）
+    // 把节流最后漏掉的思考增量补上，完成后默认收起（折叠时只露三行预览）
+    paintLiveThink(true);
     if (live.thinkNode) live.thinkNode.open = false;
     if (document.hidden) {
       const mark = event.error === '已停止' ? '■ 已停止' : event.error ? '! 失败' : '✓ 完成';
@@ -3163,7 +3375,6 @@ function handle(event) {
     repaintStrip(true);
     usageSignature = '';
     refreshContextState(true);
-    follow();
   }
 }
 
@@ -3273,7 +3484,19 @@ function pickImage() {
   const input = document.createElement('input');
   input.type = 'file';
   input.multiple = true;
-  input.onchange = () => { for (const file of input.files ?? []) uploadAttachment(file); };
+  input.onchange = () => {
+    for (const file of input.files ?? []) uploadAttachment(file);
+    input.remove();
+  };
+  // 必须挂到 DOM 再 click：未挂载的元素在部分浏览器里 click() 会被静默忽略，
+  // 表现为点了「＋」什么也没发生（2026-12-18 面板实测；粘贴路径走 paste 事件所以一直可用）。
+  // 不在 blur 时移除：文件选择框打开会让元素失焦，change 还没回来就删掉会丢文件。
+  // 改为选中后自己移除，另外给一个兜底超时清理取消选择的情况。
+  input.style.position = 'fixed';
+  input.style.left = '-9999px';
+  input.style.opacity = '0';
+  document.body.append(input);
+  setTimeout(() => input.remove(), 120000);
   input.click();
 }
 
@@ -3348,7 +3571,7 @@ async function createSession() {
     currentSession = data.session;
     setSessionInUrl(currentSession);
     toggleDrawer(false);
-    await load({ state: false });
+    await load({ state: false, toBottom: true });
     setTimeout(() => $('input')?.focus(), 0);
   } catch (error) {
     toast(`建会话失败：${error.message}`);
@@ -3375,7 +3598,14 @@ function sessionMenu(session, anchor) {
       try {
         toast('正在生成标题…');
         const out = await api(`/api/members/${member.id}/sessions/${session.id}/title/regenerate`, { method: 'POST', body: '{}' });
-        if (out?.title) toast(`标题已更新：${out.title}`);
+        const title = String(out?.title ?? '').trim();
+        // 防御性拦截：接口即便返回 200，空标题/纯空白也不能提示「已更新」或当成成功；后端不会写回，原标题保留。
+        if (!title) {
+          toast('生成标题失败：模型返回了空标题，原标题已保留');
+          await load({ transcript: false, state: false });
+          return;
+        }
+        toast(`标题已更新：${title}`);
         await load({ transcript: false, state: false });
       } catch (error) { toast(`生成标题失败：${error.message}`); }
     }),
@@ -3385,7 +3615,7 @@ function sessionMenu(session, anchor) {
         if (out?.session?.id) {
           currentSession = out.session;
           setSessionInUrl(currentSession);
-          await load({ state: false });
+          await load({ state: false, toBottom: true });
           toast('已复制成新会话，原会话没动');
         }
       } catch (error) { toast(`复制失败：${error.message}`); }
@@ -3419,7 +3649,7 @@ function renameInline(session) {
   if (!row || !titleNode) return renameSessionPrompt(session);
   const input = document.createElement('input');
   input.className = 'rename-input';
-  input.value = session.title;
+  input.value = displaySessionTitle(session);
   input.maxLength = 80;
   titleNode.replaceWith(input);
   input.onclick = (event) => event.stopPropagation();
@@ -3430,7 +3660,7 @@ function renameInline(session) {
     if (done) return;
     done = true;
     const title = input.value.trim();
-    if (save && title && title !== session.title) {
+    if (save && title && title !== displaySessionTitle(session)) {
       try {
         await api(`/api/members/${member.id}/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ title }) });
         toast('已改名');
@@ -3447,14 +3677,14 @@ function renameInline(session) {
 
 /* 找不到侧栏行时的兜底（理论上用不到） */
 async function renameSessionPrompt(session) {
-  const title = prompt('会话标题', session.title);
+  const title = prompt('会话标题', displaySessionTitle(session));
   if (title === null) return;
   await api(`/api/members/${member.id}/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ title }) });
   await load({ transcript: false, state: false });
 }
 
 async function clearSession(session) {
-  if (!confirm(`清空「${session.title}」的对话记录？`)) return;
+  if (!confirm(`清空「${displaySessionTitle(session)}」的对话记录？`)) return;
   try {
     await api(`/api/members/${member.id}/sessions/${session.id}/clear`, { method: 'POST', body: '{}' });
     session.messageCount = 0;
@@ -3466,21 +3696,26 @@ async function clearSession(session) {
 }
 
 async function deleteSession(session) {
-  if (!confirm(`删除会话「${session.title}」？`)) return;
+  if (!confirm(`删除会话「${displaySessionTitle(session)}」？`)) return;
   try {
     await api(`/api/members/${member.id}/sessions/${session.id}`, { method: 'DELETE' });
     clearDraft(session.id);
     clearAttachmentsKey(attachKeyFor(session.id));
     currentSession = null;
-    await load({ state: false });
+    await load({ state: false, toBottom: true });
     toast('会话已删除');
   } catch (error) {
     toast(`删除失败：${error.message}`);
   }
 }
 
+// 停止请求在途去重：连按 Esc 或连点停止按钮时只发一次 /stop。
+// 以前一次按键能发出两次请求（两个 document 监听器），连按就是四次（2026-12-18 实测）。
+let stopInFlight = false;
 async function stopTurn() {
   if (!currentSession) return;
+  if (stopInFlight) return;
+  stopInFlight = true;
   try {
     const result = await api(`/api/members/${member.id}/sessions/${currentSession.id}/stop`, { method: 'POST', body: '{}' });
     // 三种状态必须分开说：请求已发出 / 已确认停下 / 没停成。
@@ -3492,20 +3727,20 @@ async function stopTurn() {
     else toast('这一轮已经结束');
   } catch (error) {
     toast(`停止失败：${error.message}`);
+  } finally {
+    stopInFlight = false;
   }
 }
 
 /* ---------------- 绑定 ---------------- */
 
-watchHeights();
-
+// 面板不做任何自动滚动（12-19 委员长要求：所有自动滚动代码删除，不自动滚动）。
 // 手机端键盘：iOS/Android 弹键盘时 visualViewport 会缩，把高度同步给布局，
 // 否则输入卡被键盘盖住（2026-12-11 委员长反馈手机端一坨屎）。
 if (window.visualViewport) {
   const vv = window.visualViewport;
   const syncViewport = () => {
     document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
-    if (pinned) scrollToBottom();
   };
   vv.addEventListener('resize', syncViewport);
   vv.addEventListener('scroll', syncViewport);
@@ -3523,13 +3758,9 @@ function toggleDrawer(open) {
 }
 
 $('scrim')?.addEventListener('click', () => toggleDrawer(false));
-
-$('scroll').addEventListener('scroll', () => {
-  pinned = nearBottom();
-  $('tobottom').classList.toggle('on', !pinned);
-});
-
-$('tobottom').onclick = scrollToBottom;
+// 跳到底部按钮在发送框（.ccard）右边外面（member.html 静态元素）、与发送键同一水平线：
+// 只有点它才滚到底；面板不做自动滚动（12-19 委员长要求）。
+$('jumpBottom').onclick = () => scrollToBottom();
 
 // 回车发送，Shift+回车换行；输入法没上屏（composing）时不拦，免得把拼音当回车
 // 粘贴图片：挂在 document 捕获阶段，文件走 files 也兼容
@@ -3583,8 +3814,8 @@ if (composerNode) {
 /* ---------------- 斜杠命令 ---------------- */
 const COMMANDS = [
   { id: 'new', label: '新会话', description: '开一段新对话', run: () => createSession() },
-  { id: 'plan', label: '研究规划', description: '特派委员专属：先研究再做计划，不执行修改', run: togglePlanMode },
-  { id: 'stop', label: '停止', description: '停止正在跑的这一轮', run: () => { if (!streaming) return toast('当前没有在跑'); stopTurn(); } },
+  { id: 'plan', label: '研究规划', description: '先研究再做计划，不执行修改', run: togglePlanMode },
+  { id: 'stop', label: '停止', description: '停止正在跑的这一轮', run: () => { if (!turnRunning()) return toast('当前没有在跑'); stopTurn(); } },
   { id: 'clear', label: '清空记录', description: '清空当前会话，需确认', run: () => { if (!currentSession) return toast('还没有会话'); clearSession(currentSession); } },
   { id: 'export', label: '导出 Markdown', description: '导出当前会话', run: () => { if (!currentSession) return toast('还没有会话'); window.location.href = `/api/members/${member.id}/sessions/${currentSession.id}/export?format=md`; } },
   { id: 'model', label: '切换模型', description: '聚焦左下角的提供商与模型', run: () => { const select = document.querySelector('.model-provider'); if (!select) return toast('模型选择还没加载'); select.focus(); select.scrollIntoView({ block: 'nearest' }); } },
@@ -3753,8 +3984,9 @@ $('input').addEventListener('keydown', (event) => {
   // 手机上回车 = 换行（没有 Shift 可用），发送点右侧按钮；
   // 手机上回车是换行；桌面 Shift+Enter 换行。
   if (COARSE_POINTER || event.shiftKey) return;
-  if (streaming) {
+  if (turnRunning()) {
     // 运行中 Enter=追加指令，Alt+Enter=排到下一轮；都不打断正在执行的工具
+    // （刷新后接上的被动实时同样按运行中处理，不能把消息当新一轮直接发出去）
     event.preventDefault();
     queueTurn(event.altKey ? 'followup' : 'steer');
     return;
@@ -3766,16 +3998,15 @@ $('input').addEventListener('keydown', (event) => {
 
 // Esc 的两种用途（都是「退回去」）：先关侧栏抽屉，再考虑停这一轮。
 // 以前手机上只能点遮罩关抽屉，键盘用户没有退路。
+// 2026-12-18：这里原来和下面「快捷键」监听器各处理一次 Escape + streaming，
+// 一次按键触发两个 document 监听器 = 两次 /stop；连按两次 = 4 次请求。
+// 现在这里只管抽屉，停止统一交给下面那个监听器。
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
-  if ($('side')?.classList.contains('drawer')) {
-    event.preventDefault();
-    toggleDrawer(false);
-    return;
-  }
-  if (!streaming) return;
+  if (!$('side')?.classList.contains('drawer')) return;
   event.preventDefault();
-  stopTurn();
+  event.stopPropagation();
+  toggleDrawer(false);
 });
 
 // 点输入框和命令菜单以外的地方就收起菜单；点菜单项本身不收起，交给它的 click。
@@ -3792,7 +4023,6 @@ $('input').addEventListener('input', () => {
   input.style.height = 'auto';
   input.style.height = `${Math.min(input.scrollHeight, 336)}px`;
   renderCommandMenu();
-  if (pinned) scrollToBottom();
 });
 
 /* ---------------- 侧栏宽度：拖动分界，264–420，存本地 ---------------- */
@@ -3953,7 +4183,10 @@ document.addEventListener('keydown', (event) => {
     else modal.remove();
     return;
   }
-  if (event.key === 'Escape' && streaming) {
+  // 侧栏抽屉开着时 Esc 是「关抽屉」，不是「停这一轮」：上面那个监听器已经处理，
+  // 这里必须让路（同在 document 上，stopPropagation 拦不住同级监听器，只能自己判断）。
+  if (event.key === 'Escape' && $('side')?.classList.contains('drawer')) return;
+  if (event.key === 'Escape' && turnRunning()) {
     event.preventDefault();
     stopTurn();
     return;
@@ -4028,12 +4261,12 @@ function ensurePassiveLive() {
   const body = el('div', 'a-body');
   turn.append(steps, body);
   box.append(turn);
-  live = { turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '', thinkingSummary: '' };
+  live = { sessionId: currentSession?.id ?? '', turn, steps, body, calls: new Map(), thinkNode: null, thinkingText: '', thinkingSummary: '' };
   live.body.hidden = true;
   // 等首字的时候不再放「运行中，等待模型…」占位。
   turn.hidden = true;
-  // 不要在这里强制贴底：用户可能正在往上翻，接上实时流时不能把他的视线拽走。
-  follow();
+  // 刷新/断线后接上的轮次也是「在跑」：发送键要变成停止入口（turnRunning() 看 live）。
+  updateBusy();
 }
 
 function onTurn(message) {
@@ -4065,6 +4298,7 @@ function onTurn(message) {
   if (event.type === 'done') {
     streaming = false;
     live = null;
+    updateBusy();
     // handle(done) 已经更新了本轮/会话用量并切回空闲；这里只把记录重新对齐（renderTranscript 会按记录重算累计，不重复记账）
     load({ transcript: true }).catch(() => {});
   }
@@ -4072,6 +4306,6 @@ function onTurn(message) {
 
 // 先 load 再连：SSE 一连上服务端就补发当前正在跑的那一轮，那时 member 还是 null 的话
 // 这条补发会被 onTurn 开头的守卫挡掉，刷新后实时区就空着了。
-load()
+load({ toBottom: true })
   .catch((error) => { $('transcript').append(el('div', 'empty-note', `加载失败：${error.message}`)); })
   .finally(() => connectLive(onTurn, { memberId, sessionId: currentSession?.id ?? '', getAfterSeq: () => seqOf(currentSession?.id) }));

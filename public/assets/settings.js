@@ -10,6 +10,8 @@ let tab = TABS.has(location.hash.slice(1)) ? location.hash.slice(1) : 'model';
 let skills = [];
 let editingSkill = null;
 let providerConfigs = {};
+// 每个提供方最近一次「测试」结果：写进卡片里的常驻提示（不随 toast 3.6 秒消失，状态刷新重画也还在）。
+const providerTestNotes = new Map();
 let providerModalOpen = false;
 // 表单里有没保存的输入：有就不重画，否则一轮跑完推来的 state 会把刚打的一半内容冲掉。
 // 每次主动重画（切标签、保存后）都会把它清掉，见 render() 末尾。
@@ -89,6 +91,7 @@ function renderModel() {
     const models = provider.models.map((model) => `<span class="kbd${isDefault && model === state.models.default.model ? ' default' : ''}" title="${h(model)}">${h(model)}</span>`).join(' ');
     // 显示名和内部 id 相同的时候不再重复一遍 id；不同才留作标签
     const same = (provider.displayName || name).toLowerCase() === name.toLowerCase();
+    const testNote = providerTestNotes.get(name);
     return `<div class="member-card provider-card">
       <div class="top"><b title="${h(name)}">${h(provider.displayName || name)}</b>${same ? '' : `<span class="badge">${h(name)}</span>`}${isDefault ? '<span class="badge muted">默认</span>' : ''}</div>
       <div class="meta">${provider.models.length} 个模型 · <span class="provider-key ${keyClass}" title="${h(keyTitle)}">${h(keyText)}</span></div>
@@ -96,6 +99,7 @@ function renderModel() {
       <div class="model-chips">${models}</div>
       <div class="provider-actions">
         <button class="btn ghost sm" data-provider-test="${h(name)}">测试</button>
+        <span class="test-note${testNote ? (testNote.ok ? ' ok' : ' bad') : ''}" data-provider-note="${h(name)}" title="${h(testNote?.text ?? '')}">${h(testNote?.text ?? '')}</span>
         <button class="btn ghost sm" data-provider-edit="${h(name)}">编辑</button>
         <button class="btn ghost sm danger" data-provider-del="${h(name)}">删除</button>
       </div>
@@ -154,12 +158,24 @@ function renderModel() {
 
 async function testProvider(name, button) {
   const oldText = button.textContent;
+  const note = document.querySelector(`[data-provider-note="${CSS.escape(name)}"]`);
+  const setNote = (text, ok) => {
+    providerTestNotes.set(name, { text, ok });
+    if (!note) return;
+    note.textContent = text;
+    note.className = `test-note ${ok ? 'ok' : 'bad'}`;
+    note.title = text;
+  };
   button.disabled = true; button.textContent = '测试中…';
   try {
     const result = await api(`/api/models/providers/${encodeURIComponent(name)}/test`, { method: 'POST', body: '{}' });
-    toast(result.ok ? `${name} 连上了：${result.count} 个模型` : `失败：${result.error ?? '未知错误'}`);
+    const text = result.ok ? `${name} 连上了：${result.count} 个模型` : `失败：${result.error ?? '未知错误'}`;
+    setNote(text, Boolean(result.ok));
+    toast(text);
   } catch (error) {
-    toast(`测试失败：${error.message}`);
+    const text = `测试失败：${error.message}`;
+    setNote(text, false);
+    toast(text);
   } finally {
     button.disabled = false; button.textContent = oldText;
   }
@@ -455,13 +471,12 @@ async function save() {
 }
 
 function renderLogs() {
-  // 先记住读到哪：重画（实时刷新、手动刷新）之后尽量停在原地，滚到底才跟随新行
+  // 不自动滚动：重画（实时刷新、手动刷新）后原样停在原来的滚动位置，不跟随新行跳到底。
   const previous = document.querySelector('#body .raw');
-  const stuck = previous ? previous.scrollHeight - previous.scrollTop - previous.clientHeight : 0;
   const keepTop = previous ? previous.scrollTop : 0;
   $('body').innerHTML = `<div class="card"><div class="section-title"><h2>运行日志</h2><span class="hint" title="${h(log?.file ?? '暂无')}">${h(log?.file ?? '暂无')}</span><span class="hint">今日错误 ${today?.errors ?? 0} 次</span><div class="grow"></div><button class="btn sm" id="reloadLog">刷新</button></div><pre class="raw">${h((log?.lines ?? []).join('\n') || '没有日志')}</pre></div>`;
   const pre = document.querySelector('#body .raw');
-  if (pre) pre.scrollTop = stuck < 40 ? pre.scrollHeight : keepTop;
+  if (pre) pre.scrollTop = keepTop;
   $('reloadLog').onclick = async () => {
     const button = $('reloadLog');
     button.disabled = true; button.textContent = '刷新中…';

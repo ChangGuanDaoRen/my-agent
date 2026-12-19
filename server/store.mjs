@@ -7,8 +7,11 @@ import { running } from './runtime.mjs';
 import { catalogSkills, saveSkillCatalog, availableSkills } from '../kernel/prompt/skills.mjs';
 import { RETIRED_MCP_NAMES } from '../kernel/mcp/policy.mjs';
 import { legacyWorkspaceFields, setSessionExecutionContext, redactMemberExecutionContexts } from '../kernel/execution-context.mjs';
-import { PERMISSION_LEVELS, normalizePermissionProfile, permissionLevelOf, permissionPolicyOf } from '../kernel/permissions.mjs';
+import { PERMISSION_LEVELS, normalizePermissionProfile, permissionLevelOf, permissionPolicyOf, PERMISSION_LEVEL_LABELS } from '../kernel/permissions.mjs';
 import { elevationStatus } from './elevation.mjs';
+import { withHistoricalThinking } from './transcript-thinking.mjs';
+import { sessionFile as kernelHistoryFile } from '../kernel/session.mjs';
+import { conversationFile } from '../kernel/conversation.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // 2026-12-16：ROOT 尊重 MY_AGENT_HOME（与 kernel/model.mjs 一致）。
@@ -18,10 +21,8 @@ export const ROOT = process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGEN
 export const DATA = path.join(ROOT, 'data');
 export const MEMBERS = path.join(DATA, 'members');
 export const MCP_FILE = path.join(DATA, 'mcp.json');
-// 写根策略（2026-12-16 用户令，取消特派委员写权限制）：
-//   · 中央委员：写根固定 C:/central，文件工具只认这里；
-//   · 特派委员：不再设写根限制，内置 write/edit 可写任意路径；工作流引擎的交付能力仍正常可用。
-// 改这条要同时改 README、提示词与测试。
+// 2026-12-19 用户口径（四档权限，不再分委员类型）：受限制/可执行档没有内置写；
+// 用户/管理员档可写除秘密目录外任意路径。WRITE_ROOT 只作历史记录与旧字段默认值。
 export const WRITE_ROOT = 'C:/central';
 // models.json 在 .gitignore 里：刚克隆下来、或还没配模型时没有这个文件。
 // 以前这里直接 JSON.parse(readFileSync)，缺文件会让面板连启动都启不成；改成空目录 + 默认模型。
@@ -42,6 +43,8 @@ const MEMBERS_CACHE_MS = 3000;
 const SESSIONS_CACHE_MS = 10000;
 // 会话条数只要文件没变就不用重新解析整份 JSONL；按 mtime+size 缓存。
 const transcriptCounts = new Map();
+// 污染标题兜底用：首条用户消息按 transcript 文件 mtime+size 缓存（只缓存前 500 字）。
+const firstUserTextCache = new Map();
 
 export const now = () => new Date().toISOString();
 export const id = (prefix) => `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
@@ -115,9 +118,9 @@ export function defaultModel() {
   return MODELS.default ?? { provider: 'work-hub', model: 'deepseek-v4.1-flash' };
 }
 
-export function createMember({ name, kind = 'central', workspace, workspaces, persona, tagline, model }) {
+export function createMember({ name, permissionLevel, workspace, workspaces, persona, tagline, model }) {
   const memberId = id('m');
-  const central = kind !== 'dispatched';
+  const level = PERMISSION_LEVELS.includes(String(permissionLevel ?? '').trim()) ? String(permissionLevel).trim() : 'restricted';
   // 工作区可以给多个（一次一个字符串或一个数组）。空字符串会被 path.resolve 成进程 cwd，
   // 等于把面板目录当工作区，所以先滤掉。
   const requested = (Array.isArray(workspaces) ? workspaces : [workspace])
@@ -138,10 +141,10 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
   const member = {
     id: memberId,
     // 名字与简介不截断（2026-12-13 用户令「不要加限制」）：面板靠省略号排版，不在存盘时丢字。
-    name: String(name || (central ? '委员' : '特派委员')),
+    name: String(name || '委员'),
     tagline: String(tagline ?? ''),
-    kind: central ? 'central' : 'dispatched',
-    profile: central ? {} : { permissionLevel: 'restricted' },
+    // 不再有委员类型（中央/特派）；四档权限统一放在 profile.permissionLevel。
+    profile: { permissionLevel: level },
     cwd,
     // 旧版工作区字段保留读取兼容；新身份用 workspaceMode + Authority 表达，任务级 Workspace 在会话执行上下文里。
     workspaceMode: requested.length > 0 ? 'legacy-workspaces' : 'unbound',
@@ -149,16 +152,15 @@ export function createMember({ name, kind = 'central', workspace, workspaces, pe
     workspace: requested[0] ?? '',
     workspaces: requested,
     authority: { workspaces: requested },
-    writeRoot: central ? WRITE_ROOT : '',
-    writeRoots: central ? [WRITE_ROOT] : [],
+    writeRoot: '',
+    writeRoots: [],
     model: normalizeModel(model) ?? defaultModel(),
     // 只默认挂目录里真实存在的 Domain MCP；内置工具、人格、规则、Skill 不再依赖外部 MCP。
-    // 中央：记忆 + 搜索 + 机器事实（如有浏览器服务也默认接上）；特派再加执行引擎 agent-toolkit（旧键 my-workshop 兼容）。
+    // 默认接上记忆 + 搜索 + 机器事实 + 浏览器（如有）与执行引擎 agent-toolkit（旧键 my-workshop 兼容）。
     mcp: (() => {
       const catalog = mcpCatalog();
       const has = (name) => Object.prototype.hasOwnProperty.call(catalog, name);
       const base = ['memory', 'search', 'machine', 'browser'].filter(has);
-      if (central) return base;
       const engine = has('agent-toolkit') ? 'agent-toolkit' : (has('my-workshop') ? 'my-workshop' : '');
       return engine ? [...base, engine] : base;
     })(),
@@ -190,7 +192,7 @@ function normalizeModel(model) {
 /** 默认人格模板：给新委员一个能用的底子，委员长在面板里改。
  *  好的人格文件四件事：角色与关系、说话方式、能力边界、禁区。 */
 function defaultPersona(member) {
-  const where = member.workspaces?.[0] ?? member.workshop ?? (member.kind === 'central' ? member.cwd ?? 'C:/central/committee' : '（未绑定固定工作区：任务时由执行上下文指定）');
+  const where = member.workspaces?.[0] ?? member.workshop ?? member.cwd ?? 'C:/central/committee';
   return [
     `# ${member.name}`,
     '',
@@ -235,7 +237,7 @@ export function normalizeMember(member) {
   member.workspaces = [...new Set(member.workspaces.map((item) => String(item ?? '').trim()).filter(Boolean))];
   if (member.workspaceMode !== 'unbound') {
     if (!member.workshop) member.workshop = member.workspaces[0] ?? WRITE_ROOT;
-    if (!member.workspace) member.workspace = member.kind === 'central' ? 'C:/central/committee' : (member.workshop ?? WRITE_ROOT);
+    if (!member.workspace) member.workspace = member.workshop ?? WRITE_ROOT;
   } else {
     if (typeof member.workshop !== 'string') member.workshop = '';
     if (typeof member.workspace !== 'string') member.workspace = '';
@@ -244,16 +246,10 @@ export function normalizeMember(member) {
   authority.workspaces = [...new Set((Array.isArray(authority.workspaces) ? authority.workspaces : [])
     .map((item) => String(item ?? '').trim()).filter(Boolean).map((item) => path.resolve(item)))];
   member.authority = authority;
-  // 写根策略由类型×权限档位共同决定：受限特派与中央委员只能写中央区域；
-  // user/admin 特派委员可写全盘（仍排除秘密目录）。writeRoots 留空表示不按固定写根限制。
-  const policy = permissionPolicyOf(member);
-  if (member.kind === 'dispatched') {
-    member.writeRoot = policy.allowAnyWrite ? '' : WRITE_ROOT;
-    member.writeRoots = policy.allowAnyWrite ? [] : [WRITE_ROOT];
-  } else {
-    member.writeRoot = WRITE_ROOT;
-    member.writeRoots = [WRITE_ROOT];
-  }
+  // 四档权限决定写边界：用户/管理员档可写全盘（allowAnyWrite）；受限制/可执行档没有内置写。
+  // writeRoot/writeRoots 只作旧字段兼容，统一留空（写权限来自 permissionPolicyOf，不来自这两个字段）。
+  member.writeRoot = '';
+  member.writeRoots = [];
   if (!Array.isArray(member.mcp)) member.mcp = [];
   // 旧成员记录里的 persona / my-agent-base 等已退役 MCP 读时忽略，不删盘上旧文件。
   member.mcp = member.mcp.map(String).filter((name) => !RETIRED_MCP_NAMES.has(name));
@@ -265,8 +261,8 @@ export function normalizeMember(member) {
   return member;
 }
 /**
- * 派遣：把委员挂到一组工作区上（第一个是主车间）。
- * 只改「管哪些工作区」与类型；默认受限档位只直接写中央区域。
+ * 登记委员的工作区（任务执行资源，不是身份或权限）。
+ * 只改「管哪些工作区」；不改权限档位。
  * 这里就地改对象、返回它，存盘由调用方 saveMember 负责。
  */
 export function dispatchMember(member, roots, catalog = mcpCatalog()) {
@@ -276,10 +272,8 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
     if (!fs.existsSync(dir)) throw new Error(`工作区不存在: ${dir}`);
     if (!fs.statSync(dir).isDirectory()) throw new Error(`工作区不是目录: ${dir}`);
   }
-  member.kind = 'dispatched';
-  if (!PERMISSION_LEVELS.includes(member.profile?.permissionLevel)) {
-    member.profile = { ...(member.profile && typeof member.profile === 'object' ? member.profile : {}), permissionLevel: 'restricted' };
-  }
+  if (!member.profile || typeof member.profile !== 'object' || Array.isArray(member.profile)) member.profile = {};
+  if (!PERMISSION_LEVELS.includes(member.profile.permissionLevel)) member.profile.permissionLevel = 'restricted';
   member.workspaceMode = 'legacy-workspaces';
   member.workspaces = list;
   member.workshop = list[0];
@@ -288,10 +282,9 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
     ...(member.authority && typeof member.authority === 'object' ? member.authority : {}),
     workspaces: [...new Set([...(Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : []), ...list])],
   };
-  const dispatchedPolicy = permissionPolicyOf(member);
-  member.writeRoot = dispatchedPolicy.allowAnyWrite ? '' : WRITE_ROOT;
-  member.writeRoots = dispatchedPolicy.allowAnyWrite ? [] : [WRITE_ROOT];
-  // 派出去就是要管工作区：没挂执行引擎的顺手挂上（优先 agent-toolkit，旧键 my-workshop 兼容）。
+  member.writeRoot = '';
+  member.writeRoots = [];
+  // 登记工作区就是准备用执行引擎：没挂 agent-toolkit 的顺手挂上（优先 agent-toolkit，旧键 my-workshop 兼容）。
   // catalog 可传进来：目录里没有 data/mcp.json 时（例如刚克隆）测试也能覆盖这条规则。
   if (!Array.isArray(member.mcp)) member.mcp = [];
   const engine = Object.prototype.hasOwnProperty.call(catalog, 'agent-toolkit')
@@ -301,17 +294,15 @@ export function dispatchMember(member, roots, catalog = mcpCatalog()) {
   return member;
 }
 
-/** 收回派遣：回到中央委员，工作区清空，写根恢复为固定 WRITE_ROOT。 */
+/** 清空登记的工作区（权限档位不变）。 */
 export function revertMember(member) {
-  member.kind = 'central';
-  if (member.profile && typeof member.profile === 'object') delete member.profile.permissionLevel;
   member.workspaceMode = 'unbound';
   member.workspaces = [];
   // 旧字段保留默认值供历史调用方/测试兼容，但 workspaceMode=unbound 时不再作为身份或可用工作区。
   member.workshop = WRITE_ROOT;
   member.workspace = 'C:/central/committee';
-  member.writeRoot = WRITE_ROOT;
-  member.writeRoots = [WRITE_ROOT];
+  member.writeRoot = '';
+  member.writeRoots = [];
   return member;
 }
 
@@ -343,6 +334,66 @@ export function suggestTitle(text) {
   return line || '新会话';
 }
 
+export const SESSION_TITLE_FALLBACK = '新会话';
+
+/** 读侧判定：空串/纯空白，或旧进程写出的字面量「空」（仅自动/规则来源）都视为无标题。 */
+export function isPlaceholderSessionTitle(session = {}) {
+  const raw = String(session?.title ?? '').trim();
+  if (raw === '') return true;
+  if (raw === '空' && session?.titleSource !== 'manual' && session?.titleLocked !== true) return true;
+  return false;
+}
+
+function firstUserMessageText(memberId, sessionId) {
+  let file;
+  try { file = sessionFile(memberId, sessionId); } catch { return ''; }
+  try {
+    const stat = fs.statSync(file);
+    const hit = firstUserTextCache.get(file);
+    if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.text;
+    const text = fs.readFileSync(file, 'utf8');
+    let found = '';
+    for (const line of text.split(String.fromCharCode(10))) {
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line);
+        if (entry?.role === 'user' && typeof entry.text === 'string' && entry.text.trim() !== '') {
+          found = entry.text.trim().slice(0, 500);
+          break;
+        }
+      } catch { /* 跳过坏行 */ }
+    }
+    firstUserTextCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, text: found });
+    if (firstUserTextCache.size > 500) firstUserTextCache.clear();
+    return found;
+  } catch {
+    return '';
+  }
+}
+
+/** 读侧显示标题：已污染的标题用首条用户消息现场生成兜底标题（纯本地、不写盘、不调模型）。 */
+export function sessionDisplayTitle(memberId, session = {}) {
+  if (!isPlaceholderSessionTitle(session)) return String(session?.title ?? '').trim();
+  const firstText = firstUserMessageText(memberId, session?.id);
+  if (firstText) {
+    const derived = suggestTitle(firstText);
+    if (derived && derived !== SESSION_TITLE_FALLBACK) return derived;
+  }
+  return SESSION_TITLE_FALLBACK;
+}
+
+/** 读侧投影：不迁移/不改写 member.json，只把返回给面板与导出的标题洗净。 */
+export function sessionReadView(memberId, session = {}) {
+  const placeholder = isPlaceholderSessionTitle(session);
+  const title = sessionDisplayTitle(memberId, session);
+  if (!placeholder && title === session.title) return session;
+  return {
+    ...session,
+    title,
+    ...(placeholder ? { titlePlaceholder: true } : {}),
+  };
+}
+
 export function createSession(member, title = '', options = {}) {
   const hasTitle = typeof title === 'string' && title.trim() !== '';
   const session = {
@@ -369,11 +420,42 @@ export function createSession(member, title = '', options = {}) {
 export function forkSession(member, sessionId, title = '') {
   const source = member.sessions.find((item) => item.id === sessionId);
   if (!source) throw new Error('会话不存在');
-  const session = createSession(member, String(title || '').trim() || `${source.title}（分支）`);
+  // 源会话标题被污染（空/空白/旧版字面量「空」）时，用读侧兜底标题做分支名，不把「空（分支）」写进新会话。
+  const sourceTitle = sessionDisplayTitle(member.id, source);
+  const session = createSession(member, String(title || '').trim() || `${sourceTitle}（分支）`);
+  // 1) 面板 transcript（界面视图）：原样复制。
   const from = sessionFile(member.id, sessionId);
   const to = sessionFile(member.id, session.id);
   fs.mkdirSync(path.dirname(to), { recursive: true });
   if (fs.existsSync(from)) fs.copyFileSync(from, to);
+  // 2) canonical 历史 kernel/<sid>.jsonl（模型实际读的历史）：必须一起复制，
+  //    否则分支里继续对话时模型看不到原历史，删除最近一轮/重新生成等按 canonical 的操作会 NO_TURN_TO_DELETE。
+  //    不复制 context state / events / turns journal：分支从完整原文起算，不继承源的压缩块与旧事件。
+  const dir = memberDir(member.id);
+  const kernelFrom = kernelHistoryFile(dir, sessionId);
+  const kernelTo = kernelHistoryFile(dir, session.id);
+  if (fs.existsSync(kernelFrom)) {
+    fs.mkdirSync(path.dirname(kernelTo), { recursive: true });
+    fs.copyFileSync(kernelFrom, kernelTo);
+  }
+  // 3) 会话行状态（会话内的分支/截断视图）：文件里的 sessionId 指向旧会话，复制时改成新 session id；
+  //    行/消息引用（lineId、m-N、canonical 位置）与 canonical 副本保持同一坐标系，原样保留。
+  const convFrom = conversationFile(dir, sessionId);
+  const convTo = conversationFile(dir, session.id);
+  if (fs.existsSync(convFrom)) {
+    let mapped = false;
+    try {
+      const state = JSON.parse(fs.readFileSync(convFrom, 'utf8'));
+      if (state && typeof state === 'object' && !Array.isArray(state)) {
+        writeJson(convTo, { ...state, sessionId: session.id });
+        mapped = true;
+      }
+    } catch { /* 源 conversation 状态损坏：原样复制，交给读侧按损坏处理 */ }
+    if (!mapped) {
+      fs.mkdirSync(path.dirname(convTo), { recursive: true });
+      fs.copyFileSync(convFrom, convTo);
+    }
+  }
   session.updatedAt = now();
   saveMember(member);
   return session;
@@ -404,8 +486,12 @@ function countTranscript(memberId, sessionId) {
 }
 
 export function readTranscript(memberId, sessionId, limit = 500) {
-  try { return readJsonl(sessionFile(memberId, sessionId), limit); }
+  let entries;
+  try { entries = readJsonl(sessionFile(memberId, sessionId), limit); }
   catch { return []; }
+  // 旧会话的 transcript 没存 reasoning_content：从 events 日志补一个只读的 thinking step 供历史回放展示。
+  try { return withHistoricalThinking({ memberDir: memberDir(memberId), sessionId, entries }); }
+  catch { return entries; }
 }
 export function appendTranscript(memberId, sessionId, entry) {
   appendJsonl(sessionFile(memberId, sessionId), { at: now(), ...entry });
@@ -427,22 +513,23 @@ function executionEnvironmentOf(member) {
     };
   }
   const active = (member.sessions ?? []).filter((session) => running.has(`${member.id}/${session.id}`)).length;
+  const label = PERMISSION_LEVEL_LABELS[policy.permissionLevel] ?? '受限制';
   return {
-    mode: member.kind === 'central' ? 'in-process' : 'in-process',
+    mode: 'in-process',
     state: 'ready', pid: null, startedAt: null, activeTasks: active,
-    detail: member.kind === 'central' ? '主 Host 进程（普通用户）' : `${policy.permissionLevel === 'user' ? '用户权限' : '受限档位'}（主 Host 进程，普通用户）`,
+    detail: `${label}档（主 Host 进程，普通用户）`,
   };
 }
 
 export function memberSummary(member) {
+  const policy = permissionPolicyOf(member);
   return {
     id: member.id,
     name: member.name,
     tagline: member.tagline ?? '',
-    kind: member.kind,
     profile: member.profile && typeof member.profile === 'object' ? member.profile : {},
     permissionLevel: permissionLevelOf(member),
-    permissionPolicy: permissionPolicyOf(member),
+    permissionPolicy: policy,
     executionEnvironment: executionEnvironmentOf(member),
     workspace: member.workspace ?? '',
     cwd: member.cwd ?? 'C:/central/committee',
@@ -451,14 +538,11 @@ export function memberSummary(member) {
     workspaceMode: member.workspaceMode ?? (legacyWorkspaceFields(member).length ? 'legacy-workspaces' : 'unbound'),
     legacyWorkspaceFields: legacyWorkspaceFields(member),
     authority: member.authority && typeof member.authority === 'object' ? member.authority : { workspaces: [] },
-    writeRoot: member.kind === 'dispatched' ? '' : member.writeRoot,
-    writeRoots: member.kind === 'dispatched' ? [] : (member.writeRoots ?? [member.writeRoot]).filter(Boolean),
-    writeUnrestricted: permissionPolicyOf(member).allowAnyWrite,
-    // 写根不在了（被删/被移走）要让人一眼看到：否则第一次发消息只会得到一句 ENOENT。
-    // 特派委员没有写根限制，不存在这个问题。
-    writeRootExists: member.kind === 'dispatched' ? true : (() => {
-      try { return fs.existsSync(member.writeRoot); } catch { return false; }
-    })(),
+    // 四档权限决定写边界：只有用户/管理员档可写（全盘，秘密目录除外）；受限制/可执行档没有内置写根。
+    writeRoot: '',
+    writeRoots: [],
+    writeUnrestricted: policy.allowAnyWrite,
+    writeRootExists: policy.allowAnyWrite ? true : null,
     model: member.model,
     mcp: member.mcp,
     sessionCount: member.sessions.length,
@@ -495,7 +579,10 @@ export function searchSessions(query, limit = 30) {
     const member = readJson(path.join(MEMBERS, entry.name, 'member.json'), null);
     if (!member) continue;
     for (const session of member.sessions ?? []) {
-      const titleHit = String(session.title ?? '').toLowerCase().includes(needle);
+      const placeholder = isPlaceholderSessionTitle(session);
+      const displayTitle = sessionDisplayTitle(member.id, session);
+      // 无标题（空/空白/旧版字面量「空」）不得作为有效标题命中；正文命中照常计入。
+      const titleHit = !placeholder && String(session.title ?? '').toLowerCase().includes(needle);
       const entries = readTranscript(member.id, session.id, Number.MAX_SAFE_INTEGER);
       let snippet = '';
       let score = titleHit ? 2 : 0;
@@ -526,7 +613,7 @@ export function searchSessions(query, limit = 30) {
           memberId: member.id,
           memberName: member.name,
           sessionId: session.id,
-          title: session.title ?? '新会话',
+          title: displayTitle,
           createdAt: session.createdAt ?? null,
           score,
           snippet,
@@ -544,7 +631,7 @@ export function exportSessionMarkdown(memberId, sessionId) {
   const session = (member.sessions ?? []).find((item) => item.id === sessionId);
   if (!session) throw new Error('session not found');
   const lines = [
-    `# ${session.title || '新会话'}`,
+    `# ${sessionDisplayTitle(memberId, session)}`,
     '',
     `- 委员：${member.name}`,
     `- 会话：${session.id}`,
@@ -580,7 +667,7 @@ export function memberShell(member) {
     ...memberSummary(member),
     status: memberStatus(member),
     sessions: safeMember.sessions.map((session) => ({
-      ...session,
+      ...sessionReadView(member.id, session),
       messageCount: countTranscript(member.id, session.id),
       running: running.has(`${member.id}/${session.id}`),
     })),
@@ -618,10 +705,10 @@ export function allSessions() {
     if (!member) continue;
     for (const session of redactMemberExecutionContexts(member).sessions ?? []) {
       out.push({
-        ...session,
+        ...sessionReadView(member.id, session),
         memberId: member.id,
         memberName: member.name,
-        kind: member.kind,
+        permissionLevel: permissionLevelOf(member),
         running: running.has(`${member.id}/${session.id}`),
       });
     }

@@ -177,10 +177,8 @@ export function authorizedWorkspaces(member = {}) {
   const authority = Array.isArray(member.authority?.workspaces) ? member.authority.workspaces : [];
   const legacy = [];
   if (Array.isArray(member.workspaces)) legacy.push(...member.workspaces);
-  if (member.kind === 'dispatched') {
-    if (typeof member.workshop === 'string') legacy.push(member.workshop);
-    if (typeof member.workspace === 'string') legacy.push(member.workspace);
-  }
+  if (typeof member.workshop === 'string') legacy.push(member.workshop);
+  if (typeof member.workspace === 'string') legacy.push(member.workspace);
   return uniqueStrings([...authority, ...legacy]).map((item) => path.resolve(item));
 }
 

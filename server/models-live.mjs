@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { safeFetchText } from './net-policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -58,12 +59,14 @@ export async function refreshModelCapabilities() {
     if (!provider.baseURL) continue;
     try {
       const key = keyOf(provider);
-      const response = await fetch(`${provider.baseURL.replace(/\/$/, '')}/models`, {
+      // SSRF 防护：与 provider 发现/测试路由共用同一套公网目标校验（server/net-policy.mjs）。
+      const response = await safeFetchText(`${provider.baseURL.replace(/\/$/, '')}/models`, {
         headers: key ? { authorization: `Bearer ${key}` } : {},
-        signal: AbortSignal.timeout(6000),
+        timeoutMs: 6000,
       });
       if (!response.ok) continue;
-      const data = await response.json();
+      let data;
+      try { data = JSON.parse(response.text); } catch { continue; }
       const list = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
       const info = {};
       for (const model of list) {

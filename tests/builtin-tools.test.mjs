@@ -24,7 +24,8 @@ async function fixture() {
   await fs.mkdir(path.join(skillsRoot, 'demo', 'references'), { recursive: true });
   await fs.writeFile(path.join(skillsRoot, 'demo', 'SKILL.md'), '---\nname: demo\ndescription: 演示技能\n---\n\n技能正文', 'utf8');
   await fs.writeFile(path.join(skillsRoot, 'demo', 'references', 'note.md'), '参考资料', 'utf8');
-  const tools = createHostTools({ memberDir, root, skillsRoot, writeRoots: [writable] });
+  // 夹具用用户档（可写全盘，秘密目录除外）来测 read/write/edit 等基础能力；受限/可执行档的边界在下面单独测。
+  const tools = createHostTools({ member: { id: 'm-fixture', profile: { permissionLevel: 'user' } }, memberDir, root, skillsRoot });
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   return { root, writable, memberDir, skillsRoot, tools, byName };
 }
@@ -52,7 +53,7 @@ test('createRuntime：没有 MCP 也能提供内置工具，不启动任何子�
   }
 });
 
-test('文件工具：read/write/edit/ls/grep/glob/find 正常，写边界按真实路径拒绝外部路径', async () => {
+test('文件工具：read/write/edit/ls/grep/glob/find 正常（用户档可写全盘，秘密目录除外）', async () => {
   const { writable, byName, root } = await fixture();
   const file = path.join(writable, 'note.md');
   const created = await byName.get('write').execute({ file_path: file, content: '第一行\n第二行\n' });
@@ -66,10 +67,17 @@ test('文件工具：read/write/edit/ls/grep/glob/find 正常，写边界按真�
   assert.match(await byName.get('glob').execute({ pattern: '**/*.md', path: writable }), /note\.md/);
   assert.match(await byName.get('find').execute({ pattern: '**/*.md', path: writable }), /note\.md/);
 
-  const outside = path.join(root, 'outside.md');
-  await assert.rejects(() => byName.get('write').execute({ file_path: outside, content: 'x' }), /WRITE_OUTSIDE/);
-  await assert.rejects(() => byName.get('edit').execute({ file_path: outside, oldText: 'a', newText: 'b' }), /EDIT_OUTSIDE/);
-  assert.equal(await fs.stat(outside).then(() => true).catch(() => false), false);
+  const secretDir = path.join(root, 'secret-area');
+  await fs.mkdir(secretDir, { recursive: true });
+  const prevSecret = process.env.MY_AGENT_SECRET_DIRS;
+  process.env.MY_AGENT_SECRET_DIRS = secretDir;
+  try {
+    await assert.rejects(() => byName.get('write').execute({ file_path: path.join(secretDir, 'x.md'), content: 'x' }), /SECRET_PATH_DENIED/);
+    await assert.rejects(() => byName.get('read').execute({ file_path: path.join(secretDir, 'x.md') }), /SECRET_PATH_DENIED/);
+  } finally {
+    if (prevSecret === undefined) delete process.env.MY_AGENT_SECRET_DIRS;
+    else process.env.MY_AGENT_SECRET_DIRS = prevSecret;
+  }
 });
 
 test('文件工具：受限/用户/管理员档位写边界不同；读取全盘但秘密目录入口拒绝', async () => {
@@ -87,12 +95,12 @@ test('文件工具：受限/用户/管理员档位写边界不同；读取全盘
   const prevSecret = process.env.MY_AGENT_SECRET_DIRS;
   process.env.MY_AGENT_SECRET_DIRS = secretDir;
   try {
-    // 受限（默认）：可写中央区域，不能直接写工作区外路径，没有 process_run
-    const restrictedTools = createHostTools({ member: { kind: 'dispatched', profile: { permissionLevel: 'restricted' } }, memberDir, root, skillsRoot, writeRoots: [writable] });
+    // 受限制档（默认）：只读全盘＋读类 MCP；不能写（连旧 C:/central 写根也不行），没有 process_run
+    const restrictedTools = createHostTools({ member: { profile: { permissionLevel: 'restricted' } }, memberDir, root, skillsRoot });
     const restricted = new Map(restrictedTools.map((tool) => [tool.name, tool]));
     assert.equal(restricted.has('process_run'), false);
     const outside = path.join(root, 'outside.md');
-    await restricted.get('write').execute({ file_path: path.join(writable, 'central.md'), content: '中央资料' });
+    await assert.rejects(() => restricted.get('write').execute({ file_path: path.join(writable, 'central.md'), content: '中央资料' }), /WRITE_OUTSIDE/);
     await assert.rejects(() => restricted.get('write').execute({ file_path: outside, content: 'x' }), /WRITE_OUTSIDE/);
     assert.equal(await fs.stat(outside).then(() => true).catch(() => false), false);
     // 全盘读取（工作区外可读），但秘密目录入口拒绝
@@ -108,7 +116,20 @@ test('文件工具：受限/用户/管理员档位写边界不同；读取全盘
     const ctx = JSON.parse(await restricted.get('execution_context_read').execute({}));
     assert.equal(ctx.permissionLevel, 'restricted');
     assert.equal(ctx.writeUnrestricted, false);
-    assert.equal(ctx.toolkitRequiredForWorkspace, true);
+    assert.equal(ctx.toolkit, false);
+    assert.equal(ctx.toolkitRequiredForWorkspace, false);
+    assert.equal(ctx.directExec, false);
+
+    // 可执行档：在受限制基础上放行 agent-toolkit，但内置写仍无、无 process_run
+    const executableTools = createHostTools({ member: { profile: { permissionLevel: 'executable' } }, memberDir, root, skillsRoot });
+    const executable = new Map(executableTools.map((tool) => [tool.name, tool]));
+    assert.equal(executable.has('process_run'), false);
+    await assert.rejects(() => executable.get('write').execute({ file_path: outside, content: 'x' }), /WRITE_OUTSIDE/);
+    const ectx = JSON.parse(await executable.get('execution_context_read').execute({}));
+    assert.equal(ectx.permissionLevel, 'executable');
+    assert.equal(ectx.toolkit, true);
+    assert.equal(ectx.toolkitRequiredForWorkspace, true);
+    assert.equal(ectx.directExec, false);
 
     // 用户权限：可写全盘除秘密目录，并有 process_run
     const userTools = createHostTools({ member: { kind: 'dispatched', profile: { permissionLevel: 'user' } }, memberDir, root, skillsRoot });
@@ -121,8 +142,14 @@ test('文件工具：受限/用户/管理员档位写边界不同；读取全盘
     assert.equal(ran.ok, true);
     assert.match(ran.stdout, /ok-process/);
 
-    // 中央委员：写根按传入中央区域限制，没有 process_run
-    const centralTools = createHostTools({ member: { kind: 'central' }, memberDir, root, skillsRoot, writeRoots: [writable] });
+    // 用户档同用户（这里测管理员档）：有管理员档也是可写全盘＋process_run
+    const adminTools = createHostTools({ member: { profile: { permissionLevel: 'admin' } }, memberDir, root, skillsRoot });
+    const admin = new Map(adminTools.map((tool) => [tool.name, tool]));
+    assert.equal(admin.has('process_run'), true);
+    await admin.get('write').execute({ file_path: path.join(writable, 'admin.md'), content: '管理员档可写' });
+
+    // 旧 kind='central' 不再特殊：默认受限制档（只读，无 process_run，不能写）
+    const centralTools = createHostTools({ member: { kind: 'central' }, memberDir, root, skillsRoot });
     const central = new Map(centralTools.map((tool) => [tool.name, tool]));
     assert.equal(central.has('process_run'), false);
     await assert.rejects(() => central.get('write').execute({ file_path: path.join(root, 'blocked.md'), content: 'x' }), /WRITE_OUTSIDE/);
@@ -132,22 +159,29 @@ test('文件工具：受限/用户/管理员档位写边界不同；读取全盘
   }
 });
 
-test('文件工具：junction/符号链接越界仍拒绝', async (t) => {
+test('文件工具：junction/符号链接指向秘密目录仍拒绝', async (t) => {
   const { writable, byName, root } = await fixture();
-  const outsideDir = path.join(root, 'outside-dir');
-  await fs.mkdir(outsideDir, { recursive: true });
+  const secretDir = path.join(root, 'secret-dir');
+  await fs.mkdir(secretDir, { recursive: true });
   const link = path.join(writable, 'link-out');
   try {
     if (process.platform === 'win32') {
-      execFileSync('cmd', ['/c', 'mklink', '/J', link, outsideDir], { stdio: 'pipe' });
+      execFileSync('cmd', ['/c', 'mklink', '/J', link, secretDir], { stdio: 'pipe' });
     } else {
-      await fs.symlink(outsideDir, link, 'dir');
+      await fs.symlink(secretDir, link, 'dir');
     }
   } catch {
     t.skip('当前账户无法创建 junction/符号链接，越界写入未实测');
     return;
   }
-  await assert.rejects(() => byName.get('write').execute({ file_path: path.join(link, 'evil.md'), content: 'x' }), /WRITE_OUTSIDE/);
+  const prevSecret = process.env.MY_AGENT_SECRET_DIRS;
+  process.env.MY_AGENT_SECRET_DIRS = secretDir;
+  try {
+    await assert.rejects(() => byName.get('write').execute({ file_path: path.join(link, 'evil.md'), content: 'x' }), /SECRET_PATH_DENIED/);
+  } finally {
+    if (prevSecret === undefined) delete process.env.MY_AGENT_SECRET_DIRS;
+    else process.env.MY_AGENT_SECRET_DIRS = prevSecret;
+  }
 });
 
 test('remember 写待确认记忆箱并带 sessionId；search_sessions 可检索历史；handoff 与 write_plan 正常', async () => {

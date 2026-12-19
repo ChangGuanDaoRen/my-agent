@@ -83,7 +83,9 @@ test('createRuntime：MCP 元数据完整记录，instructions 到达 Prompt Com
     assert.ok(prompt.meta.mcpServices.includes('fake'));
 
     const called = await runtime.tools.find((tool) => tool.name === 'mcp__fake__look').execute({});
-    assert.equal(called, 'called:look');
+    // 2026-12-18 起 MCP 工具返回 { text, images }（多模态）：纯文本结果看 text，图片进 images。
+    assert.equal(typeof called === 'string' ? called : called.text, 'called:look');
+    if (typeof called === 'object') assert.deepEqual(called.images, []);
   } finally {
     runtime.close();
   }

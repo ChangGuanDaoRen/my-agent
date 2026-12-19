@@ -5,7 +5,7 @@
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
-  ROOT, CODE_ROOT, memberDir, loadMember, saveMember, now, appendTranscript,
+  ROOT, CODE_ROOT, memberDir, loadMember, saveMember, now, appendTranscript, isPlaceholderSessionTitle,
 } from './store.mjs';
 import { running, children } from './runtime.mjs';
 import { poke } from './events.mjs';
@@ -17,6 +17,7 @@ import { envelopeFor, startTurnEvents, persistTurnEvents } from './turn-events.m
 import { createTurnJournal } from './turn-journal.mjs';
 import { applyProvisionalTitle, scheduleAutoTitle } from './session-title.mjs';
 import { historyCounts } from '../kernel/session.mjs';
+import { runtimeFingerprint, fingerprintChanged } from '../kernel/runtime-fingerprint.mjs';
 
 // 本轮用户消息在 kernel 原文里的稳定 id（m-<序号>），给 transcript 记录用；不落盘到 session。
 const turnUserMessageId = new WeakMap();
@@ -50,19 +51,32 @@ function errorOf(stderr, fallback) {
   return [...lines.filter((line) => line.trim().startsWith('[mcp-server]')), ...real].slice(-12).join(String.fromCharCode(10)) || fallback;
 }
 
-function collectSteps(events) {
+export function collectSteps(events) {
   const steps = [];
+  let thinkingText = '';
   let thinkingSummary = '';
   for (const event of events) {
-    // 面向用户的思考摘要只用提供方明确给出的 thinking_summary（reasoning_summary）；
-    // 原始 reasoning_content 是内部推理，不写进 transcript、不当解释文本展示。
+    // 思考只用于界面展示（折叠在「思考」块里），不进模型历史、不进提示词。
+    // reasoning_content（thinking 事件）是模型原文；reasoning_summary（thinking_summary）是模型给出的可读摘要。
+    if (event.type === 'thinking' && typeof event.text === 'string') { thinkingText += event.text; continue; }
     if (event.type === 'thinking_summary' && typeof event.text === 'string') { thinkingSummary += event.text; continue; }
-    if (event.type === 'thinking') continue;
     if (event.type === 'tool_call') steps.push({ kind: 'call', callId: event.callId, tool: event.tool, input: event.input, at: event.at ?? null });
     else if (event.type === 'tool_result') steps.push({ kind: 'result', callId: event.callId, status: event.status, result: String(event.result ?? ''), ms: event.ms ?? null, bytes: event.bytes ?? null, at: event.at ?? null });
   }
-  if (thinkingSummary.trim()) steps.unshift({ kind: 'thinking', text: thinkingSummary, source: 'summary' });
+  // 兼容：两种思考同时存在时不堆两份——折叠预览用可读摘要，展开正文看原文（thinkRow 的 summary 语义）。
+  // 只有原文就正文原文；只有摘要就摘要当正文；两者都空就不加 step（没有思考的轮次不出现空块）。
+  const think = thinkingStepOf({ text: thinkingText, summary: thinkingSummary });
+  if (think) steps.unshift(think);
   return steps;
+}
+
+/** 把一轮收到的 thinking / thinking_summary 合成一个用于展示的 thinking step（没有内容返回 null）。 */
+function thinkingStepOf({ text = '', summary = '' } = {}) {
+  const raw = String(text ?? '');
+  const sum = String(summary ?? '');
+  if (raw.trim() === '' && sum.trim() === '') return null;
+  if (sum.trim() === '') return { kind: 'thinking', text: raw, source: 'reasoning' };
+  return { kind: 'thinking', text: raw.trim() === '' ? sum : raw, summary: sum, source: 'summary' };
 }
 
 /** 把常见的底层错误翻成一句人话；原始信息保留在 rawError 里，方便排障。 */
@@ -122,7 +136,8 @@ function saveTurnState(member, session) {
     const fresh = loadMember(member.id);
     const target = (fresh.sessions ?? []).find((item) => item.id === session.id);
     if (target) {
-      target.title = session.title;
+      // 写侧兜住：空/空白/旧版字面量「空」不写回，避免把已污染的标题再扩散或覆盖用户后来改好的标题。
+      if (!isPlaceholderSessionTitle(session)) target.title = session.title;
       // 标题元数据（titleSource/titleStatus/titleLocked/titleGeneratedAt 等）一起写回，
       // 否则规则占位标题改了、状态却还是上一份 member.json 里的旧值。
       for (const key of ['titleSource', 'titleStatus', 'titleLocked', 'titleGeneratedAt', 'titleAttempts', 'titleError', 'titleModel', 'titleUsage', 'titleDurationMs']) {
@@ -235,6 +250,8 @@ function spawnHost(member) {
     // 启动耗时：从 spawn 到第一个事件，用于「连接慢」的拆分。
     createdAt: Date.now(),
     readyMs: null,
+    // 进程启动时 kernel 源码的指纹；ensureHost 用它发现「源码改了但进程还活着」。
+    codeFingerprint: runtimeFingerprint(),
   };
 
   const rejectAll = (message) => {
@@ -313,6 +330,13 @@ function invalidateHost(memberId, host, reason) {
 
 function ensureHost(member) {
   const existing = hosts.get(member.id);
+  // kernel 源码变了就回收旧进程、重建一个跑新代码的；不主动杀进程，只在下一次请求到达时按需替换。
+  // 注意：测试/历史注入的 host 可能没有 codeFingerprint 字段，这种视为「无法判定」，不强制回收；
+  // 生产里由 spawnHost 建的 host 一定带该字段，fingerprintChanged 遇到取不到指纹时宁可重建也不跑旧代码。
+  if (existing && !existing.dead && typeof existing.codeFingerprint === 'string'
+      && fingerprintChanged(runtimeFingerprint(), existing.codeFingerprint)) {
+    invalidateHost(member.id, existing, 'CODE_CHANGED');
+  }
   if (existing && !existing.dead) return existing;
   return spawnHost(member);
 }

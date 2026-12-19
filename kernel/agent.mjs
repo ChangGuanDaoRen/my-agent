@@ -5,9 +5,10 @@
 import { streamChat } from './llm.mjs';
 import { createRuntime } from './mcp/manager.mjs';
 import { isParallelReadOnly, isPlanAllowed, isToolAllowedForMember } from './mcp/policy.mjs';
+import { permissionLevelOf } from './permissions.mjs';
 import { composeSystemPrompt } from './prompt/composer.mjs';
 import { sessionExecutionContext, redactSensitiveText } from './execution-context.mjs';
-import { appendHistory, sessionFile, appendEvent } from './session.mjs';
+import { appendHistoryLocked, sessionFile, appendEvent } from './session.mjs';
 import { loadActiveLine } from './conversation.mjs';
 import { defaultHookRegistry } from './hooks.mjs';
 import { queueFileOf, takeQueue, appendQueueMany } from './queue.mjs';
@@ -68,6 +69,86 @@ function clipResult(text) {
   const omitted = value.length - head.length - tail.length;
   return `${head}${String.fromCharCode(10, 10)}…（已截断 ${omitted} 字符；要看全文用 read 分段读，或让工具把结果落盘）…${String.fromCharCode(10, 10)}${tail}`;
 }
+// ---------------- 工具结果治理与多模态（2026-12-18） ----------------
+// 工具输出先安全处理（凭据脱敏），再按类别治理：只对超过阈值的输出做摘录，并把全文落盘成可恢复引用；
+// 落盘失败就不裁（不能给一个「恢复不了」的摘要）。图片按 MCP ImageContent 保留，能否内联看模型能力。
+const TOOL_RESULT_GOVERN_LIMIT = 8000;
+const IMAGE_INLINE_MAX_BYTES = 4 * 1024 * 1024;
+const IMAGE_MAX_COUNT = 4;
+const IMAGE_EXT_BY_MIME = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+
+function toolResultsDir() {
+  return pathMod.join(ROOT_DIR, 'temp', 'mcp-results');
+}
+
+function saveToolArtifact(callId, text) {
+  try {
+    const dir = pathMod.join(toolResultsDir(), 'tools');
+    fs.mkdirSync(dir, { recursive: true });
+    const safe = String(callId ?? 'tool').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || 'tool';
+    const file = pathMod.join(dir, `${safe}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}.txt`);
+    fs.writeFileSync(file, text, 'utf8');
+    return file;
+  } catch { return null; }
+}
+
+/** 大工具结果的分类治理：超过阈值才走；按类别保留摘录并落盘全文；没有真实恢复路径时不裁。 */
+export function governToolResultText({ tool = '', text = '', callId = '' } = {}) {
+  const raw = String(text ?? '');
+  if (raw.length <= TOOL_RESULT_GOVERN_LIMIT) return { text: raw, category: null, truncated: false, savedFile: null };
+  let governed;
+  try { governed = governToolOutput({ tool, text: raw, maxChars: TOOL_RESULT_GOVERN_LIMIT }); } catch { return { text: raw, category: null, truncated: false, savedFile: null }; }
+  if (!governed.truncated) return { text: raw, category: governed.category, truncated: false, savedFile: null };
+  const file = saveToolArtifact(callId, raw);
+  if (!file) return { text: raw, category: governed.category, truncated: false, savedFile: null };
+  const note = `\n\n（工具输出较长：按类别「${governed.category}」保留摘录；原文 ${raw.length} 字符 / ${Buffer.byteLength(raw, 'utf8')} 字节已存盘：${file}；需要时用 read 分段读全文）`;
+  return { text: `${governed.excerpt}${note}`, category: governed.category, truncated: true, savedFile: file };
+}
+
+/** 把 MCP 返回的图片写到 temp/mcp-results/images/，返回可引用的元数据（base64 不再进事件/日志）。 */
+function persistToolImages(callId, images = []) {
+  const list = Array.isArray(images) ? images : [];
+  const out = [];
+  for (let index = 0; index < Math.min(list.length, IMAGE_MAX_COUNT); index += 1) {
+    const image = list[index];
+    if (!image || typeof image.data !== 'string' || image.data === '') continue;
+    let buffer;
+    try { buffer = Buffer.from(image.data, 'base64'); } catch { continue; }
+    if (buffer.length === 0) continue;
+    const mimeType = String(image.mimeType || 'image/png').toLowerCase();
+    const ext = IMAGE_EXT_BY_MIME[mimeType] ?? 'png';
+    let file = null;
+    try {
+      const dir = pathMod.join(toolResultsDir(), 'images');
+      fs.mkdirSync(dir, { recursive: true });
+      const safe = String(callId ?? 'tool').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60) || 'tool';
+      file = pathMod.join(dir, `${safe}-${index}.${ext}`);
+      fs.writeFileSync(file, buffer);
+    } catch { file = null; }
+    out.push({ path: file, mimeType, bytes: buffer.length, data: image.data, inline: buffer.length <= IMAGE_INLINE_MAX_BYTES });
+  }
+  if (list.length > IMAGE_MAX_COUNT) out.push({ overflow: list.length - IMAGE_MAX_COUNT });
+  return out;
+}
+
+/** 组装 role=tool 的 content：支持视觉 → image_url 数组；不支持 → 明说看不到图，不假装看过。 */
+function buildToolMessageContent({ text, images = [], vision = true } = {}) {
+  const real = images.filter((item) => typeof item.mimeType === 'string');
+  const overflow = images.find((item) => Number.isInteger(item.overflow))?.overflow ?? 0;
+  if (real.length === 0 && overflow === 0) return { content: text };
+  const describe = real.map((item, index) => `第 ${index + 1} 张：${item.mimeType}，${item.bytes} 字节${item.path ? `，文件 ${item.path}` : ''}`).join('；');
+  const more = overflow > 0 ? `；另有 ${overflow} 张图片因数量上限未处理` : '';
+  if (!vision) {
+    return { content: `${text}\n\n（工具返回了 ${real.length} 张图片，但当前模型不支持图像输入，看不到图片内容：${describe}${more}。不要假装看过图；要看图请换支持视觉的模型。）` };
+  }
+  const parts = [{ type: 'text', text: `${text}\n\n（工具返回了 ${real.length} 张图片，已随本条消息附图：${describe}${more}）` }];
+  for (const item of real) {
+    if (item.inline) parts.push({ type: 'image_url', image_url: { url: `data:${item.mimeType};base64,${item.data}` } });
+    else parts.push({ type: 'text', text: `（${item.mimeType} 图片 ${item.bytes} 字节超过内联上限，未发送图片本体；文件在 ${item.path}）` });
+  }
+  return { content: parts };
+}
+
 // 工具调用日志/面板参数里的敏感字段名：只改事件副本，不动真正传给工具的 args。
 const SENSITIVE_ARG_KEY = /(?:password|passwd|pwd|secret|token|api[-_]?key|authorization|cookie|credential|private[-_]?key|access[-_]?key)/i;
 /** 敏感参数脱敏副本：对象/数组递归，敏感键整值打码，普通字符串走统一凭据形态脱敏。 */
@@ -281,7 +362,7 @@ function withVision(text, model, attachmentList, declared) {
 // 自动压缩、手动压缩、恢复与活动投影都归 kernel/context/；原文（kernel/<sid>.jsonl）不再被压缩改写。
 // 这里保留旧导出（compactBudget / flattenForSummary）给既有调用与测试。
 export { compactBudget, flattenForSummary } from './context/index.mjs';
-import { prepareActiveContext, buildContextBreakdown, estimateMessagesTokens, buildContextPlan, partsFromPromptSections } from './context/index.mjs';
+import { prepareActiveContext, buildContextBreakdown, estimateMessagesTokens, buildContextPlan, partsFromPromptSections, governToolOutput } from './context/index.mjs';
 
 /**
  * 本轮用量累加器：一步一次请求，每次都要把这一步的 usage 加进来。
@@ -315,9 +396,6 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
   // 这个会话的运行中队列：服务器写、这里在回合边界取
   const queuePath = queueFileOf(memberDir, sessionId);
   const requestedPlan = mode === 'plan' || mode === 'research_plan';
-  if (requestedPlan && member.kind !== 'dispatched') {
-    throw new Error('RESEARCH_PLAN_DISPATCHED_ONLY:研究规划是特派委员专属模式，中央委员没有这个模式');
-  }
   const planMode = requestedPlan;
   const planStage = researchStage === 'planning' ? 'planning' : 'research';
   emit({ type: 'status', phase: 'turn_start', turn: 1, at: startedAt, mode: planMode ? 'research_plan' : 'normal', ...(planMode ? { stage: planStage } : {}) });
@@ -383,7 +461,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
     });
   } catch { /* 诊断记录失败不影响本轮 */ }
   if (planMode) emit({ type: 'status', phase: 'plan_mode', mode: 'research_plan', stage: planStage, blockedTools: tools.length - availableTools.length });
-  else if (roleAllowed.length < tools.length) emit({ type: 'status', phase: 'permission_policy', permissionLevel: turnMember.kind === 'central' ? 'central' : (turnMember.profile?.permissionLevel ?? 'restricted'), blockedTools: tools.length - roleAllowed.length });
+  else if (roleAllowed.length < tools.length) emit({ type: 'status', phase: 'permission_policy', permissionLevel: permissionLevelOf(turnMember), blockedTools: tools.length - roleAllowed.length });
 
   const messages = [
     // 系统提示词为空时不要塞一条空 system 消息：多数服务会把它当真，白白占一个位置的解析成本。
@@ -402,7 +480,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
     messages[turnStart] = { role: 'user', content: '（用户附了附件，但没有可以读取的内容）' };
   }
   // 用户原话产生即落盘（pi 的做法：每条消息 append 一次，不等整轮结束）
-  appendHistory(memberDir, sessionId, [messages[turnStart]], { lineId });
+  await appendHistoryLocked(memberDir, sessionId, [messages[turnStart]], { lineId });
   // memory_context 在记忆已注入时隐藏，避免模型重复调用；人格/规则/技能索引不是模型工具，由 Host 直接组装。
   const hiddenTools = new Set();
   if (composed.meta?.memoryPrefetched) hiddenTools.add('mcp__memory__memory_context');
@@ -480,7 +558,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const vision = withVision(label, llm.model, item.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
       const message = { role: 'user', content: vision?.parts ?? vision?.text ?? label };
       messages.push(message);
-      appendHistory(memberDir, sessionId, [message], { lineId });
+      await appendHistoryLocked(memberDir, sessionId, [message], { lineId });
     }
     emit({ type: 'steer_applied', count: items.length, ids: items.map((item) => item.id), text: items.map((item) => item.text).join(String.fromCharCode(10)) });
     appendEvent(memberDir, sessionId, { type: 'steer/applied', count: items.length, ids: items.map((item) => item.id) });
@@ -575,7 +653,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         if (stepText !== '') {
           const reply = withReasoning({ role: 'assistant', content: stepText }, stepReasoning, llm);
           messages.push(reply);
-          appendHistory(memberDir, sessionId, [reply], { lineId });
+          await appendHistoryLocked(memberDir, sessionId, [reply], { lineId });
         }
         // 模型刚交回正文时，队列里可能还压着指令（用户在最后一步发的）：
         // 先补指令/后续任务再收尾，不然这句话要等到下一轮才被看见。
@@ -594,7 +672,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
           const vision = withVision(next.text, llm.model, next.attachments, Array.isArray(llm.input) ? llm.input.includes('image') : null);
           const message = { role: 'user', content: vision?.parts ?? vision?.text ?? next.text };
           messages.push(message);
-          appendHistory(memberDir, sessionId, [message], { lineId });
+          await appendHistoryLocked(memberDir, sessionId, [message], { lineId });
           emit({ type: 'followup_started', id: next.id, text: next.text });
           appendEvent(memberDir, sessionId, { type: 'followup/start', id: next.id });
           answer = '';
@@ -620,7 +698,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
         tool_calls: assistantCalls,
       }, stepReasoning, llm);
       messages.push(assistantMessage);
-      appendHistory(memberDir, sessionId, [assistantMessage], { lineId });
+      await appendHistoryLocked(memberDir, sessionId, [assistantMessage], { lineId });
       pendingToolCalls = new Set(assistantCalls.map((call) => call.id));
 
       if (!signatureCount) signatureCount = new Map();
@@ -657,11 +735,12 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const executeToolCall = async ({ call, args, argsError }) => {
         const toolStartedAt = Date.now();
         let resultText = '';
+        let resultImages = [];
         let status = 'completed';
         // 参数坏了就不执行：回一条结构化 tool_result 让模型自己改，
         // 而不是把坏参数当空对象跑下去（可能触发工具的默认行为或误操作）。
         if (argsError) {
-          return { call, status: 'error', resultText: argsError, ms: Date.now() - toolStartedAt };
+          return { call, status: 'error', resultText: argsError, resultImages, ms: Date.now() - toolStartedAt };
         }
         const tool = chatTools.find((item) => item.name === call.function.name);
         if (!tool) {
@@ -676,27 +755,50 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
             const toolArgs = /(?:^|__)(remember|handoff_update|handoff_read)$/.test(tool.name)
               ? { ...args, session_id: sessionId }
               : args;
-            resultText = await tool.execute(toolArgs, { signal, sessionId, memberDir, member });
+            const out = await tool.execute(toolArgs, { signal, sessionId, memberDir, member });
+            if (typeof out === 'string') resultText = out;
+            else if (out && typeof out === 'object' && typeof out.text === 'string') {
+              resultText = out.text;
+              resultImages = Array.isArray(out.images) ? out.images : [];
+            } else resultText = out === undefined || out === null ? '' : JSON.stringify(out);
           } catch (error) {
             status = 'error';
             if (error?.name === 'AbortError') throw error; // 停止不是工具出错，不能吞
             resultText = String(error?.message ?? error);
           }
         }
-        return { call, status, resultText, ms: Date.now() - toolStartedAt };
+        return { call, status, resultText, resultImages, ms: Date.now() - toolStartedAt };
       };
 
       const finishToolCall = async (outcome) => {
         const { call, status, resultText, ms } = outcome;
-        const clipped = clipResult(resultText);
-        emit({ type: 'tool_result', callId: call.id, status, result: clipped, ms, bytes: Buffer.byteLength(resultText, 'utf8'), at: Date.now() });
-        const toolMessage = { role: 'tool', tool_call_id: call.id, content: clipped };
+        const resultImages = Array.isArray(outcome.resultImages) ? outcome.resultImages : [];
+        // 1) 安全处理：凭据形态脱敏（不只脱敏输入参数，输出同样要过一遍）。
+        const sanitized = redactSensitiveText(String(resultText ?? ''));
+        // 2) 按类别治理：大输出按类别保留摘录 + 原文落盘；小输出原样保留。
+        const governed = governToolResultText({ tool: call.function.name, text: sanitized, callId: call.id });
+        // 3) 多模态：图片落盘 + 按模型能力组装 role=tool 的 content（base64 不进事件/日志）。
+        const images = persistToolImages(call.id, resultImages);
+        const vision = Array.isArray(llm.input) ? llm.input.includes('image') : true;
+        const built = buildToolMessageContent({ text: governed.text, images, vision });
+        const imageMeta = images.filter((item) => typeof item.mimeType === 'string').map((item) => ({ mimeType: item.mimeType, bytes: item.bytes, path: item.path }));
+        emit({
+          type: 'tool_result', callId: call.id, status, ms,
+          result: governed.text.length > 4000 ? `${governed.text.slice(0, 4000)}…（界面显示截断，全文见文件）` : governed.text,
+          bytes: Buffer.byteLength(resultText, 'utf8'), at: Date.now(),
+          ...(imageMeta.length > 0 ? { images: imageMeta } : {}),
+          ...(governed.savedFile ? { fullResultFile: governed.savedFile } : {}),
+        });
+        const toolMessage = { role: 'tool', tool_call_id: call.id, content: built.content };
         messages.push(toolMessage);
-        appendHistory(memberDir, sessionId, [toolMessage], { lineId });
+        await appendHistoryLocked(memberDir, sessionId, [toolMessage], { lineId });
         pendingToolCalls.delete(call.id);
         appendEvent(memberDir, sessionId, {
           type: 'tool/result', callId: call.id, tool: call.function.name, status,
           ms, bytes: Buffer.byteLength(resultText, 'utf8'),
+          ...(governed.category ? { outputCategory: governed.category, outputTruncated: governed.truncated } : {}),
+          ...(imageMeta.length > 0 ? { images: imageMeta.length } : {}),
+          ...(governed.savedFile ? { fullResultFile: governed.savedFile } : {}),
         });
         await defaultHookRegistry.run('afterToolResult', { callId: call.id, tool: call.function.name, status, ms });
         // 交接写入发生在 MCP 进程里；内核只按工具名补一条事件，面板与后续排查能看到
@@ -731,7 +833,7 @@ export async function runTurn({ member, memberDir, sessionId, text, attachments,
       const note = '本轮中止：工具没有执行';
       const toolMessage = { role: 'tool', tool_call_id: callId, content: note };
       messages.push(toolMessage);
-      appendHistory(memberDir, sessionId, [toolMessage], { lineId });
+      await appendHistoryLocked(memberDir, sessionId, [toolMessage], { lineId });
       emit({ type: 'tool_result', callId, status: 'error', result: note, at: Date.now() });
       appendEvent(memberDir, sessionId, { type: 'tool/result', callId, status: 'error', skipped: true });
     }

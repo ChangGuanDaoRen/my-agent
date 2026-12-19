@@ -8,7 +8,7 @@ import {
   readJson, writeJson, readText, writeText, readInbox, invalidateCaches,
   createMember, loadMember, saveMember, dispatchMember, revertMember, createSession, sessionFile,
   readTranscript, memberShell, memberStatus, memberDetail, modelCatalog, modelConfigs, state, allSessions, skillsCatalog, saveSkillsCatalog, id, forkSession,
-  searchSessions, exportSessionMarkdown, memberSummary,
+  searchSessions, exportSessionMarkdown, memberSummary, sessionReadView,
 } from './store.mjs';
 
 import { runTurn, streamTurn, stopSession, isRunning, normalizeSubmissionId, resetMemberHost } from './runner.mjs';
@@ -26,13 +26,15 @@ import { PERMISSION_LEVELS, permissionLevelOf } from '../kernel/permissions.mjs'
 import { redactExecutionContext, redactMemberExecutionContexts } from '../kernel/execution-context.mjs';
 import { reconcileJournal } from './turn-journal.mjs';
 import { replayTurnEvents } from './turn-events.mjs';
-import { regenerateTitle } from './session-title.mjs';
+import { regenerateTitle, validateTitleText } from './session-title.mjs';
+import { safeFetchText, isPolicyError, isLoopbackBaseUrl } from './net-policy.mjs';
 import { appendEvent, loadEvents } from '../kernel/session.mjs';
 import { loadModel } from '../kernel/model.mjs';
 import {
   ContextError, inspectContext, previewCompact, compactNow, restoreBlock, undoLast,
   pinMessage, unpinMessage, searchContext, blockSourceMessages, loadCanonicalMessages,
   messageIdAt, estimateMessagesTokens, evaluateBlockCompression, reconcileContextForLine, ensureContextBranch, idOfMessage,
+  repairContextState,
 } from '../kernel/context/index.mjs';
 import {
   loadConversation, loadActiveLine, truncateLine, deleteLastTurn, createBranch, switchLine, deleteLine,
@@ -74,12 +76,25 @@ function removeKernelHistory(memberId, sessionId) {
   }
 }
 
-/** 面板 transcript 是视图：编辑/截断时按 canonical 消息 id 截掉目标之后的行（改前先备份到 sessions/.backups/）。 */
-function truncateTranscriptView(memberId, sessionId, targetCanonicalIndex) {
+/**
+ * 面板 transcript 是视图：编辑/截断时把「目标用户消息及其之后」的记录整段截掉（改前先备份到 sessions/.backups/）。
+ *
+ * 2026-12-18 修正：旧实现把每条视图记录的 messageId 解析成 canonical 数字下标，再和目标下标比大小，
+ * 一旦某条记录解析出的下标 ≥ 目标，就从那一条起把后面全部丢掉——包括本该保留的更早的轮次。
+ * 生产实测：10 条消息点一次「删除最近一轮」只剩 3 条。
+ * 根因是视图与 canonical 的序号并非同源可比：assistant 记录的 messageId 是「这一轮结束时内核最后一条消息的序号」，
+ * 中间夹着工具消息时它会远大于本轮用户消息的序号；没有 messageId 的记录还会退化成文本匹配或「跟随上一条用户」。
+ *
+ * 现在只做精确匹配，不做任何数值比较：
+ *   · 有 messageId 时，只认「role=user 且 messageId 完全相等」的那一条作为切点；
+ *   · 找不到切点时按 fallback 处理：'last-user'（删除最近一轮：切最后一条用户记录），
+ *     'none'（截断/重新生成：一条都不动，并在返回值里 matched=false 让调用方如实告知）。
+ */
+function truncateTranscriptView(memberId, sessionId, target = {}) {
   const file = sessionFile(memberId, sessionId);
   let entries = [];
   try { entries = readTranscript(memberId, sessionId, Number.MAX_SAFE_INTEGER); } catch { entries = []; }
-  if (!entries.length) return { kept: 0, dropped: 0, backup: '' };
+  if (!entries.length) return { kept: 0, dropped: 0, backup: '', matched: false };
   let backup = '';
   try {
     const dir = path.join(memberDir(memberId), 'sessions', '.backups');
@@ -87,41 +102,26 @@ function truncateTranscriptView(memberId, sessionId, targetCanonicalIndex) {
     backup = path.join(dir, `${sessionId}.jsonl.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`);
     fs.copyFileSync(file, backup);
   } catch { backup = ''; }
-  let canonicalUsers = [];
-  try {
-    canonicalUsers = loadCanonicalMessages(memberDir(memberId), sessionId)
-      .filter((message) => message.role === 'user')
-      .map((message) => ({ mid: message._mid, text: typeof message.content === 'string' ? message.content : '' }));
-  } catch { canonicalUsers = []; }
-  let userCursor = 0;
-  let lastTurnIndex = null;
-  const resolved = entries.map((entry) => {
-    let index = null;
-    if (typeof entry.messageId === 'string' && /^m-\d+$/.test(entry.messageId)) index = Number(entry.messageId.slice(2)) - 1;
-    else if (entry.role === 'user') {
-      const text = String(entry.text ?? '').trim();
-      for (let i = userCursor; i < canonicalUsers.length; i += 1) {
-        if (String(canonicalUsers[i].text).trim() === text) {
-          index = Number(String(canonicalUsers[i].mid).slice(2)) - 1;
-          userCursor = i + 1;
-          break;
-        }
-      }
-    } else if (entry.role === 'assistant') {
-      index = lastTurnIndex;
+
+  const wanted = typeof target.messageId === 'string' && target.messageId !== '' ? target.messageId : '';
+  let cut = -1;
+  if (wanted) {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i]?.role === 'user' && String(entries[i]?.messageId ?? '') === wanted) { cut = i; break; }
     }
-    if (entry.role === 'user' && index !== null) lastTurnIndex = index;
-    return { entry, index };
-  });
-  const kept = [];
-  let dropping = false;
-  for (const item of resolved) {
-    if (dropping) continue;
-    if (item.index !== null && item.index >= targetCanonicalIndex) { dropping = true; continue; }
-    kept.push(item.entry);
   }
+  if (cut < 0 && target.fallback === 'last-user') {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i]?.role === 'user') { cut = i; break; }
+    }
+  }
+  if (cut < 0) {
+    // 匹配不到就不动视图：宁可界面多留一条，也不要把更早的轮次一起删掉。
+    return { kept: entries.length, dropped: 0, backup: backup ? path.basename(backup) : '', matched: false };
+  }
+  const kept = entries.slice(0, cut);
   try { writeText(file, kept.length ? `${kept.map((entry) => JSON.stringify(entry)).join(String.fromCharCode(10))}${String.fromCharCode(10)}` : ''); } catch { /* 视图写失败不破坏原文 */ }
-  return { kept: kept.length, dropped: entries.length - kept.length, backup: backup ? path.basename(backup) : '' };
+  return { kept: kept.length, dropped: entries.length - kept.length, backup: backup ? path.basename(backup) : '', matched: true };
 }
 
 /** 给浏览器看的 MCP 目录：命令与参数照给（要能看清跑的是什么），env 的值一律不出。 */
@@ -403,18 +403,28 @@ function providerKey(provider, override = '') {
   return vaultEnv(provider?.keyEnv);
 }
 
-async function fetchProviderModels(baseURL, key) {
-  const url = `${cleanBaseURL(baseURL)}/models`;
+async function fetchProviderModels(baseURL, key, { allowLoopback = false } = {}) {
+  let url;
+  try {
+    url = `${cleanBaseURL(baseURL)}/models`;
+  } catch (error) {
+    throw new Error(`安全策略拒绝：${error?.message ?? error}`);
+  }
   let response;
   try {
-    response = await fetch(url, {
+    // SSRF 防护：只连公网地址（两条本地 provider 路由显式允许回环），DNS 全量校验、固定 IP、重定向逐跳校验。
+    response = await safeFetchText(url, {
       headers: key ? { authorization: `Bearer ${key}` } : {},
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
+      allowLoopback,
     });
   } catch (error) {
-    throw new Error(`连不上 ${url}：${error?.message ?? error}`);
+    const detail = String(error?.message ?? error);
+    // 策略拒绝（非公网/URL 校验/重定向上限）不能说成「连不上」——那会让人以为服务坏了。
+    if (isPolicyError(error)) throw new Error(`安全策略拒绝 ${url}：${detail}`);
+    throw new Error(`连不上 ${url}：${detail}`);
   }
-  const text = await response.text();
+  const text = response.text;
   if (!response.ok) throw new Error(`HTTP ${response.status}：${text.slice(0, 180)}`);
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('返回的不是 JSON'); }
@@ -561,9 +571,12 @@ export async function handleApi(req, res, url) {
       if (req.method === 'POST' && parts[2] === 'providers' && parts[3] === 'discover') {
         const body = await readBody(req);
         try {
-          const baseURL = cleanBaseURL(body.baseURL);
-          const key = body.local === true ? '' : (String(body.keyValue ?? '').trim() || vaultEnv(String(body.keyEnv ?? '').trim()));
-          const models = await fetchProviderModels(baseURL, key);
+          let baseURL;
+          try { baseURL = cleanBaseURL(body.baseURL); } catch (error) { throw new Error(`安全策略拒绝：${error?.message ?? error}`); }
+          const local = body.local === true;
+          const key = local ? '' : (String(body.keyValue ?? '').trim() || vaultEnv(String(body.keyEnv ?? '').trim()));
+          // 只有表单勾了「本地服务」（用户显式意图）才允许回环地址；未勾选仍按公网策略拒绝。
+          const models = await fetchProviderModels(baseURL, key, { allowLoopback: local });
           sendJson(res, 200, { ok: true, baseURL, models });
         } catch (error) {
           sendJson(res, 400, { ok: false, error: String(error?.message ?? error) });
@@ -576,7 +589,10 @@ export async function handleApi(req, res, url) {
         const provider = MODELS.providers?.[name];
         if (!provider) { sendJson(res, 404, { ok: false, error: '没有这个提供方' }); return true; }
         try {
-          const models = await fetchProviderModels(provider.baseURL, providerKey(provider));
+          // 已保存 provider 的主机是回环（127/8、::1 或 localhost 且解析全为回环）时允许：
+          // 这是用户已显式配置的本地服务；其它私网地址（10/8、172.16/12、192.168/16…）仍拒。
+          const allowLoopback = await isLoopbackBaseUrl(provider.baseURL);
+          const models = await fetchProviderModels(provider.baseURL, providerKey(provider), { allowLoopback });
           sendJson(res, 200, { ok: true, count: models.length, models });
         } catch (error) {
           sendJson(res, 400, { ok: false, error: String(error?.message ?? error) });
@@ -964,12 +980,8 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
-      // 特派委员持久权限档位：restricted / user / admin。切换需要明确确认；启动失败保持原档位。
+      // 四档权限（受限制/可执行/用户/管理员）对所有中央委员生效；切换需要明确确认；启动失败保持原档位。
       if (parts[3] === 'permissions' && req.method === 'POST') {
-        if (member.kind !== 'dispatched') {
-          sendJson(res, 400, { error: '只有特派委员有权限档位；中央委员固定使用共同读取权与中央写入权', code: 'PERMISSION_DISPATCHED_ONLY' });
-          return true;
-        }
         const body = await readBody(req);
         const { running } = await import('./runtime.mjs');
         if ([...running].some((item) => item.startsWith(`${member.id}/`))) {
@@ -1014,12 +1026,20 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
+      // 名字与简介各改各的：前端「改简介」只发 tagline，以前这里无条件要求 name，
+      // 导致「改简介」必然报「名字不能为空」（2026-12-18 面板实测复现）。
+      // 现在两者至少给一个即可；给了 name 才校验它非空。
       if (req.method === 'POST' && parts[3] === 'name') {
         const body = await readBody(req);
-        const name = String(body.name ?? '').trim();
-        if (!name) { sendJson(res, 400, { error: '名字不能为空' }); return true; }
-        member.name = name.slice(0, 40);
-        if (body.tagline !== undefined) member.tagline = String(body.tagline).slice(0, 60);
+        const wantsName = body.name !== undefined;
+        const wantsTagline = body.tagline !== undefined;
+        if (!wantsName && !wantsTagline) { sendJson(res, 400, { error: '没有要改的内容' }); return true; }
+        if (wantsName) {
+          const name = String(body.name ?? '').trim();
+          if (!name) { sendJson(res, 400, { error: '名字不能为空' }); return true; }
+          member.name = name.slice(0, 40);
+        }
+        if (wantsTagline) member.tagline = String(body.tagline).slice(0, 60);
         saveMember(member);
         sendJson(res, 200, memberDetail(member));
         return true;
@@ -1031,7 +1051,7 @@ export async function handleApi(req, res, url) {
           persona: readText(path.join(memberDir(member.id), 'persona.md')),
           core: readText(path.join(memberDir(member.id), 'memory/core.md')),
           inbox: readInbox(member.id, 1000),
-          sessions: member.sessions.map((session) => ({ ...session, transcript: readTranscript(member.id, session.id, Number.MAX_SAFE_INTEGER) })),
+          sessions: member.sessions.map((session) => ({ ...sessionReadView(member.id, session), transcript: readTranscript(member.id, session.id, Number.MAX_SAFE_INTEGER) })),
         });
         return true;
       }
@@ -1195,6 +1215,19 @@ export async function handleApi(req, res, url) {
         if (req.method !== 'POST') { sendJson(res, 405, { error: '不支持这个请求方式' }); return true; }
         const body = await readBody(req);
 
+        if (action === 'repair') {
+          // 显式修复损坏的 Context State：原文件复制成独立备份，再写入空状态（唯一允许覆盖损坏文件的路径）。
+          if (running) { sendJson(res, 409, { error: '会话正在运行：等这一轮结束再修复上下文状态', code: 'SESSION_RUNNING' }); return true; }
+          try {
+            const result = await repairContextState(dir, session.id);
+            if (result.repaired) appendEvent(dir, session.id, { type: 'context/repaired', backup: result.backup });
+            sendJson(res, 200, { ...result, inspect: inspectContext({ memberDir: dir, sessionId: session.id, llm: llmOf(), branchId: contextLineId, messages: contextMessages }) });
+          } catch (error) {
+            sendJson(res, error instanceof ContextError ? 400 : 500, translateError(error));
+          }
+          return true;
+        }
+
         if (action === 'preview') {
           try {
             const result = previewCompact({
@@ -1303,9 +1336,14 @@ export async function handleApi(req, res, url) {
         if (session?.unread) { session.unread = false; saveMember(member); }
         // Turn Journal：日志还写着 running 但这里已经没有进程在跑（Host 被重启/强杀）→ 判 interrupted。
         const journal = reconcileJournal({ memberDir: memberDir(member.id), sessionId: parts[4], running: isRunning(member.id, parts[4]) });
+        const view = session ? sessionReadView(member.id, session) : null;
+        // running 以服务端实时状态为准：前端刷新后靠它决定「是否接上被动实时/给停止入口」。
+        const sessionView = view
+          ? { ...(view.executionContext ? { ...view, executionContext: redactExecutionContext(view.executionContext) } : view), running: isRunning(member.id, parts[4]) }
+          : view;
         sendJson(res, 200, {
           transcript: readTranscript(member.id, parts[4]),
-          session: session?.executionContext ? { ...session, executionContext: redactExecutionContext(session.executionContext) } : session,
+          session: sessionView,
           journal,
         });
         return true;
@@ -1342,7 +1380,7 @@ export async function handleApi(req, res, url) {
           session.archived = !!body.archived;
         }
         saveMember(member);
-        sendJson(res, 200, { session });
+        sendJson(res, 200, { session: sessionReadView(member.id, session) });
         return true;
       }
 
@@ -1361,20 +1399,24 @@ export async function handleApi(req, res, url) {
             member, sessionId: session.id, userText, answer,
             attachments: Array.isArray(firstUser?.attachments) ? firstUser.attachments : [],
           });
-          if (!result.ok) {
-            sendJson(res, 400, { error: `标题生成失败：${result.reason ?? 'failed'}`, code: 'TITLE_GENERATE_FAILED' });
+          const checked = validateTitleText(result?.title);
+          if (!result?.ok || !checked.ok) {
+            const reason = result?.error || checked.error || result?.reason || 'failed';
+            sendJson(res, 400, { error: `标题生成失败：${reason}`, code: 'TITLE_GENERATE_FAILED' });
             return true;
           }
           const fresh = loadMember(member.id);
           const saved = (fresh.sessions ?? []).find((item) => item.id === session.id) ?? result.session;
-          sendJson(res, 200, { ok: true, title: result.title, session: saved });
+          sendJson(res, 200, { ok: true, title: checked.title, session: saved });
         } catch (error) {
           sendJson(res, 400, { error: String(error?.message ?? error), code: 'TITLE_GENERATE_FAILED' });
         }
         return true;
       }
 
-      if (req.method === 'DELETE' && parts[3] === 'sessions' && parts[4]) {
+      // 只有 /api/members/:id/sessions/:sid（parts.length === 5）才是「删会话」。
+      // 以前没查长度，DELETE …/sessions/:sid/queue/:itemId 会先命中这里：跑着报 409、不在跑时误删整个会话。
+      if (req.method === 'DELETE' && parts[3] === 'sessions' && parts.length === 5 && parts[4]) {
         const { running } = await import('./runtime.mjs');
         if (running.has(`${member.id}/${parts[4]}`)) { sendJson(res, 409, { error: '这个会话正在跑' }); return true; }
         member.sessions = member.sessions.filter((item) => item.id !== parts[4]);
@@ -1449,7 +1491,14 @@ export async function handleApi(req, res, url) {
             await ensureContextBranch({ memberDir: dir, sessionId: session.id, lineId, parentLineId, forkIndex });
             const active = loadActiveLine(dir, session.id, { lineId });
             await reconcileContextForLine({ memberDir: dir, sessionId: session.id, lineId, messages: active.messages });
-          } catch { /* 上下文对齐失败不影响会话操作 */ }
+            return { ok: true, lineId };
+          } catch (error) {
+            // Context 分支同步失败不能静默吞掉：写控制日志 + 随响应回传，界面据此提示「会话已改、上下文对齐失败」。
+            const message = String(error?.message ?? error).slice(0, 300);
+            const code = error?.code ?? 'CONTEXT_SYNC_FAILED';
+            appendControl(dir, session.id, { type: 'context_sync_failed', lineId, code, error: message });
+            return { ok: false, lineId, code, error: message };
+          }
         };
         const indexOfId = (mid) => Number(String(mid).replace(/^m-/, '')) - 1;
         try {
@@ -1457,16 +1506,19 @@ export async function handleApi(req, res, url) {
             const fromMessageId = resolveTarget();
             if (!fromMessageId) { sendJson(res, 400, { error: '缺少要截断到的消息（fromMessageId 或 transcriptIndex）' }); return true; }
             const result = await truncateLine({ memberDir: dir, sessionId: session.id, fromMessageId, reason: String(body.reason ?? 'truncate') });
-            const view = truncateTranscriptView(member.id, session.id, indexOfId(fromMessageId));
-            await afterLineChange(result.lineId);
-            sendJson(res, 200, { ok: true, lineId: result.lineId, fromMessageId, removedActive: result.removedActive, remainingActive: result.remainingActive, transcript: view });
+            // 精确匹配 messageId；匹配不到就不动视图（matched=false），不猜、不按序号比大小。
+            const view = truncateTranscriptView(member.id, session.id, { messageId: fromMessageId });
+            const contextSync = await afterLineChange(result.lineId);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, fromMessageId, removedActive: result.removedActive, remainingActive: result.remainingActive, trimmedDangling: result.trimmedDangling ?? 0, transcript: view, contextSync });
             return true;
           }
           if (action === 'delete-last-turn') {
             const result = await deleteLastTurn({ memberDir: dir, sessionId: session.id });
-            const view = truncateTranscriptView(member.id, session.id, indexOfId(result.removedUserMessageId));
-            await afterLineChange(result.lineId);
-            sendJson(res, 200, { ok: true, lineId: result.lineId, removedMessageId: result.removedUserMessageId, transcript: view });
+            // 只删「最后一条用户记录及其之后」。视图里匹配不到 messageId 时退到「最后一条用户记录」，
+            // 绝不再按 canonical 序号比大小（旧实现 10 条删一次只剩 3 条）。
+            const view = truncateTranscriptView(member.id, session.id, { messageId: result.removedUserMessageId, fallback: 'last-user' });
+            const contextSync = await afterLineChange(result.lineId);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, removedMessageId: result.removedUserMessageId, removedText: String(result.removedText ?? '').slice(0, 200), transcript: view, contextSync });
             return true;
           }
           if (action === 'regenerate') {
@@ -1484,36 +1536,39 @@ export async function handleApi(req, res, url) {
             const text = typeof target.content === 'string' ? target.content : String(source?.text ?? '');
             const attachments = Array.isArray(source?.attachments) ? source.attachments : [];
             const result = await truncateLine({ memberDir: dir, sessionId: session.id, fromMessageId: target._mid, reason: 'regenerate' });
-            const view = truncateTranscriptView(member.id, session.id, indexOfId(target._mid));
-            await afterLineChange(result.lineId);
-            sendJson(res, 200, { ok: true, lineId: result.lineId, text, attachments, fromMessageId: target._mid, transcript: view });
+            // 从这条用户消息起整段截掉：响应里带回它的 text 与 attachments，前端据此重发，不会重复。
+            const view = truncateTranscriptView(member.id, session.id, { messageId: target._mid });
+            const contextSync = await afterLineChange(result.lineId);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, text, attachments, fromMessageId: target._mid, transcript: view, contextSync });
             return true;
           }
           if (action === 'branch') {
             const fromMessageId = resolveTarget();
             if (!fromMessageId) { sendJson(res, 400, { error: '缺少分支起点消息（fromMessageId 或 transcriptIndex）' }); return true; }
             const result = await createBranch({ memberDir: dir, sessionId: session.id, fromMessageId, title: String(body.title ?? '') });
-            await afterLineChange(result.lineId, result.parentLineId, result.forkIndex);
-            sendJson(res, 200, { ok: true, lineId: result.lineId, parentLineId: result.parentLineId, forkMessageId: result.forkMessageId, forkIndex: result.forkIndex, activeLineId: result.lineId });
+            const contextSync = await afterLineChange(result.lineId, result.parentLineId, result.forkIndex);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, parentLineId: result.parentLineId, forkMessageId: result.forkMessageId, forkIndex: result.forkIndex, activeLineId: result.lineId, trimmedDangling: result.trimmedDangling ?? 0, contextSync });
             return true;
           }
           if (action === 'switch') {
             const result = await switchLine({ memberDir: dir, sessionId: session.id, lineId: String(body.lineId ?? '') });
             const line = loadConversation(dir, session.id).lines[result.lineId];
-            await afterLineChange(result.lineId, line?.parentLineId ?? 'main', line?.forkIndex ?? null);
-            sendJson(res, 200, { ok: true, lineId: result.lineId });
+            const contextSync = await afterLineChange(result.lineId, line?.parentLineId ?? 'main', line?.forkIndex ?? null);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, contextSync });
             return true;
           }
           if (action === 'delete-line') {
             const result = await deleteLine({ memberDir: dir, sessionId: session.id, lineId: String(body.lineId ?? '') });
-            await afterLineChange(result.activeLineId);
-            sendJson(res, 200, { ok: true, lineId: result.lineId, activeLineId: result.activeLineId });
+            const contextSync = await afterLineChange(result.activeLineId);
+            sendJson(res, 200, { ok: true, lineId: result.lineId, activeLineId: result.activeLineId, reparented: result.reparented ?? [], contextSync });
             return true;
           }
           sendJson(res, 404, { error: `未知的会话操作：${action}` });
         } catch (error) {
           const code = error?.code ?? 'CONVERSATION_ERROR';
-          const status = ['MESSAGE_NOT_IN_ACTIVE_LINE', 'LINE_NOT_FOUND', 'NO_TURN_TO_DELETE', 'LINE_MAIN_PROTECTED'].includes(code) ? 400 : 500;
+          const status = ['MESSAGE_NOT_IN_ACTIVE_LINE', 'LINE_NOT_FOUND', 'NO_TURN_TO_DELETE', 'LINE_MAIN_PROTECTED'].includes(code)
+            ? 400
+            : (['CONVERSATION_CORRUPT', 'CONVERSATION_LOCKED'].includes(code) ? 409 : 500);
           sendJson(res, status, { error: String(error?.message ?? error), code });
         }
         return true;
@@ -1532,20 +1587,16 @@ export async function handleApi(req, res, url) {
         return true;
       }
 
-      // 研究规划：特派委员专属；中央委员没有这个模式。
+      // 研究规划：会话模式，所有中央委员都可用。
       if (parts[3] === 'sessions' && parts[4] && parts[5] === 'research-plan') {
         const session = member.sessions.find((item) => item.id === parts[4]);
         if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
         if (req.method === 'GET') {
           const state = normalizeResearchPlan(session.researchPlan);
-          sendJson(res, 200, { researchPlan: { ...state, label: RESEARCH_PLAN_STATE_LABELS[state.status] ?? state.status }, allowed: member.kind === 'dispatched' });
+          sendJson(res, 200, { researchPlan: { ...state, label: RESEARCH_PLAN_STATE_LABELS[state.status] ?? state.status }, allowed: true });
           return true;
         }
         if (req.method === 'POST') {
-          if (member.kind !== 'dispatched') {
-            sendJson(res, 400, { error: 'RESEARCH_PLAN_DISPATCHED_ONLY:研究规划是特派委员专属模式，中央委员没有这个模式', code: 'RESEARCH_PLAN_DISPATCHED_ONLY' });
-            return true;
-          }
           const body = await readBody(req);
           const action = String(body.action ?? '');
           if (!['start_research', 'start_planning', 'cancel', 'reset', 'research_done', 'waiting_info'].includes(action)) {
@@ -1559,7 +1610,10 @@ export async function handleApi(req, res, url) {
         }
       }
 
-      // 运行中队列：面板刷新或换页后还能看到排着的指令，并能撤掉
+      // 运行中队列：面板刷新或换页后还能看到排着的指令，并能撤掉。
+      // 限制（已写入 README「已知边界」）：内核在回合边界 takeQueue 取走条目后即写入历史，
+      // 不再保留副本；这里只能删还在队列文件里的条目，已取走的只能返回 removed:false，
+      // 不伪造「已撤回」，也不去改已进入模型上下文的会话历史。
       if (req.method === 'GET' && parts[3] === 'sessions' && parts[5] === 'queue') {
         const session = member.sessions.find((item) => item.id === parts[4]);
         if (!session) { sendJson(res, 404, { error: '会话不存在' }); return true; }
@@ -1583,10 +1637,6 @@ export async function handleApi(req, res, url) {
         const text = String(body.text ?? '').trim();
         const rawMode = body.mode;
         const planRequested = rawMode === 'plan' || rawMode === 'research_plan';
-        if (planRequested && member.kind !== 'dispatched') {
-          sendJson(res, 400, { error: 'RESEARCH_PLAN_DISPATCHED_ONLY:研究规划是特派委员专属模式，中央委员没有这个模式', code: 'RESEARCH_PLAN_DISPATCHED_ONLY' });
-          return true;
-        }
         const currentResearch = normalizeResearchPlan(session.researchPlan);
         const researchStage = body.researchStage === 'planning'
           ? 'planning'
@@ -1732,7 +1782,7 @@ export async function handleApi(req, res, url) {
       if (req.method === 'POST' && parts[3] === 'dispatch') {
         const body = await readBody(req);
         // 两种说法：workspace 单个（老接口） / workspaces 数组（多工作区）。
-        // 第一个是主车间（主 my-workshop 实例），其余各有一份；特派委员无写根限制。
+        // 第一个是主车间（主 my-workshop 实例），其余各有一份；工作区只是任务执行资源，不改权限档位。
         const rawList = Array.isArray(body.workspaces) && body.workspaces.length > 0
           ? body.workspaces
           : (typeof body.workspace === 'string' ? [body.workspace] : []);

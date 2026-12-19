@@ -1,4 +1,4 @@
-// 研究规划（特派委员专属）：研究阶段与规划阶段共享同一会话上下文，不重复读资料，不执行实际修改。
+// 研究规划（会话模式，所有委员可用）：研究阶段与规划阶段共享同一会话上下文，不重复读资料，不执行实际修改。
 // 这里只做状态与提示词/工具门禁；Goal/Strategy/Plan 仍归 my-agent，Workflow 仍归 agent-toolkit。
 export const RESEARCH_PLAN_STATES = [
   'not_started', 'researching', 'research_done', 'planning',
@@ -69,9 +69,9 @@ export function isResearchPlanToolAllowed(tool, stage = 'research') {
 }
 
 export const RESEARCH_PLAN_SECTION = [
-  '## 当前模式：研究规划（特派委员专属；先研究，再规划；不执行实际修改）',
+  '## 当前模式：研究规划（会话模式；先研究，再规划；不执行实际修改）',
   '- 核心流程沿用 Host 的 Goal Discovery → Strategy → Plan；Plan 不等于 Workflow，也不是每个 Plan 都要变成 agent-toolkit Workflow。',
-  '- 这是特派委员专属模式；中央委员没有研究规划模式。两个阶段共享同一会话上下文，规划阶段直接复用已核实研究结果，不要重复读取全部资料。',
+  '- 研究规划是会话模式（所有中央委员都能开启）。两个阶段共享同一会话上下文，规划阶段直接复用已核实研究结果，不要重复读取全部资料。',
   '- 研究阶段：信息检索、文件阅读、代码审计、资料整理、技术研究、证据收集；明确区分事实、推断和未知；输出研究报告，不修改项目、不执行命令、不部署。',
   '- 规划阶段：基于研究结果明确目标、比较方案、选推荐方案、拆分任务、分析依赖、识别风险、确定验收标准，形成可执行 Plan。',
   '- 工具门禁：两阶段都禁止实际修改/执行工具；研究阶段还禁止 strategy_propose / plan_create / plan_revise / write_plan（只研究不规划时直接给研究报告）。',

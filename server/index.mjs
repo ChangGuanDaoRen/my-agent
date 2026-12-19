@@ -9,7 +9,7 @@ import { handleApi } from './api.mjs';
 import { attachEvents, poke } from './events.mjs';
 import { MEMBERS, MCP_FILE, ensureDir, writeJson, createMember } from './store.mjs';
 import { refreshModelCapabilities } from './models-live.mjs';
-import { remoteIsLoopback, tokenFrom, tokenMatches, sameOrigin } from './auth.mjs';
+import { remoteIsLoopback, tokenFrom, tokenMatches, sameOrigin, validHostHeader } from './auth.mjs';
 import { createRemoteGate } from './remote.mjs';
 import { createCloudflaredLease } from './cloudflared-lease.mjs';
 
@@ -145,6 +145,13 @@ function sendLogin(res) {
 }
 
 const server = http.createServer(async (req, res) => {
+  // DNS rebinding 防护：Host 头必须是本机回环或显式配置的地址。
+  // 局域网模式（HOST=0.0.0.0/::）由 TOKEN 承担访问控制，这里放行任意 Host。
+  if (!validHostHeader(req.headers.host, { boundHost: HOST, port: PORT, allowAny: !BOUND_LOCAL })) {
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('非法的 Host 头');
+    return;
+  }
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
   // 登录请求本身不能要求令牌
   if (req.method === 'POST' && url.pathname === '/api/login') {
@@ -304,14 +311,15 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 server.on('error', (error) => {
   // 启动失败要说清「怎么办」，不能只丢一个 EADDRINUSE：
   // 面板最常见的启动失败就是「已经开着一个」，人看到英文错误码只会以为坏了。
-  const port = Number(process.env.MY_AGENT_PANEL_PORT || 8788);
+  const port = PORT;
+  const otherPort = port === 8790 ? 8791 : 8790;
   if (error.code === 'EADDRINUSE') {
     console.error(`[server] 端口 ${port} 已被占用：很可能本面板已经在运行了。`);
     console.error(`  · 直接打开 http://127.0.0.1:${port} 就能用（不用再启动第二个）`);
-    console.error(`  · 想开第二个就换端口：MY_AGENT_PANEL_PORT=8790 node server.mjs`);
+    console.error(`  · 想开第二个就换端口：MY_AGENT_PANEL_PORT=${otherPort} node server/index.mjs`);
   } else if (error.code === 'EACCES') {
     console.error(`[server] 没有权限监听端口 ${port}（1024 以下的端口需要管理员）。`);
-    console.error('  · 换一个高位端口：MY_AGENT_PANEL_PORT=8788 node server.mjs');
+    console.error(`  · 换一个高位端口：MY_AGENT_PANEL_PORT=${otherPort} node server/index.mjs`);
   } else {
     console.error(`[server] 监听失败：${error.message}`);
     console.error('  · 先确认端口没被别的程序占用；换端口用 MY_AGENT_PANEL_PORT=<数字>');

@@ -40,11 +40,11 @@
 <div class="modal hidden" id="modal">
   <div class="modal-box form">
     <h3>新建委员</h3>
-    <p class="hint">中央委员是智囊团/参谋，写中央区域、没有研究规划模式；特派委员默认受限档位，切到用户/管理员权限需要明确确认。</p>
+    <p class="hint">委员一律称中央委员（不再分中央/特派）。新委员默认「受限制」档（全盘读＋读类 MCP）；可在委员页发送框「上下文」左侧按钮就地切换四档（受限制 / 可执行 / 用户 / 管理员）。</p>
     <label>名字</label><input id="mName" placeholder="例如 委员C">
     <label>一句话简介（可选，显示在卡片和侧栏）</label><input id="mTagline" placeholder="例如 审稿 · 查文献" maxlength="60">
-    <label>类型</label><select id="mKind"><option value="central">中央委员</option><option value="dispatched">特派委员</option></select>
-    <div id="mWorkspaceRow" style="display:none"><label>工作区</label><input id="mWorkspace" placeholder="C:\projects\A"></div>
+    <label>权限档位（之后可在发送框左侧按钮就地切换）</label><select id="mKind"><option value="restricted">受限制（默认）</option><option value="executable">可执行</option><option value="user">用户</option><option value="admin">管理员</option></select>
+    <div id="mWorkspaceRow"><label>登记工作区（可选，agent-toolkit 的任务执行资源）</label><input id="mWorkspace" placeholder="C:\projects\A"></div>
     <label>模型</label><select id="mModel"></select>
     <p class="hint" id="mModelNote" hidden></p>
     <div class="row"><button class="btn" id="mCancel">取消</button><button class="btn primary" id="mCreate">创建</button></div>

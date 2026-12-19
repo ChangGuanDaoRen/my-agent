@@ -3,7 +3,7 @@
 //   身份与长期口径：persona + 核心记忆
 //   规则与权限：agent-rules（global → host → 项目 AGENTS.md，每轮现读）+ 指令来源与优先级（Host 固定口径）
 //   能力索引：Skills 索引（name+description，全文按需 skill_load）→ 运行环境/执行上下文 → 执行引擎（仅需要时）→ brief → remember/memory 使用口径 → 用户偏好
-//   服务说明：MCP 服务自述（只作能力说明）→ 每轮记忆背景 → 任务交接 → Goal/Strategy/Plan 摘要 → 研究规划（特派专属）
+//   服务说明：MCP 服务自述（只作能力说明）→ 每轮记忆背景 → 任务交接 → Goal/Strategy/Plan 摘要 → 研究规划（会话模式）
 // 每轮现读规则、人格、技能索引与偏好；改文件下一轮生效，不需要重启。
 // 诊断：返回 meta.sections（id/title/source/chars/tokens 估算）与总字符/估算 token/指纹，供复盘用（不含正文）。
 import crypto from 'node:crypto';
@@ -147,10 +147,14 @@ function mountedNames(runtime, member) {
 
 function workshopServersOf(runtime, member) {
   const metadata = Array.isArray(runtime?.mcpServers) ? runtime.mcpServers : [];
-  const out = metadata.filter((item) => item && item.workspace && item.serverName).map((item) => ({ serverName: item.serverName, workspace: item.workspace }));
+  const out = metadata
+    .filter((item) => item && item.workspace && item.serverName && item.ok !== false && item.connected !== false)
+    .map((item) => ({ serverName: item.serverName, workspace: item.workspace, ...(item.workspaceDefault ? { workspaceDefault: true } : {}) }));
   if (out.length > 0) return out;
   const specs = Array.isArray(member?.mcpServers) ? member.mcpServers : [];
-  return specs.filter((item) => item && item.workspace && item.serverName).map((item) => ({ serverName: item.serverName, workspace: item.workspace }));
+  return specs
+    .filter((item) => item && item.workspace && item.serverName)
+    .map((item) => ({ serverName: item.workspaceEntry || item.serverName, workspace: item.workspace, ...(item.workspaceDefault ? { workspaceDefault: true } : {}) }));
 }
 
 function contextSectionId(text = '') {
@@ -276,7 +280,7 @@ export async function composeSystemPrompt({
     }
   }
 
-  const researchPlanActive = Boolean(planMode && member.kind === 'dispatched');
+  const researchPlanActive = Boolean(planMode);
   if (researchPlanActive) {
     add('research-plan', 'host/research-plan', RESEARCH_PLAN_SECTION);
     emit({ type: 'status', phase: 'research_plan', stage: researchStage === 'planning' ? 'planning' : 'research' });

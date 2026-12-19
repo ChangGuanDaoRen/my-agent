@@ -16,6 +16,7 @@ import {
   ContextError, readContextState, writeContextState, withContextLock, mutateContextState,
   messageIdAt, messageIndexFromId, recordVersion, snapshotOf, canonicalHistoryFile, assertSessionId,
   pinsForBranch, setPinsForBranch, blocksForBranch, normalizeBranchId, addBranch,
+  assertContextUsable, repairContextState,
 } from './store.mjs';
 import { evaluateCompressionQuality } from './quality.mjs';
 import { analyzeToolOutputs } from './tool-output.mjs';
@@ -69,6 +70,7 @@ function strictIndexOfId(messages, messageId) {
 export async function reconcileContextForLine({ memberDir, sessionId, lineId = 'main', messages = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
+    assertContextUsable(state, '对齐压缩块');
     const list = Array.isArray(messages) ? withMessageIds(messages) : loadCanonicalMessages(memberDir, sessionId);
     let changed = false;
     for (const block of state.blocks ?? []) {
@@ -390,6 +392,9 @@ function buildRangeStats(messages, state, start, end, branchId = 'main') {
 export function previewCompact({ memberDir, sessionId, llm = {}, options = {} } = {}) {
   const messages = Array.isArray(options.messages) ? withMessageIds(options.messages) : loadCanonicalMessages(memberDir, sessionId);
   const state = readContextState(memberDir, sessionId);
+  if (state.corrupt) {
+    return { ok: false, reason: 'context_corrupt', message: `Context State 文件损坏（${state.corrupt.message ?? state.corrupt.code}）：先修复再预览压缩` };
+  }
   const branchId = options.branchId ? normalizeBranchId(options.branchId) : (state.branchId ?? 'main');
   const budget = compactBudget(llm);
   let start = 0;
@@ -534,6 +539,9 @@ export async function compactNow({
   }
   const messages = Array.isArray(options.messages) ? withMessageIds(options.messages) : loadCanonicalMessages(memberDir, sessionId);
   const state = readContextState(memberDir, sessionId);
+  if (state.corrupt) {
+    return { ok: false, reason: 'context_corrupt', message: `Context State 文件损坏（${state.corrupt.message ?? state.corrupt.code}）：已拒绝压缩，原文件保留` };
+  }
   const branchId = options.branchId ? normalizeBranchId(options.branchId) : (state.branchId ?? 'main');
   const budget = compactBudget(llm);
   if (budget.smallModelSkip && !options.force) {
@@ -721,6 +729,7 @@ export async function compactRange({ memberDir, sessionId, range = {}, llm, emit
 export async function restoreBlock({ memberDir, sessionId, blockId, branchId = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
+    assertContextUsable(state, '恢复压缩块');
     const block = state.blocks.find((item) => item.blockId === blockId);
     if (!block) throw new ContextError('BLOCK_NOT_FOUND', `没有这个压缩块：${blockId}`);
     const effectiveBranch = branchId ? normalizeBranchId(branchId) : (block.branchId ?? 'main');
@@ -755,6 +764,7 @@ export async function restoreBlock({ memberDir, sessionId, blockId, branchId = n
 export async function undoLast({ memberDir, sessionId, branchId = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
+    assertContextUsable(state, '撤销');
     const effectiveBranch = branchId ? normalizeBranchId(branchId) : (state.branchId ?? 'main');
     const versions = Array.isArray(state.versions) ? state.versions : [];
     // 已经被 undo 过的动作不算「上一次」：连点两次撤销要逐步往回退，不能反复撤销同一个恢复。
@@ -807,6 +817,7 @@ export async function pinMessage({ memberDir, sessionId, messageId, branchId = n
     const index = indexOfMessageId(messages, messageId);
     if (index < 0 || index >= messages.length) throw new ContextError('MESSAGE_NOT_FOUND', `没有这条消息：${messageId}`);
     const state = readContextState(memberDir, sessionId);
+    assertContextUsable(state, '保护消息');
     const effectiveBranch = branchId ? normalizeBranchId(branchId) : (state.branchId ?? 'main');
     const pins = pinsForBranch(state, effectiveBranch);
     if (!pins.includes(messageId)) {
@@ -821,6 +832,7 @@ export async function pinMessage({ memberDir, sessionId, messageId, branchId = n
 export async function unpinMessage({ memberDir, sessionId, messageId, branchId = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
+    assertContextUsable(state, '取消保护');
     const effectiveBranch = branchId ? normalizeBranchId(branchId) : (state.branchId ?? 'main');
     const pins = pinsForBranch(state, effectiveBranch);
     if (pins.includes(messageId)) {
@@ -836,6 +848,7 @@ export async function unpinMessage({ memberDir, sessionId, messageId, branchId =
 export async function ensureContextBranch({ memberDir, sessionId, lineId = 'main', parentLineId = 'main', forkIndex = null } = {}) {
   return withContextLock(memberDir, sessionId, () => {
     const state = readContextState(memberDir, sessionId);
+    assertContextUsable(state, '同步分支');
     const target = normalizeBranchId(lineId);
     if (target !== 'main' && !state.branches[target]) {
       addBranch(state, { branchId: target, parentBranchId: parentLineId || 'main', forkIndex: Number.isInteger(forkIndex) ? forkIndex : 0 });
@@ -1027,16 +1040,23 @@ export async function prepareActiveContext({ memberDir, sessionId, llm = {}, emi
   if (Array.isArray(activeMessages)) {
     messages = withMessageIds(activeMessages);
     const preState = readContextState(memberDir, sessionId);
-    const preBranch = branchId ? normalizeBranchId(branchId) : (preState.branchId ?? 'main');
-    await reconcileContextForLine({ memberDir, sessionId, lineId: preBranch, messages });
+    if (!preState.corrupt) {
+      const preBranch = branchId ? normalizeBranchId(branchId) : (preState.branchId ?? 'main');
+      await reconcileContextForLine({ memberDir, sessionId, lineId: preBranch, messages });
+    }
   } else {
     messages = loadCanonicalMessages(memberDir, sessionId);
   }
   let state = readContextState(memberDir, sessionId);
-  if (state.corrupt) emit?.({ type: 'status', phase: 'context_corrupt', corrupt: state.corrupt });
   const effectiveBranch = branchId ? normalizeBranchId(branchId) : (state.branchId ?? 'main');
   let projection = projectMessages(messages, state, effectiveBranch);
   const info = { compacted: false, blockId: null, reason: '', activeTokens: estimateMessagesTokens(projection), branchId: effectiveBranch };
+  if (state.corrupt) {
+    // 损坏状态不参与压缩、也不修成空状态：告警后按「没有压缩块」的全文投影继续本轮，原文件不动。
+    emit?.({ type: 'status', phase: 'context_corrupt', corrupt: state.corrupt });
+    info.reason = 'context_corrupt';
+    return { messages: projection, state, info };
+  }
   if (messages.length < 8) { info.reason = 'too_few_messages'; return { messages: projection, state, info }; }
   const budget = compactBudget(llm);
   if (budget.smallModelSkip && !force) {

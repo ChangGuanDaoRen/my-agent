@@ -245,7 +245,7 @@ async function walkFiles(root, { onFile, maxFiles = Infinity, maxDepth = 20 } = 
 }
 
 export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId, allowAnyWrite = false }) {
-  // 写边界：中央委员与受限特派委员只能写中央区域（writeRoots）；用户/管理员特派委员可写全盘（仍排除秘密目录）。
+  // 写边界：四档权限；受限制/可执行档没有内置写（writeRoots 为空 → 一律拒绝）；用户/管理员档可写全盘（仍排除秘密目录）。
   // 读取：所有委员全盘可读（受 Windows ACL 限制），秘密目录在入口直接拒绝。
   const roots = (Array.isArray(writeRoots) ? writeRoots : []).filter(Boolean);
   if (roots.length === 0 && writeRoot) roots.push(writeRoot);
@@ -292,12 +292,12 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
     },
     {
       name: 'write',
-      description: '写一个文本文件（覆盖，原子写）。何时用：新建文件或整篇重写；只改一处用 edit。失败时：WRITE_OUTSIDE 说明路径不在可写目录里（中央/受限只写中央区域；user/admin 特派可写除秘密目录外路径）。',
+      description: '写一个文本文件（覆盖，原子写）。何时用：新建文件或整篇重写；只改一处用 edit。失败时：WRITE_OUTSIDE 说明当前权限档位没有内置写（只有用户/管理员档能写）或路径不在可写范围。',
       parameters: {
         type: 'object',
         required: ['file_path', 'content'],
         properties: {
-          file_path: { type: 'string', description: '绝对路径（中央/受限必须在授权目录内；user/admin 特派可写除秘密目录外路径）' },
+          file_path: { type: 'string', description: '绝对路径（只有用户/管理员档可写；受限制/可执行档没有内置写）' },
           content: { type: 'string', description: '完整内容' },
         },
       },
@@ -325,12 +325,12 @@ export function createFileTools({ writeRoot, writeRoots, memberDir, getSessionId
     },
     {
       name: 'edit',
-      description: '按锚点改文件：把oldText换成newText，返回diff。何时用：已有文件局部修改；整篇重写用write。锚点与文件换行不一致（CRLF/LF）会自动匹配，并按文件原换行写回。失败时：EDIT_NOT_UNIQUE 加长锚点或传all；EDIT_NOT_FOUND 先read确认原文；EDIT_OUTSIDE 路径不在可写目录（中央/受限只写中央区域；user/admin 特派可写除秘密目录外路径）。',
+      description: '按锚点改文件：把oldText换成newText，返回diff。何时用：已有文件局部修改；整篇重写用write。锚点与文件换行不一致（CRLF/LF）会自动匹配，并按文件原换行写回。失败时：EDIT_NOT_UNIQUE 加长锚点或传all；EDIT_NOT_FOUND 先read确认原文；EDIT_OUTSIDE 当前权限档位没有内置写（只有用户/管理员档能写）或路径不在可写范围。',
       parameters: {
         type: 'object',
         required: ['file_path', 'oldText', 'newText'],
         properties: {
-          file_path: { type: 'string', description: '绝对路径（中央/受限必须在授权目录内；user/admin 特派可写除秘密目录外路径）' },
+          file_path: { type: 'string', description: '绝对路径（只有用户/管理员档可写；受限制/可执行档没有内置写）' },
           oldText: { type: 'string', description: '要被替换的原文，必须与文件里的内容逐字一致' },
           newText: { type: 'string', description: '替换成什么；空字符串表示删掉' },
           all: { type: 'boolean', description: 'true 时替换全部出现；默认要求唯一' },

@@ -18,7 +18,7 @@
 import path from 'node:path';
 import { streamChat } from '../kernel/llm.mjs';
 import { loadModel, readJson, ROOT } from '../kernel/model.mjs';
-import { loadMember, saveMember, suggestTitle } from './store.mjs';
+import { loadMember, saveMember, suggestTitle, isPlaceholderSessionTitle } from './store.mjs';
 
 export const TITLE_SOURCES = ['default', 'rule', 'auto', 'manual', 'legacy'];
 export const TITLE_STATUSES = ['none', 'pending', 'generated', 'failed', 'skipped', 'locked'];
@@ -37,7 +37,8 @@ const GREETINGS = new Set([
 
 /** 读出会话标题元数据（兼容没有新字段的旧记录）。 */
 export function sessionTitleMeta(session = {}) {
-  const title = String(session?.title ?? '').trim() || DEFAULT_TITLE;
+  // 读侧防御：空串/纯空白/旧版字面量「空」都按默认占位（不把污染标题当有效标题）。
+  const title = isPlaceholderSessionTitle(session) ? DEFAULT_TITLE : (String(session?.title ?? '').trim() || DEFAULT_TITLE);
   const isDefault = title === DEFAULT_TITLE;
   let source = session.titleSource;
   if (!TITLE_SOURCES.includes(source)) source = isDefault ? 'default' : 'legacy';
@@ -142,7 +143,9 @@ export function resolveTitleLlm(member, config = {}) {
     temperature: 0,
     timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     // 只有 DeepSeek 类 provider 才有 thinkingType：强制 disabled，避免思考模型把预算烧在推理上。
-    thinkingType: llm.thinkingType === 'enabled' ? 'disabled' : llm.thinkingType,
+    // 未设思考档位时 loadModel 的 thinkingType 是 undefined；这里按 thinkingMode 识别 DeepSeek 类
+    // 并显式发送 thinking:{type:'disabled'}，否则模型默认思考会把 maxTokens=64 全用在推理上、正文为空（TITLE_EMPTY）。
+    thinkingType: llm.thinkingType === 'enabled' || llm.thinkingMode === 'deepseek' ? 'disabled' : llm.thinkingType,
   };
 }
 
@@ -210,9 +213,16 @@ export async function generateTitleWithModel({ llm, userText, answer = '', attac
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onAbort);
   }
-  const title = normalizeGeneratedTitle(text, { maxChars });
-  if (title === '') return { ok: false, title: '', usage, error: 'TITLE_EMPTY' };
-  return { ok: true, title, usage, error: '' };
+  const checked = validateTitleText(normalizeGeneratedTitle(text, { maxChars }));
+  if (!checked.ok) return { ok: false, title: '', usage, error: checked.error };
+  return { ok: true, title: checked.title, usage, error: '' };
+}
+
+/** 标题出口校验：空字符串/纯空白一律按失败处理，不能当成成功写回会话标题。 */
+export function validateTitleText(value) {
+  const title = String(value ?? '').trim();
+  if (title === '') return { ok: false, title: '', error: 'TITLE_EMPTY' };
+  return { ok: true, title, error: '' };
 }
 
 function findSession(member, sessionId) {
@@ -389,18 +399,24 @@ export function scheduleAutoTitle(args = {}) {
 export async function regenerateTitle({
   member, sessionId, userText = '', answer = '', attachments = [],
   config = null, llm = null, signal, load = loadMember, save = saveMember, now = () => new Date(),
+  generate = generateTitleWithModel,
 } = {}) {
   if (!member?.id || !sessionId) return { ok: false, reason: 'bad_input' };
   const cfg = config ?? resolveTitleConfig();
   if (!cfg.enabled) return { ok: false, reason: 'disabled' };
   const startedAt = Date.now();
   const titleLlm = llm ?? resolveTitleLlm(member, cfg);
-  const result = await generateTitleWithModel({
+  const result = await generate({
     llm: titleLlm, userText, answer, attachments, maxChars: cfg.maxChars, timeoutMs: cfg.timeoutMs, signal,
   });
-  if (!result.ok) return { ok: false, reason: 'failed', error: result.error };
+  // 即使底层返回 ok:true，也要在写回前再核对标题非空/非纯空白；失败时不 patchSessionTitle，原标题原样保留。
+  const checked = validateTitleText(result?.title);
+  if (!result?.ok || !checked.ok) {
+    return { ok: false, reason: 'failed', error: result?.error || checked.error || 'failed' };
+  }
   const applied = patchSessionTitle(member.id, sessionId, (target) => {
-    target.title = result.title;
+    if (!validateTitleText(result.title).ok) return false;
+    target.title = checked.title;
     target.titleSource = 'auto';
     target.titleStatus = 'generated';
     target.titleLocked = false;
@@ -412,7 +428,7 @@ export async function regenerateTitle({
     return true;
   }, { load, save });
   if (!applied.ok) return { ok: false, reason: applied.reason ?? 'not_applied' };
-  return { ok: true, title: result.title, session: applied.session };
+  return { ok: true, title: checked.title, session: applied.session };
 }
 
 export const _test = { inflight };

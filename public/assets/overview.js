@@ -9,6 +9,14 @@ let timer = null;
 
 const $ = (id) => document.getElementById(id);
 
+// 读侧标题兜底：空/空白/旧版自动生成的字面量「空」显示默认占位，不把污染标题摆到面板上。
+function displaySessionTitle(session) {
+  const raw = String(session?.title ?? '').trim();
+  if (raw === '') return '新会话';
+  if (raw === '空' && session?.titleSource !== 'manual' && session?.titleLocked !== true) return '新会话';
+  return raw;
+}
+
 async function load() {
   // 一个请求拿全（原来是 state/info/sessions 三个，手机上三次隧道往返）
   try {
@@ -71,7 +79,7 @@ function renderFeed() {
     who.textContent = session.memberName;
     const what = document.createElement('div');
     what.className = 'what';
-    what.textContent = session.title || '新会话';
+    what.textContent = displaySessionTitle(session);
     const stampNode = document.createElement('div');
     stampNode.className = 'when';
     if (session.running) stampNode.textContent = '运行中';
@@ -122,12 +130,12 @@ function memberCard(member) {
   card.className = 'member-card';
   card.href = `/member/${member.id}`;
   card.innerHTML = `
-    <div class="top"><span class="status ${member.status}"><span class="d"></span>${member.status === 'running' ? '运行中' : '空闲'}</span><span class="badge ${member.kind}">${member.kind === 'central' ? '中央' : '特派'}</span></div>
+    <div class="top"><span class="status ${member.status}"><span class="d"></span>${member.status === 'running' ? '运行中' : '空闲'}</span><span class="badge">${h(({ restricted: '受限制', executable: '可执行', user: '用户', admin: '管理员' })[member.permissionLevel] ?? '受限制')}</span></div>
     <div class="name">${h(member.name)}</div>
     <div class="meta">${h(state.models.providers[member.model.provider]?.displayName ?? member.model.provider)}/${h(member.model.model)}</div>
     <div class="meta tagline">${member.tagline ? h(member.tagline) : ''}</div>
     <div class="card-rows">
-      <div class="row"><span>会话 <b>${member.sessionCount}</b>${member.unreadCount ? ` · ${member.unreadCount}未读` : ''}</span><span>${h(member.kind === 'central' ? '中央 · 写 C:/central' : `特派 · ${({ restricted: '受限', user: '用户权限', admin: '管理员' })[member.permissionLevel] ?? '受限'}`)}</span></div>
+      <div class="row"><span>会话 <b>${member.sessionCount}</b>${member.unreadCount ? ` · ${member.unreadCount}未读` : ''}</span><span>${h(`权限 · ${({ restricted: '受限制', executable: '可执行', user: '用户', admin: '管理员' })[member.permissionLevel] ?? '受限制'}`)}</span></div>
       <div class="row"><span>最近</span><span>${member.lastActiveAt ? when(member.lastActiveAt) : '—'}</span></div>
     </div>
 `;
@@ -156,7 +164,7 @@ function renderRuntime() {
     </div>
     <div class="note-box">
       <div>${today.lastError ? `最近错误：${h(today.lastError.text)}` : '今天没有错误'}</div>
-      <div style="margin-top:4px">${running.length ? running.map((item) => `${h(item.memberName)} / ${h(item.title)}`).join(' · ') : '当前没有运行中的会话'}</div>
+      <div style="margin-top:4px">${running.length ? running.map((item) => `${h(item.memberName)} / ${h(displaySessionTitle(item))}`).join(' · ') : '当前没有运行中的会话'}</div>
       <details style="margin-top:6px"><summary>开发者</summary><div style="margin-top:4px">PID ${info?.pid ?? '—'} · Node ${info?.node ?? '—'} · 运行 ${info ? fmtUptime(info.uptimeSec) : '—'}</div></details>
     </div>`;
 }
@@ -197,7 +205,7 @@ function renderSearch(hits, query) {
     row.className = 'search-hit';
     const title = document.createElement('div');
     title.className = 't';
-    title.textContent = `${hit.memberName} / ${hit.title}`;
+    title.textContent = `${hit.memberName} / ${displaySessionTitle(hit)}`;
     const snippet = document.createElement('div');
     snippet.className = 's';
     // 变量别叫 when：和 api.js 的 when() 同名，后面一改就容易改错一处。
@@ -266,9 +274,8 @@ function renderSetupWarning() {
 function openCreate() {
   $('mName').value = '';
   $('mTagline').value = '';
-  $('mKind').value = 'central';
+  $('mKind').value = 'restricted';
   $('mWorkspace').value = '';
-  $('mWorkspaceRow').style.display = 'none';
   fillModelOptions('');
   $('modal').classList.remove('hidden');
   const noProviders = Object.keys(state?.models?.providers ?? {}).length === 0;
@@ -309,7 +316,6 @@ function fillModelOptions(preferred) {
   if (!select.value && select.options.length > 0) select.selectedIndex = 0;
 }
 
-$('mKind').onchange = () => { $('mWorkspaceRow').style.display = $('mKind').value === 'dispatched' ? 'block' : 'none'; };
 $('mCancel').onclick = () => {
   const typed = `${$('mName').value}${$('mTagline').value}${$('mWorkspace').value}`.trim() !== '';
   if (typed && !confirm('新建委员的表单还没提交，关掉就没了。确定关闭？')) return;
@@ -323,7 +329,7 @@ $('mCreate').onclick = async () => {
   if (creating) return;
   const name = $('mName').value.trim();
   if (!name) return toast('名字不能为空');
-  const kind = $('mKind').value;
+  const permissionLevel = $('mKind').value;
   const workspace = $('mWorkspace').value.trim();
   // Agent 身份不再强制绑定固定工作区：这里可以留空，任务级工作区由会话执行上下文设置。
   const [provider, model] = String($('mModel').value ?? '').split('\u0000');
@@ -337,7 +343,7 @@ $('mCreate').onclick = async () => {
       body: JSON.stringify({
         name,
         tagline: $('mTagline').value.trim(),
-        kind,
+        permissionLevel,
         workspace,
         model: provider && model ? { provider, model } : null,
       }),

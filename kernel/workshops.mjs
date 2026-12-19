@@ -22,6 +22,24 @@ export function slugForServer(dir) {
   return base || 'ws';
 }
 
+/** 工作区目录的稳定比较键：解析成绝对路径、统一斜杠；Windows 目录大小写不敏感。 */
+export function workspaceKey(dir) {
+  const raw = String(dir ?? '').trim();
+  if (!raw) return '';
+  let resolved = raw;
+  try { resolved = path.resolve(raw); } catch { /* 保留原文 */ }
+  const normalized = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** 在一组已配置工作区里按目录精确匹配（不做前缀/子目录放宽，也不是路径沙箱）。 */
+export function findWorkspace(list, input) {
+  const key = workspaceKey(input);
+  if (!key) return '';
+  const items = Array.isArray(list) ? list : [];
+  return items.find((item) => workspaceKey(item) === key) ?? '';
+}
+
 /** 目录的归一化写法：Windows 上大小写与斜杠方向不同，不该被当成两个目录。 */
 function normalizeDir(dir) {
   return String(dir ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();

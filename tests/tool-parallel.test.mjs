@@ -119,7 +119,7 @@ test('一条读一条写：整批串行，写必须等读结束', async () => {
       })),
       stats: { mcpMs: 0 }, close() {},
     };
-    await runTurn({ member: { id: 'm', name: 't' }, memberDir, sessionId: 's-ser', text: '读写', emit: () => {}, llm: llmFor(server.baseUrl), runtime });
+    await runTurn({ member: { id: 'm', name: 't', profile: { permissionLevel: 'user' } }, memberDir, sessionId: 's-ser', text: '读写', emit: () => {}, llm: llmFor(server.baseUrl), runtime });
     assert.deepEqual(order, ['start-read', 'end-read', 'start-write', 'end-write'], '有写操作就整批串行');
   } finally {
     await server.close();

@@ -39,10 +39,13 @@ test('损坏的 Context State 文件：readContextState 带 corrupt 标记，ins
   await prepareActiveContext({ memberDir, sessionId, llm: { contextWindow: 20000, maxTokens: 1000 }, emit: (e) => events.push(e) });
   assert.ok(events.some((e) => e.type === 'status' && e.phase === 'context_corrupt'), '要有 context_corrupt 状态事件');
 
-  // 正常写入后 corrupt 标记被清掉
-  const next = writeContextState(memberDir, sessionId, { ...blankContextState(sessionId), ...state });
-  assert.equal(next.corrupt, undefined);
-  assert.equal(readContextState(memberDir, sessionId).corrupt, undefined);
+  // 普通写入必须被拒绝，原文件一个字节都不动（不能把损坏状态静默 normalize 成空状态写回去）
+  let rejected = null;
+  try { writeContextState(memberDir, sessionId, { ...blankContextState(sessionId) }); } catch (error) { rejected = error; }
+  assert.ok(rejected, '损坏状态下普通写入要被拒绝');
+  assert.equal(rejected.code, 'CONTEXT_CORRUPT');
+  assert.equal(await fs.readFile(file, 'utf8'), '{ broken json');
+  assert.ok(readContextState(memberDir, sessionId).corrupt, '拒绝写入后 corrupt 标记仍在');
 });
 
 test('文件不存在时不算损坏（正常空状态，无 corrupt 标记）', async () => {

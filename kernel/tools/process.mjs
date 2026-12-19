@@ -1,4 +1,4 @@
-// 直接进程执行工具（只对特派委员 user/admin 档位开放）。
+// 直接进程执行工具（只有用户/管理员档开放；受限制/可执行档没有）。
 // 使用结构化参数调用 child_process.spawn；不把未转义字符串交给 shell。
 import fs from 'node:fs';
 import path from 'node:path';

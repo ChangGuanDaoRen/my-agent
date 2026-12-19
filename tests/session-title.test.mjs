@@ -32,6 +32,15 @@ function sse(res, text, usage = { prompt_tokens: 8, completion_tokens: 4, total_
   res.end();
 }
 
+// 模拟思考型模型在未关闭思考时把 maxTokens 全烧在 reasoning_content：正文为空 → 标题 TITLE_EMPTY。
+function sseReasoningOnly(res) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '先推理一下……' } }] })}\n\n`);
+  res.write(`data: ${JSON.stringify({ choices: [{ delta: {} }], usage: { prompt_tokens: 100, completion_tokens: 64, total_tokens: 164 } })}\n\n`);
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
 function isTitleRequest(body) {
   try {
     const parsed = JSON.parse(body);
@@ -54,10 +63,17 @@ before(async () => {
     req.on('end', () => {
       if (isTitleRequest(body)) {
         titleRequests += 1;
+        let parsed = null;
+        try { parsed = JSON.parse(body); } catch { parsed = null; }
+        const thinkingDisabled = parsed?.thinking?.type === 'disabled';
         setTimeout(() => {
           if (titleMode === 'fail') {
             res.writeHead(500, { 'content-type': 'application/json' });
             res.end('{"error":"boom"}');
+            return;
+          }
+          if (titleMode === 'reasoning-only' && !thinkingDisabled) {
+            sseReasoningOnly(res);
             return;
           }
           sse(res, titleReply);
@@ -72,7 +88,11 @@ before(async () => {
   modelBase = `http://127.0.0.1:${modelServer.address().port}/v1`;
   await fsp.writeFile(path.join(home, 'models.json'), JSON.stringify({
     default: { provider: 'tp', model: 'tm' },
-    providers: { tp: { baseURL: modelBase, apiKey: 'test-key', models: [{ id: 'tm', contextWindow: 32000, maxTokens: 1000 }] } },
+    providers: {
+      tp: { baseURL: modelBase, apiKey: 'test-key', models: [{ id: 'tm', contextWindow: 32000, maxTokens: 1000 }] },
+      // DeepSeek 类（baseURL/模型 id 命中 deepseek）：未设思考档位时默认会思考，标题请求必须显式关闭。
+      'ds-p': { baseURL: modelBase, apiKey: 'test-key', models: [{ id: 'deepseek-test-x', contextWindow: 32000, maxTokens: 1000, reasoning: true }] },
+    },
   }), 'utf8');
   store = await import('../server/store.mjs');
   titles = await import('../server/session-title.mjs');
@@ -297,6 +317,85 @@ test('maybeAutoTitle：问候不生成；手动锁定不覆盖；会话删除后
   } finally {
     titleDelayMs = 0;
   }
+});
+
+test('resolveTitleLlm：DeepSeek 类未设思考档位也强制关闭思考，标题不因推理耗尽而 TITLE_EMPTY', async () => {
+  const member = { id: 'm-ds', model: { provider: 'ds-p', model: 'deepseek-test-x' } };
+  const cfg = titles.resolveTitleConfig({ catalog: { title: {} }, env: {} });
+  const llm = titles.resolveTitleLlm(member, cfg);
+  assert.equal(llm.thinkingType, 'disabled', 'DeepSeek 类标题请求必须显式 thinking.type=disabled');
+  titleMode = 'reasoning-only';
+  titleReply = '收到指令确认';
+  titleDelayMs = 0;
+  try {
+    // 不关闭思考时（模拟修复前 llm.thinkingType=undefined）正文为空。
+    const bad = await titles.generateTitleWithModel({ llm: { ...llm, thinkingType: undefined }, userText: '只回复两个字：收到', answer: '收到', maxChars: 24, timeoutMs: 5000 });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.error, 'TITLE_EMPTY');
+    // 修复后的 llm 会发送 thinking:{type:'disabled'}，标题正常返回。
+    const good = await titles.generateTitleWithModel({ llm, userText: '只回复两个字：收到', answer: '收到', maxChars: 24, timeoutMs: 5000 });
+    assert.equal(good.ok, true, JSON.stringify(good));
+    assert.equal(good.title, '收到指令确认');
+  } finally {
+    titleMode = 'ok';
+  }
+});
+
+test('P0-3 标题出口校验：空字符串/纯空白判失败，正常标题通过', () => {
+  for (const raw of ['', '   ', '\n\t  ']) {
+    const out = titles.validateTitleText(raw);
+    assert.equal(out.ok, false, `空/空白应失败：${JSON.stringify(raw)}`);
+    assert.equal(out.error, 'TITLE_EMPTY');
+  }
+  const good = titles.validateTitleText('  正常标题  ');
+  assert.equal(good.ok, true);
+  assert.equal(good.title, '正常标题');
+});
+
+test('P0-3 regenerateTitle：底层误报 ok:true 但标题为空/空白时仍判失败，且不改原标题', async () => {
+  const { member, session } = makeSession('原标题不能被改');
+  const args = {
+    member, sessionId: session.id, userText: '请分析上下文', answer: '回答',
+    config: { enabled: true, provider: '', model: '', maxChars: 24, maxOutputTokens: 64, timeoutMs: 1000 },
+    llm: { baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'test-key', model: 'tm', maxTokens: 64 },
+  };
+  for (const title of ['', '   ', '\n\t']) {
+    const failed = await titles.regenerateTitle({ ...args, generate: async () => ({ ok: true, title, usage: {} }) });
+    assert.equal(failed.ok, false, `空标题不得当成功：${JSON.stringify(title)}`);
+    assert.equal(failed.reason, 'failed');
+    assert.equal(failed.error, 'TITLE_EMPTY');
+    const saved = store.loadMember(member.id).sessions.find((item) => item.id === session.id);
+    assert.equal(saved.title, '原标题不能被改', '失败不得覆盖原标题');
+    assert.equal(saved.titleSource, 'manual');
+  }
+  const normal = await titles.regenerateTitle({ ...args, generate: async () => ({ ok: true, title: '  正常标题  ', usage: {} }) });
+  assert.equal(normal.ok, true);
+  assert.equal(normal.title, '正常标题');
+  assert.equal(store.loadMember(member.id).sessions.find((item) => item.id === session.id).title, '正常标题');
+});
+
+test('P0-3 API 重新生成标题：空/纯空白返回失败且保留原标题，正常标题才写回', async () => {
+  const { member, session } = makeSession('原标题 API');
+  store.appendTranscript(member.id, session.id, { role: 'user', text: '请分析上下文压缩的恢复流程' });
+  store.appendTranscript(member.id, session.id, { role: 'assistant', text: '恢复流程是 restoreBlock。' });
+  titleMode = 'ok';
+  for (const reply of ['', '   ', '\n\t  ']) {
+    titleReply = reply;
+    const res = await request('POST', `/api/members/${member.id}/sessions/${session.id}/title/regenerate`, {});
+    assert.equal(res.status, 400, `空/空白标题应返回失败：${JSON.stringify(reply)} ${JSON.stringify(res.data)}`);
+    assert.equal(res.data.code, 'TITLE_GENERATE_FAILED');
+    assert.match(res.data.error, /标题生成失败：TITLE_EMPTY/);
+    const saved = store.loadMember(member.id).sessions.find((item) => item.id === session.id);
+    assert.equal(saved.title, '原标题 API', '失败不能把会话标题改成空');
+    assert.equal(saved.titleSource, 'manual');
+  }
+  titleReply = '正常新标题';
+  const okRes = await request('POST', `/api/members/${member.id}/sessions/${session.id}/title/regenerate`, {});
+  assert.equal(okRes.status, 200, JSON.stringify(okRes.data));
+  assert.equal(okRes.data.ok, true);
+  assert.equal(okRes.data.title, '正常新标题');
+  assert.equal(okRes.data.session.title, '正常新标题');
+  assert.equal(store.loadMember(member.id).sessions.find((item) => item.id === session.id).title, '正常新标题');
 });
 
 test('API：PATCH 标题后锁定；重新生成标题解除锁定；无内容时明确报错', async () => {

@@ -35,29 +35,33 @@ const { startElevatedWorker, callElevatedTurn, shutdownElevated, elevationStatus
 const { runTurn } = await import('../kernel/agent.mjs');
 const { normalizeMember } = await import('../server/store.mjs');
 
-test('三档权限是持久配置：默认受限；切换需要确认；中央委员没有三档权限', async () => {
+test('四档权限是持久配置：默认受限；切换需要确认；旧 kind 不再特殊', async () => {
   const root = await scratch('perm-switch-');
   const memberDir = path.join(root, 'm-1');
   fs.mkdirSync(memberDir, { recursive: true });
-  const member = normalizeMember({ id: 'm-1', kind: 'dispatched', profile: {} });
+  const member = normalizeMember({ id: 'm-1', profile: {} });
   assert.equal(member.profile.permissionLevel, 'restricted');
   assert.equal(permissionLevelOf(member), 'restricted');
-  assert.equal(permissionPolicyOf(member).toolkitRequiredForWorkspace, true);
+  assert.equal(permissionPolicyOf(member).toolkitRequiredForWorkspace, false);
+  assert.equal(permissionPolicyOf(member).toolkit, false);
+  assert.equal(permissionPolicyOf(member).allowAnyWrite, false);
   await assert.rejects(() => switchMemberPermission({ member, memberDir, root, permissionLevel: 'user', confirm: false }), /PERMISSION_CHANGE_CONFIRM_REQUIRED/);
   const changed = await switchMemberPermission({ member, memberDir, root, permissionLevel: 'user', confirm: true });
   assert.equal(changed.changed, true);
   assert.equal(permissionLevelOf(member), 'user');
   assert.equal(permissionPolicyOf(member).allowAnyWrite, true);
   assert.equal(permissionPolicyOf(member).directExec, true);
-  // 中央委员发送研究规划请求被内核直接拒绝
+  // 旧 kind='central' 不再特殊：按权限档位（默认受限制）处理，也能切档，研究规划是会话模式
   const central = normalizeMember({ id: 'm-c', kind: 'central' });
-  assert.equal(permissionPolicyOf(central).researchPlanning, false);
-  assert.throws(() => permissionPolicyOf({ kind: 'central' }).permissionLevel === 'central' ? (() => { throw new Error('ok'); })() : null);
-  await assert.rejects(
-    () => runTurn({ member: central, memberDir: path.join(root, 'm-c'), sessionId: 's-c', text: 'hi', emit() {}, llm: {}, runtime: { tools: [], close() {} }, mode: 'plan' }),
-    /RESEARCH_PLAN_DISPATCHED_ONLY/,
-  );
-  await assert.rejects(() => switchMemberPermission({ member: central, memberDir, root, permissionLevel: 'admin', confirm: true }), /PERMISSION_DISPATCHED_ONLY/);
+  assert.equal(permissionLevelOf(central), 'restricted');
+  assert.equal(permissionPolicyOf(central).researchPlanning, true);
+  const centralDir = path.join(root, 'm-c');
+  fs.mkdirSync(centralDir, { recursive: true });
+  const switched = await switchMemberPermission({ member: central, memberDir: centralDir, root, permissionLevel: 'executable', confirm: true });
+  assert.equal(switched.permissionLevel, 'executable');
+  assert.equal(permissionLevelOf(central), 'executable');
+  assert.equal(permissionPolicyOf(central).toolkit, true);
+  assert.equal(permissionPolicyOf(central).directExec, false);
 
   // 管理员提升启动失败（这里用不存在的 worker 脚本模拟 UAC 取消/启动失败）：原档位保持不变
   const prevDirect = process.env.MY_AGENT_ELEVATION_TEST_DIRECT;
@@ -114,25 +118,37 @@ test('Memory 身份由 Host 注入：成员标识 + Host/Member 私有关系，�
   assert.ok(profile.collectEvents === true);
 });
 
-test('MCP 路由：受限与中央默认拒绝可修改/控制外部系统的工具，agent-toolkit 是受限执行入口', () => {
-  const restricted = { kind: 'dispatched', profile: { permissionLevel: 'restricted' } };
-  const user = { kind: 'dispatched', profile: { permissionLevel: 'user' } };
+test('MCP 路由：受限制只放读类，可执行另加注册工作区的 agent-toolkit，用户与管理员全放', () => {
+  const restricted = { profile: { permissionLevel: 'restricted' } };
+  const executable = { profile: { permissionLevel: 'executable' } };
+  const user = { profile: { permissionLevel: 'user' } };
+  const admin = { profile: { permissionLevel: 'admin' } };
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__doctor' }, restricted), true);
-  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, restricted), true, '2026-12-18：任务需要时可自主启动浏览器');
-  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, { kind: 'central' }), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__tabs' }, restricted), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, restricted), false, '受限制只放读类 MCP，不放启动浏览器');
+  assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, user), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__eval' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_search_code' }, restricted), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_create_issue' }, restricted), false);
-  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, restricted), true);
-  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, { kind: 'central' }), false);
-  // 多工作区时服务名被复制成 agent-toolkit-<目录slug>：策略必须照样认它（否则受限档位用不了 Toolkit）
-  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-my-agent__run_inline' }, restricted), true);
-  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-agent-toolkit__capability_invoke' }, restricted), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, restricted), false);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, executable), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, user), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, admin), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, { kind: 'central' }), false, '旧 kind 不再特殊（默认受限制）');
+  // 多工作区时服务名被复制成 agent-toolkit-<目录slug>：策略必须照样认它
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-my-agent__run_inline' }, executable), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-agent-toolkit__capability_invoke' }, executable), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-my-agent__run_inline' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit-my-agent__run_inline' }, { kind: 'central' }), false);
   assert.equal(isPlanAllowed({ name: 'mcp__agent-toolkit-my-agent__workflow_result' }, { stage: 'planning' }), true);
   assert.equal(isPlanAllowed({ name: 'mcp__agent-toolkit-my-agent__run_inline' }, { stage: 'planning' }), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__memory__memory_search' }, restricted), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__unknown__mutate' }, restricted), false);
+  // 内置写工具按档位：受限制/可执行不可用，用户/管理员可用
+  assert.equal(isToolAllowedForMember({ name: 'write' }, restricted), false);
+  assert.equal(isToolAllowedForMember({ name: 'edit' }, executable), false);
+  assert.equal(isToolAllowedForMember({ name: 'write' }, user), true);
+  assert.equal(isToolAllowedForMember({ name: 'edit' }, admin), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__eval' }, user), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__unknown__mutate' }, user), true);
 });

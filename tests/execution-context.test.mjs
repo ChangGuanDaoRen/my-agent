@@ -58,10 +58,10 @@ test('Member 不再要求固定 Workspace：dispatched 无工作区也能创建�
   assert.deepEqual(member.workspaces, []);
   assert.deepEqual(member.authority?.workspaces ?? [], []);
   assert.deepEqual(legacyWorkspaceFields(member), []);
-  assert.equal(member.writeRoot, 'C:/central');
-  assert.deepEqual(member.writeRoots, ['C:/central']);
+  assert.equal(member.writeRoot, '');
+  assert.deepEqual(member.writeRoots, []);
   assert.equal(member.profile.permissionLevel, 'restricted');
-  assert.equal(member.kind, 'dispatched');
+  assert.equal(member.kind, undefined, '不再有委员类型字段');
   const catalog = { 'agent-toolkit': { transport: 'stdio', command: 'node', args: ['mcp.mjs'], workspaceArg: true } };
   const servers = buildMcpServers({ member: { ...member, mcp: ['agent-toolkit'] }, memberDir: '', catalog, root: home });
   assert.equal(servers.length, 1);
@@ -80,8 +80,8 @@ test('旧 Member 字段保留兼容：旧记录 normalize 后仍可按旧工作�
   assert.deepEqual(legacy.workspaces, [alpha]);
   assert.equal(legacy.workshop, alpha);
   assert.deepEqual(legacy.workspace, alpha);
-  assert.deepEqual(legacy.writeRoots, ['C:/central'], '默认受限档位只直接写中央区域，工作区通过 Toolkit');
-  assert.equal(legacy.writeRoot, 'C:/central');
+  assert.deepEqual(legacy.writeRoots, [], '默认受限制档没有内置写（只读＋读类 MCP）');
+  assert.equal(legacy.writeRoot, '');
   assert.equal(legacy.profile.permissionLevel, 'restricted');
   assert.ok(legacyWorkspaceFields(legacy).includes('workshop'));
   assert.ok(authorizedWorkspaces(legacy).includes(alpha));
@@ -95,7 +95,7 @@ test('同一 Agent 的两个会话可映射到不同任务 Workspace，并携带
   const input = path.join(base, 'task-input.txt');
   fs.mkdirSync(alpha); fs.mkdirSync(beta); fs.writeFileSync(input, '输入', 'utf8');
   const member = {
-    id: 'm-1', kind: 'dispatched', workspaceMode: 'unbound', workspaces: [], mcp: ['agent-toolkit'], writeRoots: ['C:/central'],
+    id: 'm-1', kind: 'dispatched', workspaceMode: 'unbound', workspaces: [], mcp: ['agent-toolkit'], writeRoots: [],
     sessions: [{ id: 's-alpha' }, { id: 's-beta' }],
   };
   setSessionExecutionContext(member, 's-alpha', { task: 'A 任务', workspaces: [alpha, beta], cwd: alpha, resources: [input], env: { TASK_ID: 'alpha' } }, { baseDir: base });
@@ -114,7 +114,7 @@ test('同一 Agent 的两个会话可映射到不同任务 Workspace，并携带
   assert.equal(executionCwd({ member: { cwd: base }, executionContext: null }), base);
   assert.equal(executionCwd({ member, executionContext: ctxA }), alpha);
   assert.deepEqual(member.authority?.workspaces ?? [], []);
-  assert.deepEqual(member.writeRoots, ['C:/central']);
+  assert.deepEqual(member.writeRoots, []);
 });
 
 test('Prompt Composer：任务执行上下文进提示词（不泄露 env 值），任务工作区项目规则被加载，写权限按委员类型提示', async () => {
@@ -142,9 +142,9 @@ test('Prompt Composer：任务执行上下文进提示词（不泄露 env 值）
   assert.match(text, /任务环境变量名（不显示值）：TASK_SECRET/);
   assert.equal(text.includes('do-not-print-value'), false, '任务 env 值不能进提示词');
   assert.match(text, /不是 Agent 身份/);
-  assert.match(text, /受限档位/);
+  assert.match(text, /中央委员（受限制档）/);
   assert.match(text, /读取全盘/);
-  assert.match(text, /agent-toolkit Toolkit/);
+  assert.match(text, /agent-toolkit 等工具均不可用/);
   assert.ok(meta.executionContext.workspaces.includes(ws));
 });
 

@@ -44,3 +44,37 @@ export function sameOrigin(headers) {
     return false;
   }
 }
+
+/**
+ * DNS rebinding 防护：校验 Host 头只能是我们认可的主机。
+ * 恶意网页把域名重绑定到 127.0.0.1 后，浏览器发出的 Host 是攻击者域名；
+ * 若只靠 sameOrigin（无 Origin 的 GET/导航请求放行）就会被打到本机面板。
+ *
+ * @param {string} hostHeader 请求的 Host 头（可能带端口）
+ * @param {{boundHost:string, port:number, allowAny?:boolean}} options
+ *   boundHost: 面板实际监听地址；port: 面板端口；
+ *   allowAny: 局域网模式（HOST=0.0.0.0/::），此时放行任意 Host（由 TOKEN 承担访问控制）。
+ */
+export function validHostHeader(hostHeader, { boundHost, port, allowAny = false } = {}) {
+  if (allowAny) return true;
+  const host = String(hostHeader ?? '').trim().toLowerCase();
+  if (host === '') return false;
+  // 去掉端口（含 IPv6 方括号形式）。
+  let hostname = host;
+  const bracketEnd = host.indexOf(']');
+  if (host.startsWith('[') && bracketEnd >= 0) {
+    hostname = host.slice(1, bracketEnd);
+  } else {
+    const colon = host.lastIndexOf(':');
+    // 只在端口部分是数字时去掉，避免误伤裸 IPv6（本实现里裸 IPv6 都带方括号）。
+    if (colon >= 0 && /^\d+$/.test(host.slice(colon + 1))) hostname = host.slice(0, colon);
+  }
+  const expectedPort = Number(port);
+  // 本机回环：回环地址不受端口约束（远程入口反代、curl、直接访问都用回环）。
+  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1'
+      || hostname === '::ffff:127.0.0.1') return true;
+  // 显式绑定的非回环地址：必须匹配配置的主机名与端口。
+  const expectedHost = String(boundHost ?? '').trim().toLowerCase();
+  if (expectedHost && hostname === expectedHost && Number.isFinite(expectedPort)) return true;
+  return false;
+}

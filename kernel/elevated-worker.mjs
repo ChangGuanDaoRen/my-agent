@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 管理员档位特派委员的独立提升运行进程（由 Host 经 PowerShell Start-Process -Verb RunAs 启动）。
+// 管理员档位委员的独立提升运行进程（由 Host 经 PowerShell Start-Process -Verb RunAs 启动）。
 // 模型循环、MCP 子进程与直接工具都在本进程的 Token 下运行；Host 只通过本机 loopback HTTP + 随机令牌通信。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,6 +7,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { runTurn, createRuntime } from './agent.mjs';
 import { buildMcpServers } from './mcp-servers.mjs';
+import { runtimeFingerprint } from './runtime-fingerprint.mjs';
 import { sessionExecutionContext, executionCwd } from './execution-context.mjs';
 import { loadModel } from './model.mjs';
 
@@ -85,6 +86,8 @@ let shuttingDown = false;
 
 async function ensureRuntime(member, emitTurn, sessionId) {
   const key = JSON.stringify({
+    // 与 kernel/main.mjs 共用同一套源码指纹，避免两份 runtime key 逻辑漂移。
+    code: runtimeFingerprint(),
     mcp: member.mcp,
     mcpServers: member.mcpServers,
     workshop: member.workshop,
@@ -95,7 +98,6 @@ async function ensureRuntime(member, emitTurn, sessionId) {
     cwd: member.cwd,
     executionContext: member.executionContext ?? null,
     profile: member.profile ?? null,
-    kind: member.kind ?? null,
   });
   if (runtimeEntry && runtimeEntry.key === key) return runtimeEntry.value;
   if (runtimeEntry) runtimeEntry.value.close();
@@ -120,7 +122,6 @@ async function handleTurn(req, res, body) {
     const member = readJson(path.join(memberDir, 'member.json'), null);
     if (!member) throw new Error(`MEMBER_NOT_FOUND:${memberDir}`);
     // 每轮都重新确认身份与档位：委员被删、档位被降级之后，旧的提升进程不许再替它干活。
-    if (member.kind !== 'dispatched') throw new Error('PERMISSION_DISPATCHED_ONLY:管理员运行环境只服务特派委员');
     if (member?.profile?.permissionLevel !== 'admin') {
       throw new Error(`PERMISSION_NOT_ADMIN:管理员档位已失效（当前档位 ${member?.profile?.permissionLevel ?? 'unknown'}），不再执行任务`);
     }

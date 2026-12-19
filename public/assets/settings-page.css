@@ -267,6 +267,10 @@
 .settings .table-wrap td .test-note { display: inline-block; margin-left: 6px; font-size: 11px; line-height: 16px; color: var(--ink-3); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
 .settings .table-wrap td .test-note.bad { color: var(--bad); }
 .settings .table-wrap td .test-note.ok { color: var(--ok); }
+/* 提供方卡片的「测试」结果：与 MCP 表格一样常驻在按钮旁边，失败也带完整错误原因（title 可看全文）。 */
+.provider-actions .test-note { display: inline-block; margin: 0 4px 0 2px; font-size: 11px; line-height: 16px; color: var(--ink-3); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+.provider-actions .test-note.bad { color: var(--bad); }
+.provider-actions .test-note.ok { color: var(--ok); }
 
 /* 日志：等宽、可读、自己滚，不跟着页面滚 */
 .raw {

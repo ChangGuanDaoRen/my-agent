@@ -1,5 +1,5 @@
 // 管理员档位：独立提升运行环境的启动、状态、通信与关闭。
-// 主 Host 始终以普通用户运行；只有特派委员切到 admin 且用户确认后，才通过 Windows RunAs(UAC) 启动独立进程。
+// 主 Host 始终以普通用户运行；只有委员切到管理员档且用户确认后，才通过 Windows RunAs(UAC) 启动独立进程。
 //
 // 认证令牌只存在于两个进程内存里（Host 的 TOKENS 表 + 提升进程自己取走的 token）；
 // 落盘的 discovery 文件只放运行状态（pid/端口/时间/委员 id），不含令牌。
@@ -361,7 +361,7 @@ export async function switchMemberPermission({
   member, memberDir, root, permissionLevel, confirm = false, workerPath = null, nodePath = process.execPath, timeoutMs = 45_000,
   spawnKill = spawnSync,
 }) {
-  if (!member || member.kind !== 'dispatched') throw new Error('PERMISSION_DISPATCHED_ONLY:只有特派委员有权限档位');
+  if (!member) throw new Error('PERMISSION_MEMBER_REQUIRED:切换权限档位需要委员');
   if (!PERMISSION_LEVELS.includes(permissionLevel)) throw new Error(`PERMISSION_LEVEL_INVALID:${permissionLevel}`);
   if (confirm !== true) throw new Error('PERMISSION_CHANGE_CONFIRM_REQUIRED:更改长期运行权限档位需要明确确认');
   const current = permissionLevelOf(member);

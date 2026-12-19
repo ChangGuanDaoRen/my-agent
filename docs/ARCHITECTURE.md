@@ -13,7 +13,7 @@
 | Machine Facts | `machine-facts-mcp` | 机器事实分节管理、查询、追加维护、复核/过期状态、锁与体检 | 独立 MCP，零依赖 Node；v2.0.0 不再管理 RULES |
 | Execution Engine | `agent-toolkit` | 统一 Capability Registry / Provider（native/llm/mcp）、Capability Contract、外部 MCP 集成、执行策略与 Approval、Workflow Runtime、Detached Worker、执行记录/恢复/验证/交付 | 独立 MCP/CLI/面板；可脱离 my-agent 运行 |
 
-两个已弃用项目：`agent-base`（原基础包 MCP）与 `agent-persona`（原人格 MCP）。代码与测试保留供追溯，职责已迁走，不再作为任何项目运行时依赖。
+两个已删除的弃用项目：`agent-base`（原基础包 MCP）与 `agent-persona`（原人格 MCP），职责早已迁回 Host，不再作为任何项目运行时依赖；2026-12-19 从 `C:\tools` 移除，代码可从各自 GitHub 仓库追溯。
 
 ## 2. 调用关系与依赖方向
 
@@ -98,9 +98,9 @@ my-agent（Agent Host）
 - `machine-facts-mcp` 升级 v2.0.0：删除 `RULES.md`、`machine_rules`、rules 配置/注入；`instructions` 改为纯服务自述；事实数据未动。
 - `agent-browser` 的 `SKILL.md` 迁出到 `agent-skills/browser/`，仓库只留 MCP 实现；README 同步。
 - `my-agent` 内置工具/人格/规划/交接/Rules/Skills/Prompt Composer/MCP Manager 重构；`data/mcp.json` 移除 `my-agent-base`/`persona`，新增 github/cloudflare/email 目录项（凭据仅引用 vault 路径）；旧成员记录中的退休 MCP 键运行时过滤；旧 `skills.json` 配置保留兼容读取。
-- `agent-base` 与 `agent-persona` 标记弃用（README/AGENTS/package description），保留历史代码与测试。
+- `agent-base` 与 `agent-persona` 标记弃用（README/AGENTS/package description），保留历史代码与测试；2026-12-19 从 `C:\tools` 删除（本地已无目录，GitHub 远程仓库仍在）。
 - `agent-toolkit` 增加服务自述与 my-agent 分工/接口文档；工作区默认 `.agent-toolkit`，旧 `.my-workshop` 兼容。
-- 备份：`C:/central/temp/arch-refactor-20261216/backups/` 保存迁移前 RULES、machine-facts server/README/tests、my-agent data/mcp.json / skills.json / skills / preferences / kernel / README / AGENTS 等。
+- 备份：本地备份保存迁移前 RULES、machine-facts server/README/tests、my-agent data/mcp.json / skills.json / skills / preferences / kernel / README / AGENTS 等。
 
 ## 5. 新增资产时改哪里
 
@@ -119,7 +119,7 @@ my-agent（Agent Host）
 - `my-agent`：`npm test` 164 tests / 161 pass / 0 fail / 3 skipped（Windows 无法稳定造出的 chmod/符号链接类用例）；`npm run ui:check` exit 0（100 项通过）。
 - `agent-toolkit`：`npm test` 310 tests / 308 pass / 0 fail / 2 skipped（POSIX chmod 类用例在 Windows 跳过）。
 - `machine-facts-mcp`：`npm test` 102 pass / 0 fail；`npm run smoke` 36/36；CI Node 22/24/26 通过。
-- `cloudflare-mcp` 75 pass / 1 skipped；`github-mcp` 47 pass；`agent-search` 70 pass；`email-mcp` 71 pass；`agent-base` 38 pass（弃用但历史测试保留）；`agent-persona` 2 pass（弃用）。
+- `cloudflare-mcp` 75 pass / 1 skipped；`github-mcp` 47 pass；`agent-search` 70 pass；`email-mcp` 71 pass；`agent-base` 38 pass；`agent-persona` 2 pass（两者当时已弃用，2026-12-19 本地目录删除）。
 - `agent-browser`：`python -m py_compile mcp_server.py` 通过；完整 `smoke.py` 未在本轮运行（避免触碰用户正在使用的浏览器实例）。
 - 各独立仓库改动均已按逻辑提交并推送到各自 GitHub main（agent-skills / agent-rules 为本地仓库，未创建远程）。
 

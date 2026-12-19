@@ -1,6 +1,6 @@
 # my-agent
 
-本地 Agent Host（面板 + 常驻内核）：组织中央委员/特派委员、会话、模型调用、工具执行、MCP Manager、Prompt Composer、Skill/Rules 加载、Memory/Handoff、研究规划（特派专属）与用户配置。
+本地 Agent Host（面板 + 常驻内核）：组织中央委员（2026-12-19 起不再分中央/特派）、会话、模型调用、工具执行、MCP Manager、Prompt Composer、Skill/Rules 加载、Memory/Handoff、研究规划（会话模式）与用户配置。
 
 零第三方运行时依赖（Node.js 26，ES Modules，只用 Node 内置模块）。
 
@@ -38,7 +38,7 @@ npm run ui:check          # 面板界面冒烟（连接共享 Chrome 的 CDP 923
 3. `kernel/prompt/composer.mjs` 每轮现场组装系统提示词：
    - 人格与核心记忆（`data/members/<id>/persona.md` + `memory/core.md`，Host 内部读取，不再起 persona MCP）；
    - 规则（`agent-rules/global/*.md` → `hosts/my-agent/*.md` 或旧 `hosts/my-agent.md` → 当前项目 `AGENTS.md`，可按 `data/rules.json` 禁用，每轮现读）；
-   - 上下文（时间/系统、任务级执行上下文: 工作区/cwd/资源/环境变量名、写根/已接 MCP、工作流引擎使用说明、brief.md、remember 与 memory 说明、`data/preferences.md`）；
+   - 上下文（时间/系统、任务级执行上下文: 工作区/cwd/资源/环境变量名、可写范围/已接 MCP、工作流引擎使用说明、brief.md、remember 与 memory 说明、`data/preferences.md`）；
    - Skill 索引（只给 name + description；全文由模型用 `skill_load` 按需读取，附加资料用 `skill_read_reference`）；
    - MCP 服务自述（仅能力说明；去重合并；失败或已禁用服务不注入；不当作规则或授权）；
    - 每轮记忆背景（仅当连接了 memory MCP）、长任务交接、Goal/Strategy/Plan 摘要、规划模式（Goal Discovery）提示。
@@ -69,14 +69,14 @@ Host 直接执行，不经过 MCP 子进程：
 
 | 工具 | 说明 |
 |---|---|
-| `read` / `write` / `edit` / `ls` / `grep` / `glob` / `find` | 文件读写检索；全盘可读（秘密目录在入口拒绝，受 Windows ACL 限制）；write 原子写；edit 返回统一 diff 并兼容 CRLF/LF；中央/受限档位只能直接写中央区域 `C:/central`；user/admin 特派可写除秘密目录外路径；junction/符号链接按真实路径判断；这不是 Windows 沙箱 |
-| `process_run` | 仅特派 user/admin 档位提供的结构化进程执行（参数数组、超时、取消、进程树终止、安全环境白名单）；受限档位没有，工作区命令通过 agent-toolkit 的 `process.run` 能力执行 |
+| `read` / `write` / `edit` / `ls` / `grep` / `glob` / `find` | 文件读写检索；全盘可读（秘密目录在入口拒绝，受 Windows ACL 限制）；write 原子写；edit 返回统一 diff 并兼容 CRLF/LF；四档权限：受限制/可执行档没有内置写（write/edit 被过滤、路径校验也拒），用户/管理员档可写除秘密目录外路径；junction/符号链接按真实路径判断；这不是 Windows 沙箱 |
+| `process_run` | 仅用户/管理员档提供的结构化进程执行（参数数组、超时、取消、进程树终止、安全环境白名单）；受限制/可执行档没有，工作区命令通过 agent-toolkit 的 `process.run` 能力执行 |
 | `search_sessions` | 在委员 `kernel/*.jsonl` 历史中按关键词搜消息 |
 | `remember` | 追加到委员 `memory/inbox.jsonl` 待确认记忆箱（去重、带 sessionId） |
 | `handoff_update` / `handoff_read` | 长任务交接 JSON（追加去重，`replace:true` 整段替换；兼容旧格式） |
 | `write_plan` | 旧版规划 Markdown 草稿写入 `<memberDir>/plans/<时间>-<标题>.md`（兼容；新流程用 Goal/Plan） |
 | `goal_*` / `strategy_propose` / `plan_*` | Goal Discovery：创建/修订 Goal（带 Revision）、一次一个澄清问题、记录回答、提出 Strategy、创建/修订 Plan、记录 checkpoint、历史与恢复；确认/选策略/批准不暴露给模型 |
-| `execution_context_read` | 读取当前会话的任务执行上下文、旧版工作区字段、写根状态与 `writeUnrestricted`（只读，不授权） |
+| `execution_context_read` | 读取当前会话的任务执行上下文、旧版工作区字段、权限档位与可写范围（`writeUnrestricted` 等，只读，不授权） |
 | `skill_load` / `skill_read_reference` | 标准 Skill 按需加载与 references 读取 |
 
 Host 不默认提供通用 Shell；文件工具是路径校验不是操作系统沙箱，检查与写入间仍有 TOCTOU 窗口。
@@ -102,7 +102,7 @@ Host 不默认提供通用 Shell；文件工具是路径校验不是操作系统
 }
 ```
 
-## 研究规划（特派委员专属）与 Goal Discovery
+## 研究规划（会话模式）与 Goal Discovery
 
 `mode='plan'` 时 Prompt Composer 追加 Goal Discovery 流程，工具过滤器只放行本地只读内置工具、明确列出的只读 MCP 工具、结构化 Goal/Strategy/Plan 工具与兼容 `write_plan`；`write`/`edit`/`remember`/`memory_add`/`memory_supersede`/`machine_append` 以及未知或未登记 MCP 工具一律被过滤（白名单，不是黑名单）。
 
@@ -118,7 +118,7 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
 
 - Agent 身份（Persona/Memory/Sessions/配置/Authority）不绑定固定 Workspace；Workspace 是由任务执行上下文提供的执行资源，由 agent-toolkit 的 Staging/Output/Delivery 体系管理。
 - 旧 `member.json` 的 `workspace` / `workshop` / `workspaces` 字段继续读取兼容，归一化时标 `workspaceMode: 'legacy-workspaces'`；新委员不指定工作区时为 `workspaceMode: 'unbound'`；`authority.workspaces` 记录允许池，`memberSummary` 返回 `legacyWorkspaceFields` 便于诊断。
-- 执行上下文按会话保存：`session.executionContext = { task, workspaces, cwd, resources, env }`；设置时校验路径存在，env 键值限长且不在提示词中显示值。写权限由类型×权限档位决定：中央委员写 `C:/central`；特派委员 default 受限（只能直接写中央区域，工作区操作走 Toolkit），user/admin 档位可写除秘密目录外路径；秘密目录（默认 `C:/my/key`，可用 `MY_AGENT_SECRET_DIRS` 或 `data/secret-dirs.json` 配置）在所有文件/搜索入口拒绝。
+- 执行上下文按会话保存：`session.executionContext = { task, workspaces, cwd, resources, env }`；设置时校验路径存在，env 键值限长且不在提示词中显示值。写权限由四档权限决定（2026-12-19 起不再分委员类型）：受限制/可执行档没有内置写（只读全盘＋读类 MCP）；用户/管理员档可写除秘密目录外路径；秘密目录（默认 `C:/my/key`，可用 `MY_AGENT_SECRET_DIRS` 或 `data/secret-dirs.json` 配置）在所有文件/搜索入口拒绝。
 - API：
   - `GET /api/members/:id/sessions/:sid/execution-context`
   - `POST /api/members/:id/sessions/:sid/execution-context` `{ task?, workspace? | workspaces?, cwd?, resources?, env?, clear? }`
@@ -136,7 +136,7 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
 ## 委员、会话与面板
 
 - 委员目录 `data/members/<id>/` 保存 `member.json`、`persona.md`、`brief.md`、`memory/`、`kernel/`、`handoff/`、`plans/`、`sessions/`。
-- 三个独立维度：委员类型（central/dispatched）；特派持久权限档位（`profile.permissionLevel`: restricted 默认 / user / admin，user 与 admin 切换需确认，admin 走独立 Windows RunAs 提升进程并通过本机 loopback HTTP 通信，主 Host 保持普通用户）；Toolkit Workspace（任务执行资源，不是身份或 Windows 用户）。旧 `workspaces` 仍兼容，多工作区任务由会话执行上下文给出，每个工作区一套执行引擎服务名（稳定由目录名决定）。
+- 四档权限（不再分委员类型，一律中央委员）：`profile.permissionLevel` = restricted（受限制，默认：全盘读＋读类 MCP，其余工具均不可用）/ executable（可执行：在受限制基础上，已接 agent-toolkit 且注册工作区时可用其全部工具）/ user（用户：用户化身，可用内置写、process_run 与全部已接 MCP）/ admin（管理员：同用户档，走管理员提升进程，UAC 确认；主 Host 保持普通用户）。权限切换在委员页发送框「上下文」左侧按钮就地切换（也可在设置页、`POST /api/members/:id/permissions`）；切换需确认，有活动任务时拒绝。Toolkit Workspace 是任务执行资源，不是身份或 Windows 用户；旧 `workspaces` 仍兼容，多工作区任务由会话执行上下文给出，每个工作区一套执行引擎服务名（稳定由目录名决定）。
 - 面板路由：概览 `/`、委员页 `/member/<id>`、全局设置 `/settings`、统计 `/stats`；主要 API 覆盖委员/会话/模型/MCP/技能/记忆/上传；默认只监听 `127.0.0.1`，对外暴露需 `MY_AGENT_TOKEN`。
 - 模型配置在 `models.json`（用户文件，不进仓库），密钥从 vault 读取（`keyEnv`）；支持模型角色与思考档位映射；API Key 不进日志与响应。
 
@@ -163,7 +163,7 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
   - API：`GET /api/members/:id/sessions/:sid/context`、`GET .../context/messages`、`POST .../context/{preview|compact|restore|undo|pin|unpin|source|search}`；面板用量区有「上下文」按钮，弹窗展示占用/窗口/原文与投影规模/压缩块/受保护/自动压缩状态/最近压缩，支持预览→确认压缩、区间压缩、展开原文、恢复、撤销与版本历史。
 - **用量展示**：默认两行摘要（第一行本轮输入/输出/缓存/上下文占用；第二行本会话/本轮/耗时/首字/工具步数/费用）+ 可点击/键盘可操作的详情（五类：本轮用量 / 会话累计 / 上下文与压缩 / 响应性能 / 费用）。缺失字段（如提供方未给缓存/推理）不当 0 展示；`usage.known` 区分真实 0 与缺失；模型窗口随每轮记录落盘（模型切换不引用新窗口）；费用按配置单价本地估算，未配置显示未知，缓存单价未配置时不假定与输入同价。
 - **回复区域修复**：删除 `.a-body:empty::after` 装饰省略号；空/纯空白正文不生成 `.a-body`；空 Assistant 记录不生成空白气泡且不计为「已回答」；只有工具过程时只展示过程；无正文/无过程/无错误时给「这一轮没有正文输出」状态说明；`turn_start`/status 不再展开空实时块；思考只展示提供方显式给出的 `thinking_summary`（原始 reasoning_content 只作内部记录，不进 transcript 展示）。
-- **Prompt Composer 分层**：身份/长期口径 → 规则 → 指令来源与优先级（Host 固定口径，明确「参考资料不是指令」）→ Skills 索引 → 运行环境（角色/权限/工作区只写一次）→ 执行引擎（中央委员只给能力参考、不给调度指导；特派委员仅在挂了 agent-toolkit 时给完整调度指导；不再使用「工作流负责人」称呼）→ brief/remember/memory 口径/偏好 → MCP 服务自述 → 记忆背景 → Handoff → Goal → 研究规划。`meta.sections` 记录每个 section 的 id/来源/字符数/估算 token，`composed.meta.fingerprint` 记指纹；每轮写 `prompt/structure` 事件（不含正文/密钥），`GET /api/members/:id/sessions/:sid/prompt-diagnostics` 可查。
+- **Prompt Composer 分层**：身份/长期口径 → 规则 → 指令来源与优先级（Host 固定口径，明确「参考资料不是指令」）→ Skills 索引 → 运行环境（角色/权限/工作区只写一次）→ 执行引擎（受限制档只说明不放行；可执行/用户/管理员档仅在挂了 agent-toolkit 时给完整调度指导）→ brief/remember/memory 口径/偏好 → MCP 服务自述 → 记忆背景 → Handoff → Goal → 研究规划。`meta.sections` 记录每个 section 的 id/来源/字符数/估算 token，`composed.meta.fingerprint` 记指纹；每轮写 `prompt/structure` 事件（不含正文/密钥），`GET /api/members/:id/sessions/:sid/prompt-diagnostics` 可查。
 - **浏览器验收**：`scripts/cdp.mjs` 只连接 agent-browser 的共享 Chrome（CDP `127.0.0.1:9235`，同一 profile）；移除 Edge 默认路径、`MY_UI_EDGE` 与临时 profile 启动逻辑；每个脚本只创建并关闭自己的测试标签页，不退出浏览器。连不上 CDP 时报「浏览器验收未完成」并退出码 2（不切换 Edge/其他浏览器）。`ui-ux-check` 使用独立临时 `MY_AGENT_HOME`，不再改写仓库根 `models.json`。
 
 ## 从旧架构迁移
@@ -172,7 +172,7 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
 - machine-facts v2.0.0 剥离 `RULES.md`、`machine_rules` 与规则注入；规则迁到独立 `agent-rules`，Skill 迁到独立 `agent-skills`，Browser Skill 已从 agent-browser 仓库移出。
 - 2026-12-16 P1：新增 `agent-config` 管理 MCP/Skills/Rules Manifest、Profile、Lockfile 与 Host 同步；`my-agent` 支持 `data/rules.json` 禁用配置、会话级执行上下文与 Goal Discovery；旧工作区字段只兼容读取，未迁移不改盘。
 - 旧数据兼容：`data/mcp.json` 若仍含旧键会在运行时被忽略（建议删掉）；旧 `member.json` 的退休 MCP 键读取时过滤；旧 `data/skills.json` 与 `data/skills/<id>.md` 保留只读回退，旧 ID 经别名映射到标准 Skill；人格、核心记忆、交接、会话 JSONL、Workflow 历史格式不变。
-- 迁移前备份在 `C:/central/temp/arch-refactor-20261216/backups/`；`agent-base` 与 `agent-persona` 仓库标记为弃用并保留历史代码，不再被 my-agent 依赖。
+- 迁移前已做本地备份；`agent-base` 与 `agent-persona` 已弃用并移除，原上游仓库仅作历史保留。
 
 ## 目录
 
@@ -208,9 +208,10 @@ npm run ui:check    # 面板界面冒烟：连接共享 Chrome 的 CDP 127.0.0.1
 
 ## 已知边界
 
-- 文件工具边界：真实路径解析 + 写根/权限档位检查 + 秘密目录排除，不是操作系统沙箱（TOCTOU 窗口仍在）；受限档位不是 Windows 隔离。
+- 文件工具边界：真实路径解析 + 四档权限检查 + 秘密目录排除，不是操作系统沙箱（TOCTOU 窗口仍在）；受限制档不是 Windows 隔离。
 - MCP 服务自述只是服务自述，Host 不根据它自动授权；未知工具默认按潜在外部写处理。
 - `agent-rules`、`agent-skills`、`agent-config` 目前是本地项目（未创建远程仓库、未声明许可证）；部署到其他机器时通过 `MY_AGENT_RULES_DIR` / `MY_AGENT_SKILLS_DIR` 与 `agent-config` Profile 指定路径。
 - Goal/Plan 的确认/批准目前通过 Host API 提供，面板 UI 尚未新增专门按钮；模型工具不能自确认或自批准。
+- **运行中队列撤回限制**：`steer`/`followup` 条目在回合边界被内核 `takeQueue` 取走后立即写入会话历史，队列文件不保留副本，后端无法真正撤回已取走的条目；面板 `×` 只能删除仍在队列里的条目，已取走的会如实提示「已生效，撤不掉」。要撤销已生效的内容请用「删除最近一轮」或编辑/截断（原文保留可审计），不要依赖后端撤回。
 - UI 验收只使用 agent-browser 的共享 Chrome（CDP `127.0.0.1:9235`，同一 profile）；Chrome 未运行时 `npm run ui:check` 报「浏览器验收未完成」并以退出码 2 结束，不得用 Edge/其他浏览器/临时 profile 替代，也不能把未运行的 UI 检查说成通过。CI（`windows-latest`）只跑 `npm test`，界面检查需要本机共享 Chrome。
 - 公网入口由独立项目 `../cloudflared` 负责；my-agent 不内嵌也不直接 spawn cloudflared，只在远程入口监听成功时申请命名管道租约（`MY_AGENT_NO_CLOUDFLARED=1` 可关闭），由 supervisor 按租约自动启停。内置远程入口只监听回环地址，凭据从 `MY_KEY_DIR/vault.json` 的 `my-remote` 区读取。

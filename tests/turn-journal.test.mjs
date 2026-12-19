@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createTurnJournal, readJournal, reconcileJournal, JOURNAL_STATUSES } from '../server/turn-journal.mjs';
+import { createTurnJournal, readJournal, reconcileJournal, shouldPersist, JOURNAL_STATUSES } from '../server/turn-journal.mjs';
 
 function scratch() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'my-agent-journal-'));
@@ -73,6 +73,27 @@ test('Turn Journal：进程被强杀后（日志还 running 但没进程在跑�
   // 再读一次仍然是 interrupted（幂等）
   assert.equal(readJournal(dir, sessionId).status, 'interrupted');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Turn Journal：节流参数真正生效——高频 status 不每次写盘，finish 强制落最终态', () => {
+  // 纯节流判定：force 必写；间隔内跳过；到点写入。
+  assert.equal(shouldPersist(1000, 0, {}), true, '首次必写');
+  assert.equal(shouldPersist(1050, 1000, {}), false, '间隔内跳过');
+  assert.equal(shouldPersist(1150, 1000, {}), true, '到间隔写入');
+  assert.equal(shouldPersist(1050, 1000, { force: true }), true, 'force 无视间隔');
+  // 集成：连发多个 status 后 phase 变化可能还没落盘，但 finish 一定把最终态写下去。
+  const dir = scratch();
+  try {
+    const journal = createTurnJournal({ memberDir: dir, memberId: 'm', sessionId: 's-throttle', turnId: 't' });
+    for (let i = 0; i < 20; i += 1) journal.observe({ type: 'status', phase: `step-${i}` });
+    journal.finish({ status: 'completed', usage: { total_tokens: 7 } });
+    const final = readJournal(dir, 's-throttle');
+    assert.equal(final.status, 'completed');
+    assert.equal(final.phase, 'done');
+    assert.equal(final.usage.total_tokens, 7);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('Turn Journal：cancelled / failed 状态分别记清', () => {

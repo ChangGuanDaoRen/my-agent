@@ -2,6 +2,7 @@
 // 只存模型真正需要看到的东西（role / content / 工具调用），不存界面渲染用的元数据。
 import fs from 'node:fs';
 import path from 'node:path';
+import { withFileLock } from './lockfile.mjs';
 
 export function sessionFile(memberDir, sessionId) {
   const safeId = String(sessionId ?? '');
@@ -9,23 +10,86 @@ export function sessionFile(memberDir, sessionId) {
   return path.join(memberDir, 'kernel', `${safeId}.jsonl`);
 }
 
-export function loadHistory(memberDir, sessionId) {
+/**
+ * 带诊断地读历史：除了消息，还报告坏行数、末尾是否是未写完的半行、读取错误。
+ * 损坏的 JSONL 不能静默当空历史：调用方拿到 badLines > 0 或 readError 时要能提示用户。
+ */
+export function loadHistoryReport(memberDir, sessionId) {
   const file = sessionFile(memberDir, sessionId);
   let text = '';
+  let readError = null;
   try {
     text = fs.readFileSync(file, 'utf8');
-  } catch {
-    return [];
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { messages: [], badLines: 0, partialTail: false, readError: null, exists: false };
+    readError = { code: error?.code ?? 'READ_ERROR', message: String(error?.message ?? error).slice(0, 200) };
+    return { messages: [], badLines: 0, partialTail: false, readError, exists: true };
   }
   const messages = [];
-  for (const line of text.split(String.fromCharCode(10))) {
+  const badLines = [];
+  const lines = text.split(String.fromCharCode(10));
+  const partialTail = text.length > 0 && !text.endsWith(String.fromCharCode(10));
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
     if (!line.trim()) continue;
     try {
       const item = JSON.parse(line);
       if (item && typeof item.role === 'string') messages.push(item);
-    } catch {}
+    } catch {
+      // 末尾那一行很可能只是进程被杀时写了一半；仍然记进 badLines 让上层知道。
+      badLines.push({ line: index + 1, partial: partialTail && index === lines.length - 1 });
+    }
   }
-  return messages;
+  return { messages, badLines: badLines.length, badLineNumbers: badLines.map((item) => item.line), partialTail, readError, exists: true };
+}
+
+export function loadHistory(memberDir, sessionId) {
+  return loadHistoryReport(memberDir, sessionId).messages;
+}
+
+function statSafe(file) {
+  try { return fs.statSync(file); } catch { return null; }
+}
+
+function scanRoleCount(text) {
+  let count = 0;
+  for (const line of text.split(String.fromCharCode(10))) {
+    if (!line.trim()) continue;
+    try { const item = JSON.parse(line); if (item && typeof item.role === 'string') count += 1; } catch { /* 坏行不计入序号，读取时会报告 */ }
+  }
+  return count;
+}
+
+// 序号 checkpoint（进程内）：按「文件路径 → { size, mtimeMs, count }」记住已有多少条有 role 的消息，
+// 文件大小/修改时间变了就重新扫 JSONL 重建。不落盘、不会损坏；进程重启后第一次读会重建一次。
+const ROLE_COUNT_CACHE = new Map();
+
+export function countRoleMessages(file) {
+  const stat = statSafe(file);
+  if (!stat) { ROLE_COUNT_CACHE.delete(file); return 0; }
+  const cached = ROLE_COUNT_CACHE.get(file);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.count;
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return 0; }
+  const count = scanRoleCount(text);
+  ROLE_COUNT_CACHE.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, count });
+  return count;
+}
+
+function endsWithNewline(file) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size;
+    if (size === 0) return true;
+    const buf = Buffer.alloc(1);
+    fs.readSync(fd, buf, 0, 1, size - 1);
+    return buf[0] === 10;
+  } catch {
+    return true; // 文件不存在或读不了：按不需要补换行处理
+  } finally {
+    try { if (fd !== null) fs.closeSync(fd); } catch { /* ignore */ }
+  }
 }
 
 export function appendHistory(memberDir, sessionId, items, options = {}) {
@@ -44,18 +108,22 @@ export function appendHistory(memberDir, sessionId, items, options = {}) {
     return next;
   });
   const lines = rows.map((item) => JSON.stringify(item)).join(String.fromCharCode(10));
-  fs.appendFileSync(file, `${lines}${String.fromCharCode(10)}`, 'utf8');
+  // 上一次进程被杀时末尾可能留了没写完的半行：先补一个换行，新行从干净的一行开始。
+  const lead = endsWithNewline(file) ? '' : String.fromCharCode(10);
+  fs.appendFileSync(file, `${lead}${lines}${String.fromCharCode(10)}`, 'utf8');
+  const stat = statSafe(file);
+  if (stat) ROLE_COUNT_CACHE.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, count: count });
 }
 
-function countRoleMessages(file) {
-  let text = '';
-  try { text = fs.readFileSync(file, 'utf8'); } catch { return 0; }
-  let count = 0;
-  for (const line of text.split(String.fromCharCode(10))) {
-    if (!line.trim()) continue;
-    try { const item = JSON.parse(line); if (item && typeof item.role === 'string') count += 1; } catch { /* 跳过坏行 */ }
-  }
-  return count;
+/** 跨进程安全追加（文件锁内做「读序号 → 追加」）：内核进程与面板/其它进程并发时不重号。 */
+export async function appendHistoryLocked(memberDir, sessionId, items, options = {}) {
+  const file = sessionFile(memberDir, sessionId);
+  const lockFile = `${file}.lock`;
+  return withFileLock(lockFile, () => { appendHistory(memberDir, sessionId, items, options); }, {
+    timeoutMs: Number(options.lockTimeoutMs) > 0 ? Number(options.lockTimeoutMs) : 5000,
+    staleMs: 20000,
+    onLocked: () => Object.assign(new Error(`HISTORY_LOCKED:${sessionId}`), { code: 'HISTORY_LOCKED' }),
+  });
 }
 
 /** 读取原始历史里第 N 条（1 起）有 role 的消息的 id 与总数（给 runner 写 transcript 元数据用）。 */
@@ -69,6 +137,7 @@ export function rewriteHistory(memberDir, sessionId, items) {
   const file = sessionFile(memberDir, sessionId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, items.map((item) => JSON.stringify(item)).join(String.fromCharCode(10)) + String.fromCharCode(10), 'utf8');
+  ROLE_COUNT_CACHE.delete(file);
 }
 
 /**

@@ -1,4 +1,4 @@
-// 委员设置页：分节（人格 / 记忆 / 技能 / 模型 / MCP / 特派 / 信息），独立于对话页。
+// 委员设置页：分节（概览 / MCP / 技能 / 权限 / 记忆 / 人格），独立于对话页。
 import { connectLive, debounce } from './live.js';
 const $ = (id) => document.getElementById(id);
 const memberId = location.pathname.split('/').filter(Boolean)[1];
@@ -7,7 +7,7 @@ let state = null;
 let member = null;
 let section = (location.hash || '#info').slice(1);
 
-const SECTIONS = [['info', '概览'], ['mcp', 'MCP'], ['skills', '技能'], ['dispatch', '特派'], ['memory', '记忆'], ['persona', '人格']];
+const SECTIONS = [['info', '概览'], ['mcp', 'MCP'], ['skills', '技能'], ['dispatch', '权限'], ['memory', '记忆'], ['persona', '人格']];
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -298,105 +298,86 @@ function viewMcp(box) {
 }
 
 function viewDispatch(box) {
-  box.append(el('h2', '', '委员类型与权限'));
-  const central = member.kind === 'central';
-  const pick = el('div', 'kindpick');
-  const centralBtn = el('button', central ? 'on' : '');
-  centralBtn.append(el('b', '', '中央委员'), el('span', '', '智囊团/参谋；读取全盘（秘密目录除外），直接写中央区域；没有研究规划模式'));
-  const dispatchedBtn = el('button', central ? '' : 'on');
-  dispatchedBtn.append(el('b', '', '特派委员'), el('span', '', '承担具体研究/规划/执行任务；可按持久权限档位运行'));
-  pick.append(centralBtn, dispatchedBtn);
-  box.append(pick);
-
-  const workspace = el('textarea', '');
-  workspace.placeholder = 'C:/projects/A\nC:/projects/B';
-  workspace.rows = 3;
-  workspace.value = central ? '' : (member.workspaces ?? []).join(String.fromCharCode(10));
-  workspace.style.cssText = 'width:100%;margin-top:12px;padding:8px 12px;border:0.5px solid var(--hair-3);border-radius:var(--r-md);font-size:14px;line-height:22px;resize:vertical';
-  const rootsNow = (member.writeRoots ?? [member.writeRoot]).join('、');
-  box.append(workspace, el('div', 'note', central
-    ? `中央委员：写根固定 ${rootsNow}（直接写中央区域，不强制走 Toolkit staging）；读取全盘但排除秘密目录；没有研究规划模式。`
-    : '工作区/Workspace 是 Toolkit 任务执行资源，不是委员身份或 Windows 用户。每个会话的任务执行上下文可以单独指定工作区。'));
-
-  centralBtn.onclick = () => { centralBtn.classList.add('on'); dispatchedBtn.classList.remove('on'); workspace.disabled = true; };
-  dispatchedBtn.onclick = () => { dispatchedBtn.classList.add('on'); centralBtn.classList.remove('on'); workspace.disabled = false; workspace.focus(); };
-  workspace.disabled = central;
-
-  const row = el('div', 'btnrow');
-  btn(row, '应用类型', 'primary', async () => {
-    const kind = dispatchedBtn.classList.contains('on') ? 'dispatched' : 'central';
-    try {
-      if (kind === 'central') await api(`/api/members/${member.id}/revert`, { method: 'POST', body: '{}' });
-      else {
-        const dirs = workspace.value.split(String.fromCharCode(10)).map((line) => line.trim()).filter(Boolean);
-        if (dirs.length === 0 && member.kind !== 'dispatched') return toast('至少填一个目录绝对路径（之后也可在会话执行上下文指定）');
-        await api(`/api/members/${member.id}/dispatch`, { method: 'POST', body: JSON.stringify({ workspaces: dirs.length ? dirs : (member.workspaces ?? []) }) });
-      }
-      await load();
-      toast('委员类型已更新');
-    } catch (error) {
-      toast(`失败：${error.message}`);
-    }
-  });
-  box.append(row);
-
-  if (!central) {
-    box.append(el('h2', '', '持久权限档位'));
-    const env = member.executionEnvironment ?? {};
-    box.append(el('div', 'note', `当前档位：${({ restricted: '受限（默认）', user: '用户权限', admin: '管理员权限' })[member.permissionLevel] ?? '受限'}；执行环境：${env.detail ?? env.state ?? '—'}${env.pid ? `（PID ${env.pid}）` : ''}${env.activeTasks ? `；活动任务 ${env.activeTasks}` : ''}`));
-    const levelPick = el('div', 'kindpick');
-    const labels = {
-      restricted: ['受限（默认）', '读取全盘（秘密目录除外）+ 直接写中央区域；工作区修改/命令执行只能通过 agent-toolkit Toolkit'],
-      user: ['用户权限', '以当前 Windows 登录用户身份长期运行；可直接使用 process_run 与文件工具，Toolkit 可选'],
-      admin: ['管理员权限', '独立提升进程长期运行（UAC 确认一次）；模型循环/MCP/工具都在管理员 Token 下；不提升主 Host'],
+  box.append(el('h2', '', '权限档位'));
+  const LEVEL_LABELS = {
+    restricted: ['受限制', '读全盘（秘密目录除外）＋读类 MCP 工具；其余工具（写文件、执行命令、agent-toolkit）均不可用'],
+    executable: ['可执行', '在受限制基础上：已接 agent-toolkit 且注册了工作区时，可在注册工作区使用 agent-toolkit 全部工具'],
+    user: ['用户', '以当前 Windows 用户身份运行，是用户的化身；内置写、process_run 与全部已接 MCP 可用（秘密目录除外）'],
+    admin: ['管理员', '同用户档，以管理员权限的提升进程长期运行（UAC 确认一次）；不提升主 Host'],
+  };
+  const levelNow = member.permissionLevel ?? 'restricted';
+  const env = member.executionEnvironment ?? {};
+  box.append(el('div', 'note', `当前档位：${LEVEL_LABELS[levelNow]?.[0] ?? '受限制'}；执行环境：${env.detail ?? env.state ?? '—'}${env.pid ? `（PID ${env.pid}）` : ''}${env.activeTasks ? `；活动任务 ${env.activeTasks}` : ''}`));
+  const levelPick = el('div', 'kindpick');
+  const buttons = {};
+  let selectedLevel = levelNow;
+  for (const level of ['restricted', 'executable', 'user', 'admin']) {
+    const b = el('button', member.permissionLevel === level ? 'on' : '');
+    b.append(el('b', '', LEVEL_LABELS[level][0]), el('span', '', LEVEL_LABELS[level][1]));
+    b.onclick = () => {
+      selectedLevel = level;
+      for (const [k, node] of Object.entries(buttons)) node.classList.toggle('on', k === level);
     };
-    const buttons = {};
-    let selectedLevel = member.permissionLevel ?? 'restricted';
-    for (const level of ['restricted', 'user', 'admin']) {
-      const b = el('button', member.permissionLevel === level ? 'on' : '');
-      b.append(el('b', '', labels[level][0]), el('span', '', labels[level][1]));
-      b.onclick = () => {
-        selectedLevel = level;
-        for (const [k, node] of Object.entries(buttons)) node.classList.toggle('on', k === level);
-      };
-      buttons[level] = b; levelPick.append(b);
-    }
-    box.append(levelPick);
+    buttons[level] = b; levelPick.append(b);
+  }
+  box.append(levelPick);
 
-    const confirmBox = el('label', 'check');
-    const confirmInput = document.createElement('input');
-    confirmInput.type = 'checkbox';
-    confirmBox.append(confirmInput, document.createTextNode('我确认更改该委员的长期运行权限；切换档位会停止/重启对应执行环境，管理员档位会通过 Windows UAC 弹出确认'));
-    box.append(confirmBox);
-    const actionRow = el('div', 'btnrow');
-    btn(actionRow, '应用权限档位', 'primary', async () => {
-      const next = selectedLevel;
-      if (next === member.permissionLevel) return toast('权限档位没有变化');
-      if (!confirmInput.checked) return toast('请先勾选确认长期权限变化');
-      if (next === 'admin' && !confirm('管理员档位会为该特派委员启动独立的 Windows 提升进程，接下来系统会弹出 UAC。确认继续？')) return;
+  const confirmBox = el('label', 'check');
+  const confirmInput = document.createElement('input');
+  confirmInput.type = 'checkbox';
+  confirmBox.append(confirmInput, document.createTextNode('我确认更改该委员的长期运行权限；切换档位会重启对应执行环境，管理员档位会通过 Windows UAC 弹出确认'));
+  box.append(confirmBox);
+  const actionRow = el('div', 'btnrow');
+  btn(actionRow, '应用权限档位', 'primary', async () => {
+    const next = selectedLevel;
+    if (next === member.permissionLevel) return toast('权限档位没有变化');
+    if (!confirmInput.checked) return toast('请先勾选确认长期权限变化');
+    if (next === 'admin' && !confirm('管理员档位会为该委员启动独立的 Windows 提升进程，接下来系统会弹出 UAC。确认继续？')) return;
+    try {
       const result = await api(`/api/members/${member.id}/permissions`, {
         method: 'POST',
         body: JSON.stringify({ permissionLevel: next, confirm: true }),
       });
       await load();
-      toast(`权限档位已切换为 ${labels[result.permissionLevel]?.[0] ?? result.permissionLevel}`);
-    });
-    if (member.permissionLevel === 'admin') {
-      btn(actionRow, '重启提升运行环境', '', async () => {
-        if (!confirmInput.checked) return toast('请先勾选确认，重启提升环境会再次触发 UAC');
-        if (!confirm('将重新启动该委员的管理员运行环境（会触发 Windows UAC）。确认继续？')) return;
-        const result = await api(`/api/members/${member.id}/permissions`, {
-          method: 'POST', body: JSON.stringify({ action: 'restart', confirm: true }),
-        });
-        await load();
-        toast(result.environment?.state === 'running' ? '提升运行环境已启动' : '提升运行环境状态已更新');
-      });
+      toast(`权限档位已切换为 ${LEVEL_LABELS[result.permissionLevel]?.[0] ?? result.permissionLevel}`);
+    } catch (error) {
+      toast(`失败：${error.message}`);
     }
-    box.append(actionRow);
-    box.append(el('div', 'note', '切换期间不能有活动任务；启动失败或取消 UAC 时保留原档位并要求重新确认。重启/注销后提升进程退出，需要重新确认启动。'));
-  } else {
-    box.append(el('div', 'note', '中央委员没有权限档位，也没有研究规划模式；它不是项目经理或总调度器。'));
+  });
+  if (member.permissionLevel === 'admin') {
+    btn(actionRow, '重启提升运行环境', '', async () => {
+      if (!confirmInput.checked) return toast('请先勾选确认，重启提升环境会再次触发 UAC');
+      if (!confirm('将重新启动该委员的管理员运行环境（会触发 Windows UAC）。确认继续？')) return;
+      const result = await api(`/api/members/${member.id}/permissions`, {
+        method: 'POST', body: JSON.stringify({ action: 'restart', confirm: true }),
+      });
+      await load();
+      toast(result.environment?.state === 'running' ? '提升运行环境已启动' : '提升运行环境状态已更新');
+    });
   }
+  box.append(actionRow);
+  box.append(el('div', 'note', '切换期间不能有活动任务；启动失败或取消 UAC 时保留原档位并要求重新确认。重启/注销后提升进程退出，需要重新确认启动。'));
+
+  box.append(el('h2', '', '登记的工作区'));
+  const workspace = el('textarea', '');
+  workspace.placeholder = 'C:/projects/A\nC:/projects/B';
+  workspace.rows = 3;
+  workspace.value = (member.workspaces ?? []).join(String.fromCharCode(10));
+  workspace.style.cssText = 'width:100%;margin-top:12px;padding:8px 12px;border:0.5px solid var(--hair-3);border-radius:var(--r-md);font-size:14px;line-height:22px;resize:vertical';
+  box.append(workspace, el('div', 'note', '工作区是 agent-toolkit 的任务执行资源（可执行档只在注册的工作区里用它），不是委员身份或权限。每个会话的任务执行上下文还可以单独指定工作区。'));
+  const wsRow = el('div', 'btnrow');
+  btn(wsRow, '保存工作区', 'primary', async () => {
+    const dirs = workspace.value.split(String.fromCharCode(10)).map((line) => line.trim()).filter(Boolean);
+    try {
+      if (dirs.length === 0) await api(`/api/members/${member.id}/revert`, { method: 'POST', body: '{}' });
+      else await api(`/api/members/${member.id}/dispatch`, { method: 'POST', body: JSON.stringify({ workspaces: dirs }) });
+      await load();
+      toast('工作区已更新');
+    } catch (error) {
+      toast(`失败：${error.message}`);
+    }
+  });
+  box.append(wsRow);
 }
 
 function viewInfo(box) {
@@ -406,16 +387,17 @@ function viewInfo(box) {
     ['简介', member.tagline || '—'],
     ['id', member.id],
     ['目录', `data/members/${member.id}`],
-    ['类型', member.kind === 'central' ? '中央委员' : '特派委员'],
-    ['权限档位', member.kind === 'central' ? '中央（无三档权限）' : ({ restricted: '受限', user: '用户权限', admin: '管理员权限' }[member.permissionLevel] ?? '受限')],
+    ['权限档位', ({ restricted: '受限制', executable: '可执行', user: '用户', admin: '管理员' }[member.permissionLevel] ?? '受限制')],
     ['执行环境', `${member.executionEnvironment?.detail ?? '—'}${member.executionEnvironment?.pid ? `（PID ${member.executionEnvironment.pid}）` : ''}`],
-    ['研究规划', member.kind === 'dispatched' ? '可用（特派委员专属）' : '不可用（中央委员没有）'],
+    ['研究规划', '可用（会话模式）'],
     ['模型', `${state.models.providers[member.model.provider]?.displayName ?? member.model.provider} / ${member.model.model}`],
     ['进程目录', member.cwd ?? '—'],
     ['工作区', (member.workspaces ?? []).join('、') || '—'],
-    ['写权限', member.kind === 'dispatched'
-      ? (member.permissionLevel === 'restricted' ? '读取全盘+直接写 C:/central；工作区通过 Toolkit' : '除秘密目录外全盘可写（仍受 Windows ACL 限制）')
-      : `读取全盘（秘密目录除外）+ 直接写 ${(member.writeRoots ?? [member.writeRoot]).filter(Boolean).join('、') || 'C:/central'}`],
+    ['写权限', member.permissionLevel === 'restricted'
+      ? '只读（全盘，秘密目录除外）＋读类 MCP；不能写文件'
+      : member.permissionLevel === 'executable'
+        ? '无内置写；注册工作区内的写入与执行只走 agent-toolkit'
+        : '除秘密目录外全盘可写（仍受 Windows ACL 限制）'],
     ['MCP', (member.mcp ?? []).join('、') || '未挂'],
     ['技能', `${(member.effectiveSkillIds ?? []).length} 个已启用`],
     ['会话', `${member.sessions.length} 个`],
@@ -460,10 +442,15 @@ function viewInfo(box) {
   box.append(danger);
 }
 
-/* 改名 / 改简介：用一个内联输入框，不用 prompt */
+/* 改名 / 改简介：用一个内联输入框，不用 prompt。
+   同一个编辑区复用：再点一次「改名字」或「改简介」会替换掉上一次的输入框，
+   不会越点越多（2026-12-18 面板实测：连点两次留下两个输入框）。 */
 function editName(isName) {
   const box = $('body').firstChild;
   if (!box) return;
+  const previous = box.querySelector('.name-editor');
+  if (previous) previous.remove();
+  const editor = el('div', 'name-editor');
   const label = isName ? '名字' : '一句话简介';
   const input = document.createElement('input');
   input.type = 'text';
@@ -478,11 +465,14 @@ function editName(isName) {
         method: 'POST',
         body: JSON.stringify(isName ? { name: input.value.trim() } : { tagline: input.value.trim() }),
       });
+      editor.remove();
       await load();
       toast('已保存');
     } catch (error) { toast(`保存失败：${error.message}`); }
   });
-  box.append(input, row);
+  btn(row, '取消', '', () => editor.remove());
+  editor.append(input, row);
+  box.append(editor);
   input.focus();
   input.select();
 }

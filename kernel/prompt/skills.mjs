@@ -31,10 +31,9 @@ export function skillsContainer(dir) {
 
 export function resolveSkillsRoot({ root } = {}) {
   if (process.env.MY_AGENT_SKILLS_DIR) return skillsContainer(process.env.MY_AGENT_SKILLS_DIR);
-  if (process.env.MY_AGENT_HOME && !root) return skillsContainer(path.join(path.resolve(process.env.MY_AGENT_HOME), 'data', 'skills'));
-  const base = root ? path.resolve(root) : CODE_ROOT;
-  const home = process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGENT_HOME) : '';
-  if (home && base === home) return skillsContainer(path.join(base, 'data', 'skills'));
+  const base = root ? path.resolve(root) : (process.env.MY_AGENT_HOME ? path.resolve(process.env.MY_AGENT_HOME) : CODE_ROOT);
+  // 与 rules.mjs 同理：MY_AGENT_HOME 指向仓库根时 data/skills 不是真实技能库，
+  // 回退到同级 agent-skills，生产才能发现标准 Skill 目录。
   if (base === CODE_ROOT) return skillsContainer(path.resolve(CODE_ROOT, '..', 'agent-skills'));
   return skillsContainer(path.join(base, 'data', 'skills'));
 }

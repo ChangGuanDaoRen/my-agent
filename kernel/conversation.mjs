@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { loadHistory, sessionFile } from './session.mjs';
+import { withFileLock } from './lockfile.mjs';
 
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const LINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -78,15 +79,31 @@ function normalizeConversation(raw, sessionId) {
 }
 
 export function loadConversation(memberDir, sessionId) {
+  let text = '';
   try {
-    return normalizeConversation(JSON.parse(fs.readFileSync(conversationFile(memberDir, sessionId), 'utf8')), sessionId);
-  } catch {
-    return blankConversation(sessionId);
+    text = fs.readFileSync(conversationFile(memberDir, sessionId), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return blankConversation(sessionId);
+    const state = blankConversation(sessionId);
+    state.corrupt = { code: error?.code ?? 'READ_ERROR', message: String(error?.message ?? error).slice(0, 200) };
+    return state;
+  }
+  try {
+    return normalizeConversation(JSON.parse(text), sessionId);
+  } catch (error) {
+    // 损坏的 Conversation State 不当成普通空状态：带 corrupt 标记，写入前必须先明确修复（不能静默覆盖）。
+    const state = blankConversation(sessionId);
+    state.corrupt = { code: error?.code ?? 'PARSE_ERROR', message: String(error?.message ?? error).slice(0, 200) };
+    return state;
   }
 }
 
 export function saveConversation(memberDir, sessionId, state) {
   const file = conversationFile(memberDir, sessionId);
+  const existing = loadConversation(memberDir, sessionId);
+  if (existing.corrupt) {
+    throw new ConversationError('CONVERSATION_CORRUPT', `Conversation State 文件损坏（${existing.corrupt.message ?? existing.corrupt.code}），已拒绝写入；原文件保留`);
+  }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const next = normalizeConversation({ ...state, sessionId }, sessionId);
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
@@ -94,9 +111,10 @@ export function saveConversation(memberDir, sessionId, state) {
   try {
     fs.writeFileSync(tmp, body, 'utf8');
     fs.renameSync(tmp, file);
-  } catch {
+  } catch (error) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    fs.writeFileSync(file, body, 'utf8');
+    // 不再退回直接写原文件：那会绕过原子性、可能写坏原文件。
+    throw new ConversationError('CONVERSATION_WRITE_FAILED', `写 Conversation State 失败（原文件未动）：${error?.message ?? error}`);
   }
   return next;
 }
@@ -165,24 +183,62 @@ export async function truncateLine({ memberDir, sessionId, fromMessageId, reason
   return withConversationLock(memberDir, sessionId, () => truncateLineUnlocked({ memberDir, sessionId, fromMessageId, reason }));
 }
 
+/**
+ * 前缀长度必须保持 assistant(tool_calls) 与 tool 结果成对：如果前 N 条里最后一条带 tool_calls 的
+ * assistant 消息有结果缺失（被截断切开了），就把切点往前退到那条 assistant 之前，直到配对完整。
+ * 返回安全前缀长度（≤ length）。
+ */
+export function safePrefixLength(messages, length) {
+  const list = Array.isArray(messages) ? messages : [];
+  let n = Math.max(0, Math.min(Number.isInteger(length) ? length : 0, list.length));
+  for (;;) {
+    let cut = -1;
+    for (let i = n - 1; i >= 0; i -= 1) {
+      const message = list[i];
+      if (!message || message.role !== 'assistant' || !Array.isArray(message.tool_calls) || message.tool_calls.length === 0) continue;
+      const answered = new Set();
+      for (let j = i + 1; j < n; j += 1) {
+        const next = list[j];
+        if (next?.role === 'tool' && next.tool_call_id) answered.add(next.tool_call_id);
+      }
+      const missing = message.tool_calls.some((call) => call && call.id && !answered.has(call.id));
+      if (missing) { cut = i; break; }
+    }
+    if (cut < 0) return n;
+    n = cut;
+  }
+}
+
+function assertConversationUsable(state, action = '修改') {
+  if (state?.corrupt) {
+    throw new ConversationError('CONVERSATION_CORRUPT', `Conversation State 文件损坏（${state.corrupt.message ?? state.corrupt.code}），已拒绝${action}；原文件保留`);
+  }
+  return state;
+}
+
 function truncateLineUnlocked({ memberDir, sessionId, fromMessageId, reason = 'truncate' }) {
   const loaded = loadActiveLine(memberDir, sessionId);
   const { state, lineId, canonical, indexes, messages } = loaded;
+  assertConversationUsable(state, '截断');
   const targetId = String(fromMessageId ?? '').trim();
   const position = messages.findIndex((message) => message._mid === targetId);
   if (position < 0) throw new ConversationError('MESSAGE_NOT_IN_ACTIVE_LINE', `当前活动历史里没有这条消息：${targetId}`);
+  // 不切断 assistant(tool_calls) → tool 的配对：必要时把切点再往前退。
+  const safeLength = safePrefixLength(messages, position);
+  const trimmedDangling = position - safeLength;
   const line = lineOf(state, lineId);
-  const nextBase = indexes.slice(0, position);
+  const nextBase = indexes.slice(0, safeLength);
   line.baseRefs = nextBase;
   line.startIndex = canonical.length;
   const saved = saveConversation(memberDir, sessionId, state);
-  appendControl(memberDir, sessionId, { type: 'truncate', lineId, fromMessageId: targetId, reason, baseRefCount: nextBase.length, startIndex: canonical.length, removedActive: indexes.length - position });
+  appendControl(memberDir, sessionId, { type: 'truncate', lineId, fromMessageId: targetId, reason, baseRefCount: nextBase.length, startIndex: canonical.length, removedActive: indexes.length - safeLength, ...(trimmedDangling > 0 ? { trimmedDangling } : {}) });
   return {
     ok: true,
     lineId,
     fromMessageId: targetId,
-    removedActive: indexes.length - position,
-    remainingActive: position,
+    removedActive: indexes.length - safeLength,
+    remainingActive: safeLength,
+    trimmedDangling,
     state: saved,
   };
 }
@@ -208,17 +264,21 @@ export async function createBranch({ memberDir, sessionId, fromMessageId, title 
   return withConversationLock(memberDir, sessionId, () => {
     const loaded = loadActiveLine(memberDir, sessionId);
     const { state, lineId: parentLineId, canonical, indexes, messages } = loaded;
+    assertConversationUsable(state, '创建分支');
     const targetId = String(fromMessageId ?? '').trim();
     const position = messages.findIndex((message) => message._mid === targetId);
     if (position < 0) throw new ConversationError('MESSAGE_NOT_IN_ACTIVE_LINE', `当前活动历史里没有这条消息：${targetId}`);
+    // 分支前缀同样不能切断 tool_calls 配对：必要时把 fork 点往前退。
+    const safeLength = safePrefixLength(messages, position + 1);
+    const forkMessage = messages[safeLength - 1] ?? messages[position];
     const lineId = `b-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
     if (!LINE_ID_RE.test(lineId)) throw new ConversationError('BAD_LINE_ID', lineId);
-    const baseRefs = indexes.slice(0, position + 1);
+    const baseRefs = indexes.slice(0, safeLength);
     state.lines[lineId] = {
       id: lineId,
       parentLineId,
-      forkMessageId: targetId,
-      forkIndex: position + 1,
+      forkMessageId: forkMessage._mid,
+      forkIndex: safeLength,
       title: String(title ?? '').slice(0, 80),
       createdAt: new Date().toISOString(),
       status: 'active',
@@ -227,14 +287,15 @@ export async function createBranch({ memberDir, sessionId, fromMessageId, title 
     };
     state.activeLineId = lineId;
     const saved = saveConversation(memberDir, sessionId, state);
-    appendControl(memberDir, sessionId, { type: 'branch', lineId, parentLineId, fromMessageId: targetId, forkIndex: position + 1, baseRefCount: baseRefs.length });
-    return { ok: true, lineId, parentLineId, forkMessageId: targetId, forkIndex: position + 1, baseRefCount: baseRefs.length, state: saved };
+    appendControl(memberDir, sessionId, { type: 'branch', lineId, parentLineId, fromMessageId: forkMessage._mid, forkIndex: safeLength, baseRefCount: baseRefs.length, ...(safeLength < position + 1 ? { trimmedDangling: position + 1 - safeLength } : {}) });
+    return { ok: true, lineId, parentLineId, forkMessageId: forkMessage._mid, forkIndex: safeLength, baseRefCount: baseRefs.length, trimmedDangling: position + 1 - safeLength, state: saved };
   });
 }
 
 export async function switchLine({ memberDir, sessionId, lineId }) {
   return withConversationLock(memberDir, sessionId, () => {
     const state = loadConversation(memberDir, sessionId);
+    assertConversationUsable(state, '切换分支');
     const target = state.lines[String(lineId ?? '')];
     if (!target || target.status === 'deleted') throw new ConversationError('LINE_NOT_FOUND', `会话行不存在：${lineId}`);
     state.activeLineId = target.id;
@@ -247,54 +308,36 @@ export async function switchLine({ memberDir, sessionId, lineId }) {
 export async function deleteLine({ memberDir, sessionId, lineId }) {
   return withConversationLock(memberDir, sessionId, () => {
     const state = loadConversation(memberDir, sessionId);
+    assertConversationUsable(state, '删除分支');
     const id = String(lineId ?? '');
     if (id === 'main') throw new ConversationError('LINE_MAIN_PROTECTED', 'main 行不能删除');
     const target = state.lines[id];
     if (!target) throw new ConversationError('LINE_NOT_FOUND', `会话行不存在：${id}`);
     target.status = 'deleted';
+    // 子分支不跟着作废：把它们的父指针改挂到被删行的父级（它们的 baseRefs 是独立副本，仍然可用）。
+    const reparented = [];
+    for (const other of Object.values(state.lines)) {
+      if (other.id === id || other.status === 'deleted') continue;
+      if (other.parentLineId === id) { other.parentLineId = target.parentLineId ?? 'main'; reparented.push(other.id); }
+    }
     if (state.activeLineId === id) state.activeLineId = 'main';
     const saved = saveConversation(memberDir, sessionId, state);
-    appendControl(memberDir, sessionId, { type: 'delete_line', lineId: id });
-    return { ok: true, lineId: id, activeLineId: saved.activeLineId, state: saved };
+    appendControl(memberDir, sessionId, { type: 'delete_line', lineId: id, ...(reparented.length ? { reparented } : {}) });
+    return { ok: true, lineId: id, activeLineId: saved.activeLineId, reparented, state: saved };
   });
 }
 
 /**
  * 同一会话的 Conversation State 写入锁（跨进程：面板与内核进程可能同时改同一会话的行状态）。
- * 与 Context State 的锁分开（不同文件），等待用 setTimeout 不阻塞事件循环。
+ * 与 Context State 的锁分开（不同文件）；实现见 kernel/lockfile.mjs（owner token / 心跳 / 安全回收）。
  */
 export async function withConversationLock(memberDir, sessionId, fn, { timeoutMs = 3000, staleMs = 20000 } = {}) {
-  const dir = path.join(memberDir, 'sessions');
-  await fs.promises.mkdir(dir, { recursive: true });
-  const lockFile = path.join(dir, `${assertSessionId(sessionId)}.conversation.lock`);
-  const started = Date.now();
-  let handle = null;
-  for (;;) {
-    try {
-      handle = await fs.promises.open(lockFile, 'wx');
-      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
-      break;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      try {
-        const stat = await fs.promises.stat(lockFile);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          await fs.promises.rm(lockFile, { force: true });
-          continue;
-        }
-      } catch { /* 锁刚好被释放 */ }
-      if (Date.now() - started > timeoutMs) {
-        throw new ConversationError('CONVERSATION_LOCKED', '同一会话的状态正在被另一个进程修改，稍后再试');
-      }
-      await new Promise((resolve) => { const timer = setTimeout(resolve, 25); timer.unref?.(); });
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    try { await handle?.close(); } catch { /* ignore */ }
-    try { await fs.promises.rm(lockFile, { force: true }); } catch { /* ignore */ }
-  }
+  const lockFile = path.join(memberDir, 'sessions', `${assertSessionId(sessionId)}.conversation.lock`);
+  return withFileLock(lockFile, fn, {
+    timeoutMs,
+    staleMs,
+    onLocked: () => new ConversationError('CONVERSATION_LOCKED', '同一会话的状态正在被另一个进程修改，稍后再试'),
+  });
 }
 
 /** 会话行摘要（给 API / UI 列表用）。 */

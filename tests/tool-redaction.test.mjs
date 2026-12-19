@@ -73,7 +73,7 @@ test('runTurn：事件与日志里的敏感参数打码，工具实际收到的�
 
   try {
     await runTurn({
-      member: { id: 'm1', name: '测试委员' },
+      member: { id: 'm1', name: '测试委员', profile: { permissionLevel: 'user' } },
       memberDir,
       sessionId: 's-redact',
       text: '跑一下',

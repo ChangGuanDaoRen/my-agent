@@ -135,8 +135,8 @@ test('规划模式与记忆背景进提示词；MCP 相同自述去重', async (
   assert.match(text, /规划阶段/);
   assert.equal(meta.researchPlan, 'research');
   const central = await composeSystemPrompt({ member: { id: 'c', kind: 'central' }, memberDir, sessionId: 's-c', root, runtime, text: '问题', planMode: true });
-  assert.equal(central.text.includes('当前模式：研究规划'), false, '中央委员没有研究规划模式');
-  assert.equal(central.meta.researchPlan, null);
+  assert.match(central.text, /当前模式：研究规划/, '研究规划是会话模式，对所有委员可用');
+  assert.equal(central.meta.researchPlan, 'research');
   assert.match(text, /## 记忆背景/);
   assert.match(text, /记忆摘要/);
   assert.match(text, /### a、b/);

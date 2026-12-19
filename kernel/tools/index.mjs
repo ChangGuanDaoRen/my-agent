@@ -25,12 +25,11 @@ export function createHostTools({
 } = {}) {
   const tools = [];
 
-  // 文件工具：所有委员全盘读（秘密目录在 filesystem 入口拒绝）；写边界由类型×权限档位决定。
-  // 中央委员 / 受限特派委员只能写中央区域；user/admin 特派委员可写全盘（仍排除秘密目录）。
+  // 文件工具：所有委员全盘读（秘密目录在 filesystem 入口拒绝）；写边界只由四档权限决定。
+  // 受限制/可执行档没有内置写（write/edit 也被 isToolAllowedForMember 过滤掉）；用户/管理员档可写全盘（仍排除秘密目录）。
+  // 调用方可能仍传入旧的 writeRoot/writeRoots（旧 member.json 上可能还留着 C:/central 或旧授权目录）——一律不信，只认 permissionPolicyOf。
   const policy = permissionPolicyOf(member);
-  const explicitRoots = (Array.isArray(writeRoots) ? writeRoots : []).filter(Boolean);
-  if (explicitRoots.length === 0 && writeRoot) explicitRoots.push(writeRoot);
-  const resolvedRoots = policy.allowAnyWrite ? [] : (explicitRoots.length > 0 ? explicitRoots : policy.writeRoots);
+  const resolvedRoots = policy.allowAnyWrite ? [] : policy.writeRoots;
   const files = createFileTools({
     writeRoot: resolvedRoots[0] ?? '',
     writeRoots: resolvedRoots,
@@ -135,13 +134,15 @@ export function createHostTools({
         writableRoots: resolvedRoots,
         writeUnrestricted: policy.allowAnyWrite,
         directExec: policy.directExec,
+        toolkit: policy.toolkit,
         toolkitRequiredForWorkspace: policy.toolkitRequiredForWorkspace,
         researchPlanning: policy.researchPlanning,
-        note: member.kind === 'dispatched'
-          ? (policy.permissionLevel === 'restricted'
-            ? '受限档位：读取全盘（秘密目录除外），中央区域可直接写；工作区里的项目修改与命令执行必须通过 Toolkit 能力完成。'
-            : `特派委员 ${policy.permissionLevel} 档位：以当前 Windows 身份长期运行；读取全盘（秘密目录除外），可写除秘密目录外的路径，可直接使用 process_run 或选择 Toolkit。`)
-          : '中央委员：读取全盘（秘密目录除外），写入限于中央区域；不是总调度器，不拥有研究规划模式。',
+        note: {
+          restricted: '受限制档：读取全盘（秘密目录除外）＋读类 MCP 工具；其余工具（写文件、执行命令、agent-toolkit 等）均不可用。',
+          executable: '可执行档：在受限制档基础上，已连接 agent-toolkit 且注册了工作区时，可在注册工作区使用 agent-toolkit 全部工具。',
+          user: '用户档：以当前 Windows 用户身份运行，是用户的化身；在用户授权下可使用内置写、process_run 与全部已接 MCP（秘密目录除外）。',
+          admin: '管理员档：同用户档，并以管理员提升进程长期运行（UAC 确认后开启）。',
+        }[policy.permissionLevel],
       }, null, 2);
     },
   });

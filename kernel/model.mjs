@@ -131,6 +131,7 @@ export function loadModel(member, options = {}) {
     // 这一轮按哪个角色选的（没有就空）：写进事件与用量，事后能查「这活是谁干的」
     role: role || null,
     // 思考档位最终怎么发：由 provider 类型与它自己的声明决定，不按模型名字到处 if。
+    thinkingMode: wire.thinkingMode,
     thinkingType: wire.thinkingType,
     thinking: wire.thinking,
     reasoningEffort: wire.reasoningEffort,
@@ -166,12 +167,13 @@ function resolveThinking({ provider, providerName, model, level, levelMap }) {
     || provider.capabilities?.reasoningContent === true
     || (provider.reasoningContent !== false && deepseek);
   if (mode === 'deepseek') {
-    if (level === '') return { thinkingType: undefined, thinking: undefined, reasoningEffort: undefined, reasoningContent };
-    if (level === 'off') return { thinkingType: 'disabled', thinking: undefined, reasoningEffort: undefined, reasoningContent };
+    if (level === '') return { thinkingMode: mode, thinkingType: undefined, thinking: undefined, reasoningEffort: undefined, reasoningContent };
+    if (level === 'off') return { thinkingMode: mode, thinkingType: 'disabled', thinking: undefined, reasoningEffort: undefined, reasoningContent };
     // 档位以模型声明为准；没声明或是 null（表示这一档不提供）时退回 DeepSeek 的标准映射
     const mapped = levelMap[level];
     const effort = typeof mapped === 'string' && mapped !== '' ? mapped : (DEEPSEEK_EFFORT[level] ?? 'high');
     return {
+      thinkingMode: mode,
       thinkingType: 'enabled',
       thinking: undefined,
       reasoningEffort: typeof effort === 'string' && effort !== '' ? effort : undefined,
@@ -181,6 +183,7 @@ function resolveThinking({ provider, providerName, model, level, levelMap }) {
   if (mode === 'llama') {
     const off = level === 'off';
     return {
+      thinkingMode: mode,
       thinkingType: undefined,
       thinking: model.thinking === false ? false : (off ? false : undefined),
       reasoningEffort: undefined,
@@ -192,6 +195,7 @@ function resolveThinking({ provider, providerName, model, level, levelMap }) {
   if (level && level !== 'off') effort = levelMap[level] === undefined ? level : levelMap[level];
   else effort = typeof levelMap.off === 'string' ? levelMap.off : undefined;
   return {
+    thinkingMode: mode,
     thinkingType: undefined,
     thinking: undefined,
     reasoningEffort: typeof effort === 'string' && effort !== '' ? effort : undefined,

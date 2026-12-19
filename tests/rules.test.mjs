@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadRules, renderRules, resolveRulesRoot } from '../kernel/prompt/rules.mjs';
+import { loadRules, renderRules, resolveRulesRoot, CODE_ROOT } from '../kernel/prompt/rules.mjs';
+import { resolveSkillsRoot } from '../kernel/prompt/skills.mjs';
 
 const roots = [];
 after(() => { for (const dir of roots) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} } });
@@ -109,4 +110,30 @@ test('目录化 hosts/<host>/*.md 按文件名加载；data/rules.json 可禁用
   assert.deepEqual(filtered.files.filter((f) => f.scope === 'global').map((f) => f.file), ['00-a.md']);
   assert.deepEqual(filtered.files.filter((f) => f.scope === 'host').map((f) => f.file), ['00-host.md']);
   assert.equal(filtered.skipped.length, 2);
+});
+
+test('MY_AGENT_HOME 等于仓库根时，规则与技能回退到同级 agent-rules / agent-skills（生产真实组合）', () => {
+  const oldHome = process.env.MY_AGENT_HOME;
+  const oldRulesDir = process.env.MY_AGENT_RULES_DIR;
+  const oldSkillsDir = process.env.MY_AGENT_SKILLS_DIR;
+  try {
+    // runner.mjs 与 run.mjs 在生产里就是这么设的：MY_AGENT_HOME = 仓库根，并显式以它为 root 传给 composer。
+    process.env.MY_AGENT_HOME = CODE_ROOT;
+    delete process.env.MY_AGENT_RULES_DIR;
+    delete process.env.MY_AGENT_SKILLS_DIR;
+    const root = process.env.MY_AGENT_HOME;
+    assert.equal(resolveRulesRoot({ root }), path.resolve(CODE_ROOT, '..', 'agent-rules'));
+    // skillsContainer 会识别标准 <repo>/skills 子目录，返回真正的技能容器目录。
+    const skillsRepo = path.resolve(CODE_ROOT, '..', 'agent-skills');
+    const skillsContainerPath = path.join(skillsRepo, 'skills');
+    const expectSkills = fs.existsSync(skillsContainerPath) ? skillsContainerPath : skillsRepo;
+    assert.equal(resolveSkillsRoot({ root }), expectSkills);
+    // 不传 root 的旧调用路径也应一致（不能出现「传 root 走 data/、不传走同级」的分裂）。
+    assert.equal(resolveRulesRoot(), path.resolve(CODE_ROOT, '..', 'agent-rules'));
+    assert.equal(resolveSkillsRoot(), expectSkills);
+  } finally {
+    if (oldHome === undefined) delete process.env.MY_AGENT_HOME; else process.env.MY_AGENT_HOME = oldHome;
+    if (oldRulesDir === undefined) delete process.env.MY_AGENT_RULES_DIR; else process.env.MY_AGENT_RULES_DIR = oldRulesDir;
+    if (oldSkillsDir === undefined) delete process.env.MY_AGENT_SKILLS_DIR; else process.env.MY_AGENT_SKILLS_DIR = oldSkillsDir;
+  }
 });

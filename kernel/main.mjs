@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runTurn, createRuntime } from './agent.mjs';
 import { buildMcpServers } from './mcp-servers.mjs';
+import { runtimeFingerprint } from './runtime-fingerprint.mjs';
 import { sessionExecutionContext, executionCwd } from './execution-context.mjs';
 // 模型配置解析搬到 model.mjs（2026-12-13）：服务端旁白也要同一套，留两份会漂。
 import { loadModel } from './model.mjs';
@@ -73,6 +74,8 @@ async function serve(memberDir) {
   const runtimeFor = async (member, emitTurn) => {
     // 写目录、工作目录变了也要重建：工具在创建时就把这些根路径捕获了。
     const key = JSON.stringify({
+      // 源码指纹：kernel 代码改了就重建 runtime，避免常驻进程继续跑旧代码。
+      code: runtimeFingerprint(),
       mcp: member.mcp,
       mcpServers: member.mcpServers,
       workshop: member.workshop,
@@ -83,7 +86,6 @@ async function serve(memberDir) {
       cwd: member.cwd,
       executionContext: member.executionContext ?? null,
       profile: member.profile ?? null,
-      kind: member.kind ?? null,
     });
     if (runtime && runtime.key === key) return runtime.value;
     if (runtime) runtime.value.close();
