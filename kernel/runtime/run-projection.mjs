@@ -39,6 +39,7 @@ export const RUN_EVENT_TYPES = Object.freeze([
   'step/waiting',
   'model/generation_completed',
   'action/proposed',
+  'action/awaiting_approval',
   'action/dispatch_started',
   'action/dispatched',
   'action/not_dispatched',
@@ -87,6 +88,7 @@ const STEP_EVENT_STATUS = Object.freeze({
 
 const ACTION_EVENT_STATUS = Object.freeze({
   'action/proposed': 'proposed',
+  'action/awaiting_approval': 'awaiting_approval',
   'action/dispatch_started': 'dispatching',
   'action/dispatched': 'dispatched',
   'action/not_dispatched': 'not_dispatched',

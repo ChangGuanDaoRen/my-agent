@@ -6,6 +6,7 @@ import { isToolAllowedForMember, isPlanAllowed, isParallelReadOnly } from '../mc
 import { defaultHookRegistry } from '../hooks.mjs';
 import { resultDigest } from '../tool-journal.mjs';
 import { redactSensitiveText } from '../execution-context.mjs';
+import { evaluateActionPolicy, approvalMatchesAction, actionFingerprintOf } from './action-policy.mjs';
 import { appendEvent } from '../session.mjs';
 import { scrubToolInput } from './message-utils.mjs';
 import {
@@ -81,6 +82,7 @@ export function createActionExecutor({
   planMode = false, planStage = 'research', signal = null,
   hooks = defaultHookRegistry, onObservationReady,
   onActionEvent = null, onObservationRecorded = null, onStepEvent = null, onActionResultPersisted = null,
+  onApprovalRequired = null, onApprovalInvalidated = null,
 } = {}) {
   const journalOwnerTurnId = journalTurnId ?? turnId;
   if (!toolJournal) throw new Error('ACTION_EXECUTOR_NO_JOURNAL');
@@ -119,7 +121,7 @@ export function createActionExecutor({
     return createActionForRequest({ ...payload, runId: payload?.runId ?? runId, turnId: payload?.turnId ?? turnId });
   }
 
-  async function dispatch(record) {
+  async function dispatch(record, dispatchOptions = {}) {
     if (!record || typeof record !== 'object') throw new Error('ACTION_RECORD_INVALID');
     const callId = record.providerCallId;
     const toolStartedAt = Date.now();
@@ -181,6 +183,58 @@ export function createActionExecutor({
     }
     if (planMode && !isPlanAllowed(tool, { stage: planStage })) {
       return preDispatchFailure(`TOOL_POLICY_DENIED:研究规划模式禁止该工具：${record.toolName}`);
+    }
+
+    // Phase 5.2：Policy Evaluation（allow / deny / require_approval）。审批通过也只是允许进入派发前重新校验。
+    const evaluation = evaluateActionPolicy({
+      member, tool, toolName: record.toolName, allowedTools: allowed, allTools: all, planMode, planStage,
+    });
+    if (evaluation.effect === 'deny') {
+      const invalid = dispatchOptions.approval ?? record.approval ?? null;
+      if (invalid && ['pending', 'approved'].includes(invalid.status) && typeof onApprovalInvalidated === 'function') {
+        try { await onApprovalInvalidated({ record, approval: invalid, reason: evaluation.reason, evaluation }); } catch { /* 失效记录失败不改变拒绝 */ }
+      }
+      return preDispatchFailure(`${evaluation.code ?? 'TOOL_POLICY_DENIED'}:${evaluation.reason}`);
+    }
+    let effectiveApproval = dispatchOptions.approval ?? record.approval ?? null;
+    if (evaluation.effect === 'require_approval') {
+      if (effectiveApproval) {
+        const check = approvalMatchesAction(effectiveApproval, record.action);
+        if (!check.ok) {
+          if (['pending', 'approved'].includes(effectiveApproval.status) && typeof onApprovalInvalidated === 'function') {
+            try { await onApprovalInvalidated({ record, approval: effectiveApproval, reason: check.reason, check, evaluation }); } catch { /* ignore */ }
+          }
+          return preDispatchFailure(`APPROVAL_INVALID:${check.code}:${check.reason}`);
+        }
+        // 已批准且指纹一致：继续派发；恢复后的当前 Policy/Permission 已在上面重新校验。
+        toolJournal.setCall(callId, { ...baseJournal, state: 'prepared', status: 'prepared', actionState: 'awaiting_approval', approvalId: effectiveApproval.approvalId });
+      } else {
+        // 进入等待：Action awaiting_approval 事件先落盘，再创建/持久化 Approval，由 Coordinator 接管 Run waiting。
+        safeTransitionAction(record, 'awaiting_approval', { at: nowIso() });
+        toolJournal.setCall(callId, { ...baseJournal, state: 'prepared', status: 'prepared', actionState: 'awaiting_approval' });
+        if (typeof onActionEvent === 'function') await onActionEvent('action/awaiting_approval', record);
+        let approval = null;
+        if (typeof onApprovalRequired === 'function') {
+          approval = await onApprovalRequired({ record, action: record.action, tool, evaluation });
+        }
+        if (!approval || !approval.approvalId) {
+          throw Object.assign(new Error('APPROVAL_MANAGER_REQUIRED:需要审批但未创建 Approval'), { code: 'APPROVAL_MANAGER_REQUIRED' });
+        }
+        record.approval = approval;
+        record.approvalId = approval.approvalId;
+        toolJournal.setCall(callId, {
+          ...baseJournal, state: 'prepared', status: 'prepared', actionState: 'awaiting_approval',
+          approvalId: approval.approvalId, actionFingerprint: approval.actionFingerprint,
+        });
+        throw Object.assign(new Error(`ACTION_AWAITING_APPROVAL:${record.toolName}`), {
+          code: 'ACTION_AWAITING_APPROVAL', approval, record, toolName: record.toolName,
+        });
+      }
+    } else if (effectiveApproval && ['pending', 'approved'].includes(effectiveApproval.status) && typeof onApprovalInvalidated === 'function') {
+      // 当前策略已不需要审批且允许：记录保留，不阻断；只有仍被拒绝时才失效（上面的 deny 分支）。
+    }
+    if (effectiveApproval?.approvalId) {
+      toolJournal.setCall(callId, { ...baseJournal, state: 'prepared', status: 'prepared', actionState: record.action.status, approvalId: effectiveApproval.approvalId });
     }
 
     await hooks.run('beforeToolCall', { callId, tool: record.toolName });

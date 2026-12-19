@@ -32,6 +32,8 @@ import { messagesForWire, scrubToolInput, callFingerprint } from './message-util
 import { noteToolMessage, journalToolMessage } from './tool-result.mjs';
 import { createRunPersistence } from './run-persistence.mjs';
 import { createCheckpointForRun } from './checkpoint-store.mjs';
+import { createInterruptionWait } from './interruption-runtime.mjs';
+import { createApprovalRequest, invalidateApproval } from './approval-manager.mjs';
 
 // 保持用户要求：不设全局步数/重复/连续上限（保留常量名便于查阅）。
 export const DEFAULT_MAX_STEPS = Infinity;
@@ -174,6 +176,7 @@ export async function runCoordinator(options = {}) {
   let lastUsage = null;
   let firstTokenAt = null;
   let turnError = null;
+  let waitingReason = null;
   let stepSequence = 0;
   let currentModelStep = null;
   let pendingRecords = new Map();
@@ -622,6 +625,22 @@ export async function runCoordinator(options = {}) {
       onStepEvent: async (type, record) => { await persistStepEvent(record.step, type); },
       onObservationRecorded: async ({ observation, record }) => { await persistObservationEvent(observation, record); },
       onActionResultPersisted: async ({ record }) => { await persistActionEvent('action/result_persisted', record); },
+      onApprovalRequired: async ({ record, tool, evaluation }) => {
+        const result = await createApprovalRequest({
+          memberDir, sessionId, runId: run.runId, action: record.action, member: turnMember, tool,
+          policy: evaluation, planMode, planStage, requestedBy: 'policy', persistence, now: nowIso(),
+        });
+        record.approval = result.approval;
+        record.approvalId = result.approval.approvalId;
+        return result.approval;
+      },
+      onApprovalInvalidated: async ({ record, approval, reason }) => {
+        if (!approval?.approvalId) return;
+        try {
+          const result = await invalidateApproval({ memberDir, sessionId, runId: run.runId, approvalId: approval.approvalId, reason: reason ?? 'invalidated' });
+          record.approval = result.approval;
+        } catch { /* 审批失效事件失败不掩盖当前拒绝 */ }
+      },
     });
 
     try {
@@ -791,6 +810,56 @@ export async function runCoordinator(options = {}) {
         await maybeCheckpoint('after_actions', { resumeInfo: { kind: 'model_loop' } });
       }
     } catch (error) {
+      if (error?.code === 'ACTION_AWAITING_APPROVAL' && error.approval && error.record) {
+        loopHandled = true;
+        // Phase 5.2：策略 require_approval → Action awaiting_approval（已由 ActionExecutor 落盘）
+        // → Approval 已持久化 → Interruption 文件/事件 → Run waiting → Checkpoint。
+        const approval = error.approval;
+        const waitRecord = error.record;
+        const waited = await createInterruptionWait({
+          memberDir, sessionId, runId: run.runId, memberId, stepId: waitRecord.step.stepId,
+          kind: 'approval', reason: `等待审批：${waitRecord.toolName}`,
+          requestedBy: 'policy',
+          payload: {
+            approvalId: approval.approvalId, actionId: waitRecord.action.actionId,
+            tool: waitRecord.toolName, actionFingerprint: approval.actionFingerprint,
+            policyVersion: approval.policyVersion,
+          },
+          now: nowIso(),
+        });
+        persistence = waited.persistence;
+        run = waited.run;
+        waitingReason = 'approval';
+        await maybeCheckpoint('waiting', {
+          resumeInfo: {
+            kind: 'interruption', interruptionKind: 'approval',
+            interruptionId: waited.interruption.interruptionId,
+            approvalId: approval.approvalId, actionId: waitRecord.action.actionId,
+            actionStepId: waitRecord.step.stepId,
+          },
+        });
+        if (toolJournal && !toolJournalFinished) { toolJournalFinished = true; try { toolJournal.finish('waiting'); } catch { /* ignore */ } }
+        adapter.emit({
+          type: 'status', phase: 'interruption_waiting', waitingReason: 'approval',
+          interruptionId: waited.interruption.interruptionId, approvalId: approval.approvalId,
+          runId: run.runId, turnId, stepId: waitRecord.step.stepId, actionId: waitRecord.action.actionId,
+        });
+        adapter.emit({
+          type: 'approval_requested', approval, interruption: waited.interruption,
+          waitingReason: 'approval', runId: run.runId, turnId, sessionId,
+          stepId: waitRecord.step.stepId, actionId: waitRecord.action.actionId,
+        });
+        appendEvent(memberDir, sessionId, {
+          type: 'approval/requested', approvalId: approval.approvalId, interruptionId: waited.interruption.interruptionId,
+          actionId: waitRecord.action.actionId, tool: waitRecord.toolName, turnId, runId: run.runId,
+        });
+        return {
+          ok: true, waiting: true, waitingReason: 'approval', answer: '',
+          run, interruption: waited.interruption, approval,
+          steps, actions: actionRecords.map((record) => record.action), observations,
+          runContext: context, context: null,
+        };
+      }
       loopHandled = true;
       // 补齐未回填的 tool_call，保持 assistant(tool_calls) 与 tool 结果成对。
       // 未派发 → not_dispatched；已派发未确认 → outcome_unknown（绝不写成「没有执行」）。
@@ -1014,7 +1083,7 @@ export async function runCoordinator(options = {}) {
       if (ownRuntime && active) { try { active.close(); } catch { /* ignore */ } }
       if (toolJournal && !toolJournalFinished) {
         toolJournalFinished = true;
-        try { toolJournal.finish(turnError ? 'failed' : (signal?.aborted ? 'cancelled' : 'completed')); } catch { /* 日志失败不覆盖主异常 */ }
+        try { toolJournal.finish(waitingReason ? 'waiting' : (turnError ? 'failed' : (signal?.aborted ? 'cancelled' : 'completed'))); } catch { /* 日志失败不覆盖主异常 */ }
       }
       if (!legacyTurnEnded) {
         legacyTurnEnded = true;
@@ -1022,7 +1091,8 @@ export async function runCoordinator(options = {}) {
           type: 'turn/end',
           turnId,
           runId: run.runId,
-          reason: turnError ? 'error' : 'completed',
+          reason: waitingReason ? 'waiting' : (turnError ? 'error' : 'completed'),
+          ...(waitingReason ? { waitingReason, waiting: true } : {}),
           error: turnError ?? undefined,
           durationMs: Date.now() - startedAt,
           firstTokenMs: firstTokenAt ? firstTokenAt - startedAt : null,
