@@ -64,14 +64,13 @@ async function serve(memberDir) {
   const readline = await import('node:readline');
   const rl = readline.createInterface({ input: process.stdin });
   let current = null; // { id, controller }
-  let lastSessionId = '';
   let runtime = null; // { key, value }：MCP 连接复用，配置变了才重建
   // 还没轮到的请求与已经点了停止的排队会话：stop 不能只找 current，
   // 两个会话同时发时，后一个还在队列里，也该被取消。
   const queuedSessions = new Set();
   const canceledSessions = new Set();
 
-  const runtimeFor = async (member, emitTurn) => {
+  const runtimeFor = async (member, emitTurn, sessionId) => {
     // 写目录、工作目录变了也要重建：工具在创建时就把这些根路径捕获了。
     const key = JSON.stringify({
       // 源码指纹：kernel 代码改了就重建 runtime，避免常驻进程继续跑旧代码。
@@ -91,7 +90,7 @@ async function serve(memberDir) {
     if (runtime) runtime.value.close();
     // createRuntime 里的 mcp_ready / mcp_failed / mcp_tool_conflict 是在「轮外」发的；
     // 不带 id 时 runner 在待办表里找不到收件人，事件直接丢掉——面板上一个 MCP 状态都看不到。
-    const value = await createRuntime({ member, memberDir, emit: emitTurn, getSessionId: () => lastSessionId });
+    const value = await createRuntime({ member, memberDir, emit: emitTurn, getSessionId: () => sessionId });
     runtime = { key, value };
     return value;
   };
@@ -117,7 +116,6 @@ async function serve(memberDir) {
       return;
     }
 
-    lastSessionId = sessionId;
     const controller = new AbortController();
     current = { id, sessionId, controller };
     // 这一轮所有往外发的事件都要带 id，否则 runner 路由不到发起者。
@@ -128,7 +126,7 @@ async function serve(memberDir) {
       const executionContext = sessionExecutionContext(member, sessionId);
       member.executionContext = executionContext;
       member.mcpServers = buildMcpServers({ member, memberDir, catalog: readJson(path.join(ROOT, 'data', 'mcp.json'), {}), root: ROOT, executionContext });
-      const active = await runtimeFor(member, emitTurn);
+      const active = await runtimeFor(member, emitTurn, sessionId);
       emit({ id, type: 'session', sessionId, cwd: executionCwd({ member, executionContext }) });
       if (text.trim() === '' && attachments.length === 0) throw new Error('EMPTY_PROMPT');
       await runTurn({

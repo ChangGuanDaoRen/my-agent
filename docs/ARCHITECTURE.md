@@ -164,3 +164,11 @@ my-agent（Agent Host）
 ## Phase 1 领域模型（2026-12-19）
 
 - 核心领域合同与旧数据兼容规则见 `docs/PHASE1-DOMAIN-MODEL.md`，ADR 见 `docs/adr/`，纯领域模块在 `kernel/domain/`（不依赖存储/模型/MCP/Toolkit）。本阶段只冻结对象/ID/状态机/事件映射，不改变运行路径与持久化方式。
+
+## Phase 2：Run Coordinator 与 Agent Loop 分离（2026-12-19）
+
+- 真实主执行路径由 `kernel/runtime/run-coordinator.mjs` 驱动：每次 Turn 创建一个 Primary Run（规范 `run-<uuid>`），管理 Run 内递增的 `model_generation` / `action_execution` Step，调用 `kernel/runtime/agent-loop.mjs` 做单次模型生成，再把结构化 Action Requests 交给 `kernel/runtime/action-executor.mjs`。
+- `agent-loop.mjs` 只消费模型流并形成 `assistantMessage` / `actionRequests`（含模型原始 `providerCallId`、解析后的 args 与 argsError）；不执行工具、不写 Tool Journal、不做权限授权、不创建 Step 或推进 Run。
+- `action-executor.mjs` 生成规范 `actionId` 并保留 `providerCallId`，绑定 Run/Action Execution Step，执行前复核四档权限与研究规划白名单，调用现有工具实现，用 Tool Journal 记录 `dispatching → dispatched → result_received → result_persisted`（取消/未知 `cancel_requested → outcome_unknown`，禁止自动重派发），把结果/错误/未知结果转换为独立 Observation，并由 Coordinator 回调在 `result_received` 后写模型历史。
+- `run-context.mjs` 提供 invocation-scoped RunContext（显式 member/session/turn/run/permission/mode/stage/executionContext/runtime/model/signal/emitter；`getSessionId` 捕获当前 Session）；`kernel/main.mjs` 不再使用 `lastSessionId` 全局变量。单委员串行队列、Host Drain、Context/Prompt/Budget 与 Gateway 策略保持不变。
+- `legacy-event-adapter.mjs` 保持 NDJSON/SSE 旧字段兼容：旧 `callId` 始终是模型 `providerCallId`，`actionId`/`observationId` 只作新字段；工具 `stepId` 为 Action Execution Step 的规范 ID，旧数字 `step` 继续传给 UI。`kernel/agent.mjs` 成为兼容薄入口，`runTurn()` 委托 `runCoordinator()` 返回答案；详细结果、领域对象与兼容方案见 `docs/PHASE2-IMPLEMENTATION.md` 与 ADR-006～008。

@@ -83,7 +83,10 @@ export function parseLegacyToolJournal(raw) {
     const callId = typeof entry.callId === 'string' && entry.callId !== '' ? entry.callId : key;
     if (typeof callId !== 'string' || callId === '') fail('DOMAIN_INVALID_ID', 'Tool Journal callId 不能为空', { field: 'callId' });
     const legacyState = entry.state;
-    const actionState = mapLegacyToolState(legacyState, { status: entry.status });
+    // 新 Tool Journal 可同时保存 actionId/actionState（例如预派发拒绝：Action not_dispatched，旧日志 failed_confirmed）。
+    // 旧日志没有这些字段时仍走显式状态映射；有合法 actionState 时优先保留执行层的精确 Action 状态。
+    const hasStoredActionState = typeof entry.actionState === 'string' && ACTION_STATES.includes(entry.actionState);
+    const actionState = hasStoredActionState ? entry.actionState : mapLegacyToolState(legacyState, { status: entry.status });
     const copy = clone(entry);
     calls.push({
       ...copy,
