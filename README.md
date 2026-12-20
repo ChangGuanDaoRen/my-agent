@@ -38,7 +38,7 @@ npm run ui:check          # 面板界面冒烟（连接共享 Chrome 的 CDP 923
 3. `kernel/prompt/composer.mjs` 每轮现场组装系统提示词：
    - 人格与核心记忆（`data/members/<id>/persona.md` + `memory/core.md`，Host 内部读取，不再起 persona MCP）；
    - 规则（`agent-rules/global/*.md` → `hosts/my-agent/*.md` 或旧 `hosts/my-agent.md` → 当前项目 `AGENTS.md`，可按 `data/rules.json` 禁用，每轮现读）；
-   - 上下文（时间/系统、任务级执行上下文: 工作区/cwd/资源/环境变量名、可写范围/已接 MCP、工作流引擎使用说明、brief.md、remember 与 memory 说明、`data/preferences.md`）；
+   - 上下文（时间/系统、任务级执行上下文: 工作区/cwd/资源/环境变量名、可写范围/已接 MCP、工作流引擎使用说明、brief.md、remember 与 memory 说明）；
    - Skill 索引（只给 name + description；全文由模型用 `skill_load` 按需读取，附加资料用 `skill_read_reference`）；
    - MCP 服务自述（仅能力说明；去重合并；失败或已禁用服务不注入；不当作规则或授权）；
    - 每轮记忆背景（仅当连接了 memory MCP）、长任务交接、Goal/Strategy/Plan 摘要、规划模式（Goal Discovery）提示。
@@ -53,7 +53,7 @@ npm run ui:check          # 面板界面冒烟（连接共享 Chrome 的 CDP 923
 - 规则资产仓库带模板/校验：`agent-rules/scripts/validate.mjs`；`agent-skills/scripts/validate.mjs` 校验 Skill 目录与 frontmatter。
 - 每次组装都现场读取，不缓存，改完下一轮生效，不需要重启面板。规则文件符号链接/越界拒绝；缺失/空文件记录在 `meta.rulesErrors` 与 `rules_warning` 状态事件里，不假装已加载。
 - 规则是提示词行为约束；文件写入边界、真实路径校验、MCP 只读开关/审批/幂等/OUTCOME_UNKNOWN 由代码强制执行。
-- 用户偏好留在 `data/preferences.md`；人格在委员 `persona.md`；核心记忆在 `memory/core.md`；项目约束在各项目 `AGENTS.md`，都不混入全局 Rules。
+- 用户偏好放在 `agent-rules/global/70-user-preferences.md`（随全局规则加载）；人格在委员 `persona.md`；核心记忆在 `memory/core.md`；项目约束在各项目 `AGENTS.md`；后三样不混入全局 Rules。
 
 ## Skills
 
@@ -139,10 +139,10 @@ Goal/Strategy/Plan 的关系与边界（详见 `docs/GOALS.md`）：
 - 四档权限（不再分委员类型，一律中央委员）：`profile.permissionLevel` = restricted（受限制，默认：全盘读＋读类 MCP，其余工具均不可用）/ executable（可执行：在受限制基础上，已接 agent-toolkit 且注册工作区时可用其全部工具）/ user（用户：用户化身，可用内置写、process_run 与全部已接 MCP）/ admin（管理员：同用户档，走管理员提升进程，UAC 确认；主 Host 保持普通用户）。权限切换在委员页发送框「上下文」左侧按钮就地切换（也可在设置页、`POST /api/members/:id/permissions`）；切换需确认，有活动任务时拒绝。Toolkit Workspace 是任务执行资源，不是身份或 Windows 用户；旧 `workspaces` 仍兼容，多工作区任务由会话执行上下文给出，每个工作区一套执行引擎服务名（稳定由目录名决定）。
 - 面板路由：概览 `/`、委员页 `/member/<id>`、全局设置 `/settings`、统计 `/stats`；主要 API 覆盖委员/会话/模型/MCP/技能/记忆/上传；默认只监听 `127.0.0.1`，对外暴露需 `MY_AGENT_TOKEN`。
 - 模型配置在 `models.json`（用户文件，不进仓库），密钥从 vault 读取（`keyEnv`）；API Key 不进日志与响应。
-- **模型口径（2026-12-19 起）**：
-  - 只保留一个提供者 `ai-gateway-hub`（`http://127.0.0.1:18787/v1`，`keyEnv=AI_GATEWAY_HUB_API_KEY`）；默认与 `title` 均固定为 `workbuddy/deepseek-v4.1-flash`。既有委员的旧提供引用已迁移到网关（原 work-hub 模型按 `workbuddy/<原模型>` 映射，不存在对应的落到固定 Flash；备份在 `data/backups/model-gateway-*`）。
-  - 会话主循环由委员选择模型/思考档位（委员页模型按钮每次点击从网关 `/v1/models` 实时拉可用模型与 `reasoning_efforts`，刷新思考强度选项）。
-  - **除会话选择模型之外的模型调用一律固定 Gateway DeepSeek Flash + 最高思考档位**：旁白（`server/narrate.mjs`）、自动/重新生成会话标题（`server/session-title.mjs`，默认输出预算相应调到 512 token 给推理留余量）、上下文压缩摘要（Context Manager）、agent-toolkit（经 `AGENT_TOOLKIT_LLM_*` 注入）全部使用 `thinkingLevel=max`（发 `thinking:{type:'enabled'}` + `reasoning_effort:'max'`）。不随会话选择的反代内核/提供方切换；固定模型配置缺失时对应辅助功能失败/缺席，不退回会话模型。
+- **模型口径（2026-12-20 起）**：
+  - 只保留一个客户端提供者 `ai-gateway-hub`（`http://127.0.0.1:18787/v1`，`keyEnv=AI_GATEWAY_HUB_API_KEY`）；`models.json` 每个模型用 `gatewayProvider` 声明发给统一网关的顶层 `provider`。默认（会话回退）仍为 `deepseek-v4.1-flash`（`gatewayProvider=workbuddy`），`title` 与全部固定辅助用途改为 `hy4flash-free`（`gatewayProvider=workbuddy`，唯一思考档位 `high`）；请求体显式带三个字段 `provider`、`model`、`reasoning_effort`。旧版固定模型别名已删除，既有委员的模型已迁移（备份在 `data/backups/model-deepseek-migration-*`）。
+  - 会话主循环由委员选择提供者/模型/思考强度（发送框右侧依次为 提供者 → 模型名 → 思考强度 → 发送键；模型按钮每次点击从网关 `/v1/models` 实时拉可用模型与 `reasoning_efforts`，按所选网关提供者列出模型；同名模型按 `gatewayProvider` 选对应提供者的档位）。发送框左侧为加号附件以及排队、权限、上下文、研究规划按钮。
+  - **除会话选择模型之外的模型调用一律固定 Gateway `workbuddy/hy4flash-free`（唯一思考档位 `high`）**：旁白（`server/narrate.mjs`）、自动/重新生成会话标题（`server/session-title.mjs`）、上下文压缩摘要（Context Manager）、agent-toolkit（经 `AGENT_TOOLKIT_LLM_*` 注入，`thinkingSpec.provider=workbuddy`）全部使用 `thinkingLevel=high`（发 `provider:'workbuddy'`、`model:'hy4flash-free'`、`reasoning_effort:'high'`）。不随会话选择的反代内核/提供方切换；固定模型配置缺失时对应辅助功能失败/缺席，不退回会话模型。
 
 ## 第三轮安全与机制改动（2026-12-17）
 
@@ -197,7 +197,7 @@ kernel/
   mcp-servers.mjs / workshops.mjs
 server/                     HTTP 入口、API、runner、store、内置远程入口、cloudflared 租约客户端、旁白、统计
 public/                     面板静态资源（含 remote-login.html）
-data/                       本地数据（members / uploads / mcp.json / preferences / skills 配置；被 gitignore）
+data/                       本地数据（members / uploads / mcp.json / skills 配置；被 gitignore）
 tests/                      node:test 回归（Host 工具、Prompt/规则/技能、MCP Manager、会话、面板等）
 ```
 

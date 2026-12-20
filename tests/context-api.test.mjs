@@ -68,7 +68,7 @@ before(async () => {
     default: { provider: 'ctx-p', model: 'ctx-m' },
     providers: {
       'ctx-p': { baseURL: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: 'test-key', models: [{ id: 'ctx-m', contextWindow: 20000, maxTokens: 1000 }] },
-      'ai-gateway-hub': { baseURL: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: 'test-key', models: [{ id: 'workbuddy/deepseek-v4.1-flash', contextWindow: 128000, maxTokens: 1000, reasoning: true }] },
+      'ai-gateway-hub': { baseURL: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: 'test-key', models: [{ id: 'hy4flash-free', gatewayProvider: 'workbuddy', contextWindow: 128000, maxTokens: 1000, reasoning: true, thinkingLevelMap: { high: 'high' } }] },
     },
   }), 'utf8');
   store = await import('../server/store.mjs');
@@ -133,10 +133,11 @@ test('预览 → 指定区间压缩 → 原文不改写 → 展开原文 → 搜
   assert.equal(compact.status, 200, JSON.stringify(compact.data));
   assert.equal(compact.data.ok, true);
   const compactBody = summaryBodies.at(-1);
-  assert.equal(compactBody?.model, 'workbuddy/deepseek-v4.1-flash', '压缩摘要固定 Gateway DeepSeek Flash');
-  assert.deepEqual(compactBody?.thinking, { type: 'enabled' }, '压缩摘要固定最高思考（thinking enabled）');
-  assert.equal(compactBody?.reasoning_effort, 'max', '压缩摘要固定最高思考（reasoning_effort=max）');
-  assert.equal(compact.data.block.model, 'workbuddy/deepseek-v4.1-flash');
+  assert.equal(compactBody?.provider, 'workbuddy', '压缩摘要固定走网关提供者 workbuddy');
+  assert.equal(compactBody?.model, 'hy4flash-free', '压缩摘要固定 Gateway hy4flash-free');
+  assert.equal(compactBody?.thinking, undefined);
+  assert.equal(compactBody?.reasoning_effort, 'high', '压缩摘要固定思考档位 high');
+  assert.equal(compact.data.block.model, 'hy4flash-free');
   assert.equal(compact.data.block.fromId, 'm-1');
   assert.equal(compact.data.block.toId, 'm-6');
   // 原文只追加：原文件内容保持为前缀（压缩不改写历史），后面只多了一条 context/compacted 审计事件

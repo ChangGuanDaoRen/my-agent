@@ -31,7 +31,7 @@ await fs.writeFile(path.join(home, 'models.json'), JSON.stringify({
   default: { provider: 'main', model: 'main-model' },
   providers: {
     main: { baseURL, apiKey: 'main-key', models: [{ id: 'main-model', contextWindow: 20000, maxTokens: 300 }] },
-    'ai-gateway-hub': { baseURL, apiKey: 'aux-key', models: [{ id: 'workbuddy/deepseek-v4.1-flash', contextWindow: 128000, maxTokens: 2000, reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high', max: 'max' } }] },
+    'ai-gateway-hub': { baseURL, apiKey: 'aux-key', models: [{ id: 'hy4flash-free', gatewayProvider: 'workbuddy', contextWindow: 128000, maxTokens: 2000, reasoning: true, thinkingLevelMap: { high: 'high' } }] },
   },
 }), 'utf8');
 
@@ -62,6 +62,9 @@ test('超预算自动压缩旧历史后模型请求才发送；原始 JSONL 不�
   });
   const summaryRequests = requests.filter((b) => String(b.messages?.[0]?.content ?? '').includes('你在压缩一段正在进行的对话'));
   assert.equal(summaryRequests.length, 1, '超预算应自动调用摘要压缩一次');
+  assert.equal(summaryRequests[0].provider, 'workbuddy', '摘要请求必须带网关提供者 provider');
+  assert.equal(summaryRequests[0].model, 'hy4flash-free');
+  assert.equal(summaryRequests[0].reasoning_effort, 'high');
   const mainRequests = requests.filter((b) => !String(b.messages?.[0]?.content ?? '').includes('你在压缩一段正在进行的对话'));
   assert.equal(mainRequests.length, 1);
   const mainJson = JSON.stringify(mainRequests[0].messages);

@@ -8,7 +8,7 @@
 |---|---|
 | 模型客户端、SSE、工具调用协议 | `kernel/llm.mjs`、`kernel/model.mjs` |
 | Host 内置文件工具（read/write/edit/ls/grep/glob/find） | `kernel/tools/filesystem.mjs`、`kernel/tools/index.mjs` |
-| 人格、核心记忆、用户偏好 | `kernel/prompt/persona.mjs`、`kernel/prompt/context.mjs`；数据在委员目录与 `data/preferences.md` |
+| 人格、核心记忆 | `kernel/prompt/persona.mjs`、`kernel/prompt/context.mjs`；数据在委员目录 |
 | 全局/Host/项目规则 | 独立项目 `../agent-rules`（`global/`、`hosts/my-agent.md`）；加载逻辑在 `kernel/prompt/rules.mjs` |
 | Skill 标准资产与加载 | 独立项目 `../agent-skills`；加载逻辑在 `kernel/prompt/skills.mjs` |
 | Prompt 组装顺序 | `kernel/prompt/composer.mjs` |

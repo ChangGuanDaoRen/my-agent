@@ -9,8 +9,8 @@
 // 与第一版的不同：触发从「每次工具调用」改成「每次小循环结束（下一次思考开始前）」；
 // prompt 里不再规定句数与行数——显示区是三行视口，内容多就自己滚。
 // 花费单独记账（usage），由 finishTurn 落盘、面板在用量行里单列，不并进会话累计。
-// 2026-12-14：旁白模型固定 deepseek-v4.1-flash（委员长令）。
-// 2026-12-19：统一走 AI Gateway Hub 的 DeepSeek Flash（workbuddy/deepseek-v4.1-flash）+ 最高思考档位（max）；
+// 2026-12-14：旁白模型固定（委员长令）。
+// 2026-12-20：统一走 AI Gateway Hub 显式提供者 workbuddy 的 hy4flash-free（唯一思考档位 high）；
 //   不再退回委员当前模型——无论会话切到哪个反代内核或提供方，旁白始终是同一固定模型。
 import { loadModel, AUX_MODEL } from '../kernel/model.mjs';
 import { streamChat } from '../kernel/llm.mjs';
@@ -18,7 +18,7 @@ import { streamChat } from '../kernel/llm.mjs';
 const RECENT_ACTIONS = 8;
 const RESULT_CLIP = 300;
 
-// 固定模型：thinkingLevel=max → loadModel 走 deepseek 模式，发 thinking:{type:'enabled'} + reasoning_effort:'max'
+// 固定模型：thinkingLevel=high → loadModel 按模型声明映射为 reasoning_effort:'high'
 const NARRATION_FIXED = [{ ...AUX_MODEL }];
 
 function loadNarrationModel() {
@@ -148,6 +148,7 @@ export function createNarrator({ member, session, text, emit }) {
       for await (const chunk of streamChat({
         baseUrl: state.model.baseUrl,
         apiKey: state.model.apiKey,
+        provider: state.model.gatewayProvider,
         model: state.model.model,
         messages: [
           { role: 'system', content: SYS },

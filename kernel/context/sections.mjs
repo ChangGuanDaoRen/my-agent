@@ -24,7 +24,7 @@ export const CONTEXT_SECTION_IDS = [
  *   tokenBudget  软预算上限（null 表示不设上限；mandatory 分区不设上限）
  */
 export const SECTION_DEFINITIONS = {
-  system: { label: '系统与运行环境', source: 'host/system（运行环境/执行引擎/偏好）', priority: 100, trustLevel: 'host', loadPolicy: 'always', compressible: false, droppable: false, recoverable: true, scope: 'turn', tokenBudget: null, mandatory: true },
+  system: { label: '系统与运行环境', source: 'host/system（运行环境/执行引擎）', priority: 100, trustLevel: 'host', loadPolicy: 'always', compressible: false, droppable: false, recoverable: true, scope: 'turn', tokenBudget: null, mandatory: true },
   persona: { label: '人格与核心记忆', source: 'member/persona.md + memory/core.md', priority: 95, trustLevel: 'member', loadPolicy: 'always', compressible: false, droppable: false, recoverable: true, scope: 'member', tokenBudget: null, mandatory: true },
   rules: { label: '规则与权限口径', source: 'agent-rules + 项目 AGENTS.md', priority: 90, trustLevel: 'host', loadPolicy: 'always', compressible: false, droppable: false, recoverable: true, scope: 'global', tokenBudget: null, mandatory: true },
   task: { label: '当前任务与交接/目标', source: 'session/执行上下文/brief/handoff/goals', priority: 85, trustLevel: 'host', loadPolicy: 'always', compressible: true, droppable: false, recoverable: true, scope: 'session', tokenBudget: 4000, mandatory: false },
@@ -52,7 +52,6 @@ export function mapPromptSectionId(id) {
     case 'brief':
     case 'remember':
     case 'memory-instructions':
-    case 'preferences':
     case 'handoff':
     case 'goals':
     case 'research-plan':

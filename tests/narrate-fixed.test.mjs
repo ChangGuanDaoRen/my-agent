@@ -1,5 +1,5 @@
 // 旁白固定模型测试：不管委员自己用什么模型，旁白都发
-// AI Gateway Hub 的 workbuddy/deepseek-v4.1-flash，并且最高思考（thinking enabled + reasoning_effort max）。
+// AI Gateway Hub 显式提供者 workbuddy 的 hy4flash-free（唯一思考档位 high，reasoning_effort high）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,7 +14,7 @@ fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify({
       displayName: 'AI Gateway Hub',
       baseURL: 'http://127.0.0.1:18787/v1',
       apiKey: 'test-only',
-      models: [{ id: 'workbuddy/deepseek-v4.1-flash', reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high', max: 'max' } }],
+      models: [{ id: 'hy4flash-free', gatewayProvider: 'workbuddy', reasoning: true, thinkingLevelMap: { high: 'high' } }],
     },
   },
 }));
@@ -48,7 +48,7 @@ const waitFor = async (fn, ms = 2000) => {
   }
 };
 
-test('旁白固定 Gateway DeepSeek Flash + 最高思考档位（不受委员模型影响）', async () => {
+test('旁白固定 Gateway workbuddy/hy4flash-free + 唯一思考档位 high（不受委员模型影响）', async () => {
   const seen = [];
   globalThis.fetch = async (url, init) => {
     seen.push(JSON.parse(init.body));
@@ -68,9 +68,10 @@ test('旁白固定 Gateway DeepSeek Flash + 最高思考档位（不受委员模
 
   assert.equal(await waitFor(() => got.length >= 1), true, '旁白没上屏');
   assert.equal(seen.length, 1);
-  assert.equal(seen[0].model, 'workbuddy/deepseek-v4.1-flash');
-  assert.deepEqual(seen[0].thinking, { type: 'enabled' });
-  assert.equal(seen[0].reasoning_effort, 'max');
+  assert.equal(seen[0].provider, 'workbuddy');
+  assert.equal(seen[0].model, 'hy4flash-free');
+  assert.equal(seen[0].thinking, undefined);
+  assert.equal(seen[0].reasoning_effort, 'high');
   takeNarration(MEMBER, SESSION);
   narrator.close();
 });

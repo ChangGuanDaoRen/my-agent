@@ -77,7 +77,7 @@ async function* readSse(response, signal) {
  */
 export async function* streamChat(options) {
   const {
-    baseUrl, apiKey, model, messages, tools = [], temperature = 0, maxTokens, signal,
+    baseUrl, apiKey, provider, model, messages, tools = [], temperature = 0, maxTokens, signal,
     timeoutMs = DEFAULT_TIMEOUT_MS, reasoningEffort, thinking, thinkingType,
   } = options;
 
@@ -104,6 +104,8 @@ export async function* streamChat(options) {
   arm();
 
   const body = {
+    // 统一网关要求顶层 provider 显式指定提供者；非网关提供方不传该字段。
+    ...(typeof provider === 'string' && provider !== '' ? { provider } : {}),
     model,
     messages,
     stream: true,

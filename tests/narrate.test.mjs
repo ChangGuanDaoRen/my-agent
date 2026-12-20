@@ -16,7 +16,7 @@ const MODELS_FIXED = {
     fake: { displayName: '假服务', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test-only', models: [{ id: 'fake-1' }] },
     'ai-gateway-hub': {
       displayName: 'AI Gateway Hub', baseURL: 'http://127.0.0.1:18787/v1', apiKey: 'test-only',
-      models: [{ id: 'workbuddy/deepseek-v4.1-flash', reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high', max: 'max' } }],
+      models: [{ id: 'hy4flash-free', gatewayProvider: 'workbuddy', reasoning: true, thinkingLevelMap: { high: 'high' } }],
     },
   },
 };
@@ -81,9 +81,10 @@ test('一个思考轮次里的多个工具只发一次请求，内容含结果',
 
   assert.equal(await waitFor(() => got.length >= 1), true, '第一句旁白没上屏');
   assert.equal(seen.length, 1, '一个循环应该只发一次请求');
-  assert.equal(seen[0].model, 'workbuddy/deepseek-v4.1-flash', '旁白固定走 Gateway DeepSeek Flash，不跟委员模型');
-  assert.deepEqual(seen[0].thinking, { type: 'enabled' });
-  assert.equal(seen[0].reasoning_effort, 'max');
+  assert.equal(seen[0].provider, 'workbuddy', '旁白固定走 Gateway 提供者 workbuddy');
+  assert.equal(seen[0].model, 'hy4flash-free', '旁白固定走 Gateway workbuddy/hy4flash-free，不跟委员模型');
+  assert.equal(seen[0].thinking, undefined);
+  assert.equal(seen[0].reasoning_effort, 'high');
 
   const ask = seen[0].messages[1].content;
   assert.match(ask, /改完跑自测/);

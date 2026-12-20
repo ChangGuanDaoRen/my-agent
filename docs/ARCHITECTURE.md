@@ -6,7 +6,7 @@
 
 | 层 | 项目 | 唯一核心职责 | 运行形态 |
 |---|---|---|---|
-| Agent Host | `my-agent` | Agent 主循环、模型调用/路由/流式、会话/历史/分支/事件、委员生命周期、工具执行/并发/取消、MCP Client & Manager、工具注册与冲突/超时/重连、Prompt Composer、Persona/用户偏好、Memory/Handoff、Skill 发现加载、Rules 加载、计划模式、面板 | Node 26 零依赖本地服务（HTTP 面板 8790 + 常驻 stdio 内核进程） |
+| Agent Host | `my-agent` | Agent 主循环、模型调用/路由/流式、会话/历史/分支/事件、委员生命周期、工具执行/并发/取消、MCP Client & Manager、工具注册与冲突/超时/重连、Prompt Composer、Persona、Memory/Handoff、Skill 发现加载、Rules 加载、计划模式、面板 | Node 26 零依赖本地服务（HTTP 面板 8790 + 常驻 stdio 内核进程） |
 | Domain MCP | `cloudflare-mcp` / `github-mcp` / `agent-search` / `agent-browser` / `email-mcp` / `machine-facts-mcp` | 各自业务的独立 MCP 服务：Cloudflare API、GitHub API、公网搜索/正文、Chrome/CDP、邮箱、机器事实 | 独立仓库、独立版本、独立测试、stdio MCP；不依赖 my-agent |
 | Agent Skills | `agent-skills` | 标准 Agent Skills 知识资产（`<name>/SKILL.md` + 可选 references/scripts/assets）；任务知识与操作方法 | 静态目录资产，由 Host 加载；本地项目（未建远程仓库） |
 | Agent Rules | `agent-rules` | 行为约束资产（global 全局原则、hosts/my-agent 适配、projects 边界、migration 历史） | 静态文本资产，由 Host 按优先级每轮加载；本地项目（未建远程仓库） |
@@ -64,8 +64,8 @@ my-agent（Agent Host）
 - my-agent 以 stdio MCP 启动 agent-toolkit，每个工作区一个进程；新接口 `--workspace <目录>`，兼容 `--workshop`。
 - 工作区数据根 `<workspace>/.agent-toolkit`（旧 `.my-workshop` 可读）；工作流目录 `<workspace>/workflows`（旧 `programs/` 兼容）；run 历史形状不变。
 - 模型配置通过环境变量传入：`AGENT_TOOLKIT_LLM_BASE_URL / LLM_KEY / LLM_MODEL / LLM_THINKING`（同时写 `MY_WORKSHOP_LLM_*` 旧兼容别名）；密钥只进子进程环境，不写 mcp 配置/日志。
-- 车间模型固定为 Gateway `workbuddy/deepseek-v4.1-flash` + 最高思考档位（`level=max`、`thinking:{type:'enabled'}`、`reasoning_effort:'max'`），不随委员会话所选模型/反代内核/提供方切换。
-- Host 其余固定用途模型：旁白、自动会话标题、上下文压缩摘要固定 Gateway `workbuddy/deepseek-v4.1-flash` + 最高思考档位（`thinkingLevel=max`，发 `thinking:{type:'enabled'}` 与 `reasoning_effort:'max'`）；会话主循环才使用委员选择的模型与档位。固定模型配置缺失时辅助调用按各自路径失败/缺席，不退回会话模型。
+- 车间模型固定为 Gateway `workbuddy/hy4flash-free`（唯一思考档位 `high`；请求体带 `provider:'workbuddy'`、`model:'hy4flash-free'`、`reasoning_effort:'high'`），不随委员会话所选模型/反代内核/提供方切换。
+- Host 其余固定用途模型：旁白、自动会话标题、上下文压缩摘要固定 Gateway `workbuddy/hy4flash-free`（唯一思考档位 `high`，发 `provider:'workbuddy'`、`model:'hy4flash-free'`、`reasoning_effort:'high'`）；会话主循环才使用委员选择的提供者/模型/思考强度。固定模型配置缺失时辅助调用按各自路径失败/缺席，不退回会话模型。
 - Workflow 输入输出：`$input.x` / `$steps.<id>.output.x`；`inspect/wait` 返回摘要，真值用 `result` 按步取；不确定外部结果 `OUTCOME_UNKNOWN` 不自动重试，续跑需 `acknowledgeUnknown`。
 
 ### 3.3 内置工具与文件安全边界
@@ -110,7 +110,7 @@ my-agent（Agent Host）
 |---|---|---|
 | 新 Domain MCP | 新建独立仓库/项目（MCP SDK 或自研协议），独立测试/版本 | 服务自述 + 完整工具 Schema；不依赖 my-agent；不捆绑 Skill/Rules；凭据只从 vault/环境变量 |
 | 新 Skill | `agent-skills/<name>/SKILL.md`（+ references/scripts/assets） | 标准 frontmatter；只写任务知识/操作流程/安全边界，不写 MCP 实现或本机配置；目录名=name |
-| 新全局/Host 规则 | `agent-rules/global/*.md` 或 `hosts/my-agent.md` | 全局原则 vs Host 适配 vs 用户偏好/人格/项目规则分开；不写机器读数/凭据；Host 每轮加载 |
+| 新全局/Host 规则 | `agent-rules/global/*.md` 或 `hosts/my-agent.md` | 全局原则（含用户偏好 `global/70`）vs Host 适配 vs 人格与项目规则分开；不写机器读数/凭据；Host 每轮加载 |
 | 新机器事实 | 优先通过 `machine_append` 写入（带 kind/source/expected_hash），或由人编辑 `references/<section>.md` 并更新复核日期 | 只追加、不覆盖历史；不写凭据；不自动回收锁；事实变更不写进 Rules/Skill |
 | 新 Host 内置工具 | `my-agent/kernel/tools/index.mjs` + 策略白名单 | 先确认确实属于 Host 基础职责；写边界用真实路径；补测试 |
 | 新执行能力/Workflow 能力 | `agent-toolkit`（Capability Registry / workflows） | 统一 Capability 合同、Provider、Exposure/Approval/Idempotency；不把 Runtime 搬进 Host |

@@ -97,7 +97,7 @@ export function normalizeGeneratedTitle(raw, { maxChars = DEFAULT_MAX_CHARS } = 
 
 /** 标题配置：models.json 的 title 区（provider/model/maxChars/maxAttempts/maxOutputTokens/timeoutMs/enabled），
  *  也接受 roles.title；MY_AGENT_AUTO_TITLE=off 可整体关闭。
- *  未配置 provider/model 时固定用 AI Gateway Hub 的 DeepSeek Flash + 最高思考档位（max），不跟委员当前模型走。 */
+ *  未配置 provider/model 时固定用 AI Gateway Hub 的 hy4flash-free（提供者 workbuddy）+ 唯一思考档位 high，不跟委员当前模型走。 */
 export function resolveTitleConfig({ catalog = null, env = process.env } = {}) {
   const models = catalog ?? readJson(path.join(ROOT, 'models.json'), { providers: {} });
   const raw = models?.title && typeof models.title === 'object' ? models.title : {};
@@ -131,16 +131,18 @@ export function resolveTitleConfig({ catalog = null, env = process.env } = {}) {
   };
 }
 
-/** 给标题请求准备 llm：配置指定了 provider/model 就用它，否则固定 Gateway DeepSeek Flash；
- *  统一 temperature 0 + 最高思考档位（max；输出预算默认 512 token，给推理留余量）。 */
+/** 给标题请求准备 llm：配置指定了 provider/model 就用它，否则固定 Gateway workbuddy/hy4flash-free；
+ *  统一 temperature 0 + 模型唯一思考档位 high（输出预算默认 512 token）。 */
 export function resolveTitleLlm(member, config = {}) {
   const provider = config.provider || AUX_MODEL.provider;
   const model = config.model || AUX_MODEL.model;
-  const target = { ...(member ?? {}), model: { provider, model, thinkingLevel: 'max' } };
+  const level = config.thinkingLevel || AUX_MODEL.thinkingLevel;
+  const target = { ...(member ?? {}), model: { provider, model, thinkingLevel: level } };
   const llm = loadModel(target);
   return {
     baseUrl: llm.baseUrl,
     apiKey: llm.apiKey,
+    gatewayProvider: llm.gatewayProvider,
     model: llm.model,
     maxTokens: config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
     temperature: 0,
@@ -193,6 +195,7 @@ export async function generateTitleWithModel({ llm, userText, answer = '', attac
     for await (const chunk of streamChat({
       baseUrl: llm.baseUrl,
       apiKey: llm.apiKey,
+      provider: llm.gatewayProvider,
       model: llm.model,
       messages: buildTitleMessages({ userText, answer, attachments, maxChars }),
       temperature: 0,

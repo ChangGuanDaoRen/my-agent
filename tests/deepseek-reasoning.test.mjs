@@ -235,13 +235,13 @@ test('压缩后：summary 在前，tool 配对不乱，reasoning_content 不丢'
   ]);
   try {
     const { runTurn } = await import('../kernel/agent.mjs');
-    // 上下文摘要固定走 Gateway DeepSeek Flash + 最高思考：在 model.mjs 的 ROOT 下放对应 provider 配置。
+    // 上下文摘要固定走 Gateway workbuddy/hy4flash-free（唯一思考档位 high）：在 model.mjs 的 ROOT 下放对应 provider 配置。
     const { ROOT: MODEL_ROOT } = await import('../kernel/model.mjs');
     fs.writeFileSync(path.join(MODEL_ROOT, 'models.json'), JSON.stringify({
       providers: {
         'ai-gateway-hub': {
           baseURL: server.baseUrl, apiKey: 'test-only',
-          models: [{ id: 'workbuddy/deepseek-v4.1-flash', reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high', max: 'max' } }],
+          models: [{ id: 'hy4flash-free', gatewayProvider: 'workbuddy', reasoning: true, thinkingLevelMap: { high: 'high' } }],
         },
       },
     }), 'utf8');
@@ -256,9 +256,10 @@ test('压缩后：summary 在前，tool 配对不乱，reasoning_content 不丢'
     });
     assert.equal(out, '压缩后的回答。');
     const summaryBody = server.requests[0];
-    assert.equal(summaryBody.model, 'workbuddy/deepseek-v4.1-flash', '压缩摘要固定 Gateway DeepSeek Flash');
-    assert.deepEqual(summaryBody.thinking, { type: 'enabled' }, '压缩摘要固定最高思考');
-    assert.equal(summaryBody.reasoning_effort, 'max');
+    assert.equal(summaryBody.provider, 'workbuddy', '压缩摘要固定走网关提供者 workbuddy');
+    assert.equal(summaryBody.model, 'hy4flash-free', '压缩摘要固定 Gateway hy4flash-free');
+    assert.equal(summaryBody.thinking, undefined);
+    assert.equal(summaryBody.reasoning_effort, 'high');
     const body = server.requests[1];
     // Host 自己的系统提示词现在由 Prompt Composer 组装；摘要应是 system 之后的第一条历史消息
     assert.equal(body.messages[0].role, 'system');

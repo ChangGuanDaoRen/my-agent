@@ -1,5 +1,5 @@
 // Prompt Composer 的上下文模块：运行环境 + 任务执行上下文（唯一一份角色/权限/工作区描述）
-// + 执行引擎（受限制档说明不放行；可执行/用户/管理员档在确需执行引擎时给完整指导）+ brief / remember / memory 使用口径 / 用户偏好。
+// + 执行引擎（受限制档说明不放行；可执行/用户/管理员档在确需执行引擎时给完整指导）+ brief / remember / memory 使用口径。
 // 规则：同一事实只在一个 section 里讲；不再像旧版那样在 envSection 与 workshopSection 各讲一遍角色和权限。
 import fs from 'node:fs';
 import os from 'node:os';
@@ -178,12 +178,6 @@ function memorySection({ mounted = [] }) {
   ].join(NL);
 }
 
-function preferencesSection({ root = '' }) {
-  if (!root) return '';
-  const text = readText(path.join(path.resolve(root), 'data', 'preferences.md'));
-  return text ? `## 用户偏好（所有委员都要遵守）${NL}${text}` : '';
-}
-
 export function buildContextSections({
   member = {}, memberDir = '', root = '', workspace = '', workspaces = [],
   workshopServers = [], writeRoots = [], cwd = '', mounted = [], executionContext = null,
@@ -199,7 +193,5 @@ export function buildContextSections({
   sections.push(rememberSection());
   const mem = memorySection({ mounted });
   if (mem) sections.push(mem);
-  const pref = preferencesSection({ root });
-  if (pref) sections.push(pref);
   return sections.filter(Boolean);
 }

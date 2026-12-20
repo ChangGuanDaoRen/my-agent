@@ -27,11 +27,13 @@ before(async () => {
     if (fail) { res.writeHead(503, { 'content-type': 'application/json' }); res.end('{"error":"down"}'); return; }
     const data = phase === 1
       ? [
-        { id: 'workbuddy/m1', reasoning_efforts: ['low', 'medium', 'high'], reasoning_can_disable: true, capabilities: { reasoning: true } },
-        { id: 'workbuddy/m2', reasoning_efforts: ['low', 'high'], reasoning_can_disable: false, capabilities: { reasoning: true } },
+        { id: 'm1', provider: 'workbuddy', reasoning_efforts: ['low', 'medium', 'high'], reasoning_can_disable: true, capabilities: { reasoning: true } },
+        // 同名模型来自多个提供者：models.json 声明 gatewayProvider=workbuddy 时应选 workbuddy 的档位。
+        { id: 'm2', provider: 'codearts', reasoning_efforts: ['low'], reasoning_can_disable: false, capabilities: { reasoning: true } },
+        { id: 'm2', provider: 'workbuddy', reasoning_efforts: ['low', 'high'], reasoning_can_disable: false, capabilities: { reasoning: true } },
       ]
       : [
-        { id: 'workbuddy/m2', reasoning_efforts: ['low', 'high', 'max'], reasoning_can_disable: true, capabilities: { reasoning: true } },
+        { id: 'm2', provider: 'workbuddy', reasoning_efforts: ['low', 'high', 'max'], reasoning_can_disable: true, capabilities: { reasoning: true } },
       ];
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ object: 'list', data }));
@@ -47,7 +49,7 @@ before(async () => {
         api: 'openai-completions',
         baseURL: `http://127.0.0.1:${port}/v1`,
         apiKey: 'local',
-        models: [{ id: 'old-model', reasoning: false }],
+        models: [{ id: 'old-model', reasoning: false }, { id: 'm2', gatewayProvider: 'workbuddy', reasoning: true }],
       },
       lan: {
         displayName: 'LAN',
@@ -93,12 +95,19 @@ test('provider 专用刷新：拉回上游模型与思考档位，写缓存并�
   assert.equal(res.data.status.gw.ok, true);
   assert.equal(res.data.status.gw.count, 2);
   const provider = res.data.models.providers.gw;
-  assert.deepEqual(provider.models, ['workbuddy/m1', 'workbuddy/m2']);
-  assert.deepEqual(provider.modelInfo['workbuddy/m1'].thinkingLevelMap, { low: 'low', medium: 'medium', high: 'high', off: 'none' });
-  assert.equal(provider.modelInfo['workbuddy/m1'].reasoning, true);
-  assert.deepEqual(provider.modelInfo['workbuddy/m2'].thinkingLevelMap, { low: 'low', high: 'high' });
+  assert.deepEqual(provider.models, ['m1', 'm2']);
+  assert.deepEqual(provider.modelInfo['m1'].thinkingLevelMap, { low: 'low', medium: 'medium', high: 'high', off: 'none' });
+  assert.equal(provider.modelInfo['m1'].reasoning, true);
+  assert.deepEqual(provider.modelInfo['m2'].thinkingLevelMap, { low: 'low', high: 'high' });
   const live = JSON.parse(await fs.readFile(path.join(home, 'data', 'models-live.json'), 'utf8'));
-  assert.deepEqual(live.__models.gw, ['workbuddy/m1', 'workbuddy/m2']);
+  assert.deepEqual(live.__models.gw, ['m1', 'm2']);
+  assert.equal(live.__gatewayProviders.gw.m1, 'workbuddy');
+  assert.equal(live.__gatewayProviders.gw.m2, 'workbuddy');
+  // models.json 未写死的新模型也要能从实时缓存里拿到网关 provider。
+  const { loadModel } = await import('../kernel/model.mjs');
+  const liveOnly = loadModel({ model: { provider: 'gw', model: 'm1' } });
+  assert.equal(liveOnly.gatewayProvider, 'workbuddy');
+  assert.equal(liveOnly.baseUrl, `http://127.0.0.1:${mock.address().port}/v1`);
 });
 
 test('再次点击：上游模型列表与档位更新（不是写死缓存）', async () => {
@@ -106,9 +115,9 @@ test('再次点击：上游模型列表与档位更新（不是写死缓存）',
   const res = await post('/api/models/refresh', { provider: 'gw' });
   assert.equal(res.status, 200, JSON.stringify(res.data));
   const provider = res.data.models.providers.gw;
-  assert.deepEqual(provider.models, ['workbuddy/m2']);
-  assert.deepEqual(provider.modelInfo['workbuddy/m2'].thinkingLevelMap, { low: 'low', high: 'high', max: 'max', off: 'none' });
-  assert.equal(provider.modelInfo['workbuddy/m1'], undefined);
+  assert.deepEqual(provider.models, ['m2']);
+  assert.deepEqual(provider.modelInfo['m2'].thinkingLevelMap, { low: 'low', high: 'high', max: 'max', off: 'none' });
+  assert.equal(provider.modelInfo['m1'], undefined);
 });
 
 test('上游失败：状态报错并保留上次缓存；其它私网 provider 仍被安全策略拒绝', async () => {
@@ -117,7 +126,7 @@ test('上游失败：状态报错并保留上次缓存；其它私网 provider �
   assert.equal(failed.status, 200, JSON.stringify(failed.data));
   assert.equal(failed.data.status.gw.ok, false);
   assert.match(failed.data.status.gw.error, /503/);
-  assert.deepEqual(failed.data.models.providers.gw.models, ['workbuddy/m2']);
+  assert.deepEqual(failed.data.models.providers.gw.models, ['m2']);
 
   fail = false;
   const lan = await post('/api/models/refresh', { provider: 'lan' });

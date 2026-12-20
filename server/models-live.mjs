@@ -1,6 +1,6 @@
 // 实时读取各 provider 声明的思考档位，缓存到 data/models-live.json。
-// 依据：example-gateway 网关 /v1/models 的 reasoning_efforts / reasoning_can_disable；
-// 这与 pi 的 thinkingLevelMap 同源，但以 provider 当前返回为准，避免档位漂移。
+// 依据：统一网关 /v1/models 的 provider / reasoning_efforts / reasoning_can_disable；
+// 同名模型可能来自多个网关提供者：按 models.json 里模型的 gatewayProvider 选定对应条目，未配置时取第一条并去重。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,10 +57,16 @@ export async function refreshModelCapabilities({ providerNames = null } = {}) {
   // 为什么记：本地服务（手机 本地推理服务）会换模型，静态 models.json 不知道，
   // 下拉里还显示旧名字，一发请求就 404（2026-12-12 实测：手机只加载了 4B-MNN，配置还写着 9B）。
   const lists = {};
+  const providerMaps = {};
   for (const name of Object.keys(catalog.providers ?? {})) {
     if (previous[name]) out[name] = previous[name];
   }
   if (previous.__models) lists.__models = previous.__models;
+  if (previous.__gatewayProviders && typeof previous.__gatewayProviders === 'object') {
+    for (const [name, map] of Object.entries(previous.__gatewayProviders)) {
+      if (map && typeof map === 'object') providerMaps[name] = { ...map };
+    }
+  }
 
   const status = {};
   for (const [name, provider] of Object.entries(catalog.providers ?? {})) {
@@ -85,14 +91,34 @@ export async function refreshModelCapabilities({ providerNames = null } = {}) {
       let data;
       try { data = JSON.parse(response.text); } catch { status[name].error = '返回的不是 JSON'; continue; }
       const list = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
-      const info = {};
+      const staticModels = new Map((Array.isArray(provider.models) ? provider.models : [])
+        .filter((item) => item && typeof item.id === 'string')
+        .map((item) => [item.id, item]));
+      // 同名模型按 gatewayProvider 选对应提供者的条目；没有声明时不猜，取第一条。
+      const chosen = new Map();
       for (const model of list) {
+        const id = typeof model?.id === 'string' ? model.id : '';
+        if (id === '') continue;
+        const entryProvider = typeof model?.provider === 'string' ? model.provider.toLowerCase() : '';
+        const wanted = String(staticModels.get(id)?.gatewayProvider ?? '').toLowerCase();
+        const matches = wanted !== '' && entryProvider === wanted;
+        const prev = chosen.get(id);
+        if (!prev || (!prev.matches && matches)) chosen.set(id, { model, matches, gatewayProvider: entryProvider || null });
+      }
+      const info = {};
+      const idProviders = {};
+      for (const [id, { model, gatewayProvider }] of chosen) {
         const map = levelsOf(model);
-        if (map) info[model.id] = { reasoning: true, thinkingLevelMap: map };
+        if (map) info[id] = { reasoning: true, thinkingLevelMap: map };
+        if (gatewayProvider) idProviders[id] = gatewayProvider;
       }
       // 模型列表本身也实时记下来：上游换模型时，模型按钮里的下拉跟着变。
-      const ids = list.map((model) => model?.id).filter((id) => typeof id === 'string' && id !== '');
-      if (ids.length > 0) lists.__models = { ...(lists.__models ?? {}), [name]: ids };
+      // 同时记录每个模型 id 的网关提供者，供 models.json 里没写死的新模型发请求时使用。
+      const ids = [...chosen.keys()];
+      if (ids.length > 0) {
+        lists.__models = { ...(lists.__models ?? {}), [name]: ids };
+        providerMaps[name] = idProviders;
+      }
       // 连上了就以这次的返回为准：模型不再声明档位时，旧缓存不能留着冒充。
       if (Object.keys(info).length > 0) out[name] = info;
       else delete out[name];
@@ -103,7 +129,7 @@ export async function refreshModelCapabilities({ providerNames = null } = {}) {
     }
   }
 
-  const next = `${JSON.stringify({ __models: lists.__models ?? {}, ...out }, null, 2)}\n`;
+  const next = `${JSON.stringify({ __models: lists.__models ?? {}, __gatewayProviders: providerMaps, ...out }, null, 2)}\n`;
   let current = '';
   try { current = fs.readFileSync(LIVE, 'utf8'); } catch { /* 首次写 */ }
   if (next !== current) {

@@ -19,7 +19,6 @@ function fixture() {
   fs.mkdirSync(path.join(root, 'data', 'rules', 'global'), { recursive: true });
   fs.mkdirSync(path.join(root, 'data', 'rules', 'hosts'), { recursive: true });
   for (const name of ['alpha', 'beta']) fs.mkdirSync(path.join(root, 'data', 'skills', name), { recursive: true });
-  fs.writeFileSync(path.join(root, 'data', 'preferences.md'), '用户偏好：结论先行。', 'utf8');
   fs.writeFileSync(path.join(root, 'data', 'rules', 'global', '00-base.md'), '# 全局规则\n- 全局一条', 'utf8');
   fs.writeFileSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent.md'), '# Host 规则\n- Host 一条', 'utf8');
   fs.writeFileSync(path.join(memberDir, 'persona.md'), '人格：认真、直接。', 'utf8');

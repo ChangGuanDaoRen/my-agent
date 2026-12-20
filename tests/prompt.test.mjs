@@ -1,4 +1,4 @@
-// Prompt Composer：Host 自己组装人格、Rules、Skills、环境/偏好、MCP 服务自述、记忆、交接与规划提示。
+// Prompt Composer：Host 自己组装人格、Rules、Skills、环境、MCP 服务自述、记忆、交接与规划提示。
 // 不依赖 persona / agent-base MCP；规则每轮现读，修改下一轮生效。
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +23,6 @@ function fixture() {
   fs.mkdirSync(path.join(root, 'data', 'rules', 'global'), { recursive: true });
   fs.mkdirSync(path.join(root, 'data', 'rules', 'hosts'), { recursive: true });
   fs.mkdirSync(path.join(root, 'data', 'skills', 'alpha', 'references'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'data', 'preferences.md'), '用户偏好正文：结论先行。', 'utf8');
   fs.writeFileSync(path.join(root, 'data', 'rules', 'global', '00-priority.md'), '# 全局规则\n- 全局第一条', 'utf8');
   fs.writeFileSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent.md'), '# Host 规则\n- Host 第一条', 'utf8');
   fs.writeFileSync(path.join(memberDir, 'persona.md'), '人格正文。', 'utf8');
@@ -34,7 +33,7 @@ function fixture() {
   return { root, memberDir };
 }
 
-test('composeSystemPrompt：本地产出人格、Rules、上下文、技能索引、偏好与 MCP 服务自述（不依赖外部 MCP）', async () => {
+test('composeSystemPrompt：本地产出人格、Rules、上下文、技能索引与 MCP 服务自述（不依赖外部 MCP）', async () => {
   const { root, memberDir } = fixture();
   // 项目规则文件
   const workspace = path.join(root, 'workspace');
@@ -58,7 +57,7 @@ test('composeSystemPrompt：本地产出人格、Rules、上下文、技能索�
   };
   const { text, meta } = await composeSystemPrompt({ member, memberDir, sessionId: 's-1', root, runtime, text: '你好', emit: (event) => events.push(event) });
 
-  const expectOrder = ['人格正文。', '长期记忆（核心）', '核心记忆正文。', '全局第一条', 'Host 第一条', '项目第一条', 'alpha：处理 alpha 任务。', '用户偏好正文', 'DEMO 服务自述正文', '目标：把报告写完'];
+  const expectOrder = ['人格正文。', '长期记忆（核心）', '核心记忆正文。', '全局第一条', 'Host 第一条', '项目第一条', 'alpha：处理 alpha 任务。', 'DEMO 服务自述正文', '目标：把报告写完'];
   let last = -1;
   for (const token of expectOrder) {
     const at = text.indexOf(token);

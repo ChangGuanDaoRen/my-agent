@@ -38,13 +38,15 @@ export function buildMcpServers({ member = {}, memberDir = '', catalog = {}, roo
   const workshopMap = workshopServerName
     ? workshopServers(workshopServerName, targets, takenNames)
     : [];
-  // 2026-12-19：车间模型固定为 AI Gateway Hub 的 DeepSeek Flash + 最高思考档位（max），
+  // 2026-12-20：车间模型固定为 AI Gateway Hub 显式提供者 workbuddy 的 hy4flash-free（唯一思考档位 high），
   // 不跟当前委员选的模型/反代内核/提供方走。面板手动跑自己的实例时不经过这里，仍用 agent-toolkit 自己的配置。
   const workshopLlmEnv = (() => {
     try {
       const llm = loadModel({ ...member, model: { ...TOOLKIT_MODEL } });
       const spec = {
         level: TOOLKIT_MODEL.thinkingLevel ?? '',
+        // 统一网关要求请求体带顶层 provider；放进 thinkingSpec 一起传给车间。
+        provider: llm.gatewayProvider ?? null,
         // DeepSeek 这类用 thinkingType 表达；llama 的 chat_template_kwargs 在 llm.thinking 里
         thinking: llm.thinking ?? (llm.thinkingType ? { type: llm.thinkingType } : null),
         reasoning_effort: llm.reasoningEffort ?? null,

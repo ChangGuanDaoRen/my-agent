@@ -1317,10 +1317,10 @@ export async function handleApi(req, res, url) {
           let summaryLlm;
           try {
             llm = loadModel(member);
-            // 压缩摘要固定 Gateway DeepSeek Flash + 最高思考档位（max），不跟会话选择模型/反代内核/提供方走。
+            // 压缩摘要固定 Gateway workbuddy/hy4flash-free（唯一思考档位 high），不跟会话选择模型/反代内核/提供方走。
             summaryLlm = loadModel({ model: { ...AUX_MODEL } });
           } catch (error) {
-            sendJson(res, 400, { error: `压缩需要固定摘要模型配置（Gateway DeepSeek Flash）：${error?.message ?? error}`, code: 'MODEL_UNAVAILABLE' });
+            sendJson(res, 400, { error: `压缩需要固定摘要模型配置（Gateway workbuddy/hy4flash-free）：${error?.message ?? error}`, code: 'MODEL_UNAVAILABLE' });
             return true;
           }
           const previewOnly = body.previewOnly === true;

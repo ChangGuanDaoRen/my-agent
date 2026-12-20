@@ -573,11 +573,11 @@ export async function compactNow({
     keepTokens: budget.keepTokens,
   });
 
-  // summaryLlm 显式传入时（生产固定 Gateway DeepSeek Flash）绝不退回会话模型；只有缺省（测试/内部旧调用）才用 llm。
+  // summaryLlm 显式传入时（生产固定 Gateway workbuddy/hy4flash-free）绝不退回会话模型；只有缺省（测试/内部旧调用）才用 llm。
   const summaryModel = summaryLlm === undefined ? llm : summaryLlm;
   if (!summaryModel || typeof summaryModel.model !== 'string' || summaryModel.model === '') {
     emit?.({ type: 'status', phase: 'compact_failed', reason: 'summary_model_unavailable', fromId, toId });
-    return { ok: false, reason: 'summary_model_unavailable', message: '固定摘要模型配置不可用（Gateway DeepSeek Flash）', fromId, toId, activeTokens: activeTokensBefore };
+    return { ok: false, reason: 'summary_model_unavailable', message: '固定摘要模型配置不可用（Gateway workbuddy/hy4flash-free）', fromId, toId, activeTokens: activeTokensBefore };
   }
   const { summary, usage } = await summarizeMessages(rangeMessages, summaryModel, { signal, emit, onUsage });
   if (String(summary ?? '').trim() === '') {

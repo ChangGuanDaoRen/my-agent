@@ -20,7 +20,6 @@ function fixture() {
   fs.mkdirSync(path.join(root, 'data', 'rules', 'global'), { recursive: true });
   fs.mkdirSync(path.join(root, 'data', 'rules', 'hosts'), { recursive: true });
   fs.mkdirSync(path.join(root, 'data', 'skills', 'alpha'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'data', 'preferences.md'), '用户偏好：结论先行。', 'utf8');
   fs.writeFileSync(path.join(root, 'data', 'rules', 'global', '00-base.md'), '# 全局规则\n- 全局一条', 'utf8');
   fs.writeFileSync(path.join(root, 'data', 'rules', 'hosts', 'my-agent.md'), '# Host 规则\n- Host 一条', 'utf8');
   fs.writeFileSync(path.join(memberDir, 'persona.md'), '人格：认真、直接。', 'utf8');
@@ -191,7 +190,6 @@ test('Handoff 只注入当前会话；Prompt 诊断 meta 带 section 结构、�
   assert.ok(ids.indexOf('identity') < ids.indexOf('rules'));
   assert.ok(ids.indexOf('rules') < ids.indexOf('priority'));
   assert.ok(ids.indexOf('priority') < ids.indexOf('environment'));
-  assert.ok(ids.indexOf('environment') < ids.indexOf('preferences'));
   assert.ok(ids.includes('handoff'));
   assert.equal(meta.totalChars, text.length);
   assert.ok(meta.totalTokens > 0);

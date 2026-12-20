@@ -57,6 +57,7 @@ export async function runModelGeneration({
   for await (const chunk of streamChat({
     baseUrl: llm.baseUrl,
     apiKey: llm.apiKey,
+    provider: llm.gatewayProvider,
     model: llm.model,
     messages: messagesForWire(messages, llm),
     tools,

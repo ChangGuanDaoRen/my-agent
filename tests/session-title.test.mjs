@@ -82,7 +82,7 @@ before(async () => {
       'ds-p': { baseURL: modelBase, apiKey: 'test-key', models: [{ id: 'deepseek-test-x', contextWindow: 32000, maxTokens: 1000, reasoning: true }] },
       'ai-gateway-hub': {
         displayName: 'AI Gateway Hub', baseURL: modelBase, apiKey: 'test-key',
-        models: [{ id: 'workbuddy/deepseek-v4.1-flash', contextWindow: 128000, maxTokens: 1000, reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high', max: 'max' } }],
+        models: [{ id: 'hy4flash-free', gatewayProvider: 'workbuddy', contextWindow: 128000, maxTokens: 1000, reasoning: true, thinkingLevelMap: { high: 'high' } }],
       },
     },
   }), 'utf8');
@@ -228,7 +228,7 @@ test('maybeAutoTitle：成功写入 auto 标题、元数据、用量与模型；
   assert.equal(saved.titleStatus, 'generated');
   assert.equal(saved.titleLocked, false);
   assert.ok(saved.titleGeneratedAt);
-  assert.equal(saved.titleModel, 'workbuddy/deepseek-v4.1-flash');
+  assert.equal(saved.titleModel, 'hy4flash-free');
   assert.equal(saved.titleUsage.total_tokens, 12);
   assert.ok(Number.isFinite(saved.titleDurationMs));
   // 再跑一次不会重复生成
@@ -311,13 +311,14 @@ test('maybeAutoTitle：问候不生成；手动锁定不覆盖；会话删除后
   }
 });
 
-test('resolveTitleLlm：固定 Gateway DeepSeek Flash + 最高思考档位（enabled / max）', async () => {
+test('resolveTitleLlm：固定 Gateway workbuddy/hy4flash-free + 唯一思考档位 high', async () => {
   const member = { id: 'm-ds', model: { provider: 'ds-p', model: 'deepseek-test-x' } };
   const cfg = titles.resolveTitleConfig({ catalog: { title: {} }, env: {} });
   const llm = titles.resolveTitleLlm(member, cfg);
-  assert.equal(llm.model, 'workbuddy/deepseek-v4.1-flash', '标题未配置时固定走 Gateway DeepSeek Flash');
-  assert.equal(llm.thinkingType, 'enabled', '固定模型最高思考：thinking.type=enabled');
-  assert.equal(llm.reasoningEffort, 'max', '固定模型最高思考：reasoning_effort=max');
+  assert.equal(llm.gatewayProvider, 'workbuddy');
+  assert.equal(llm.model, 'hy4flash-free', '标题未配置时固定走 Gateway workbuddy/hy4flash-free');
+  assert.equal(llm.thinkingType, undefined);
+  assert.equal(llm.reasoningEffort, 'high', '固定模型思考档位 high');
   assert.ok(llm.maxTokens >= 512, '默认输出预算要给推理留余量');
   titleReply = '收到指令确认';
   titleDelayMs = 0;
@@ -326,9 +327,10 @@ test('resolveTitleLlm：固定 Gateway DeepSeek Flash + 最高思考档位（ena
   assert.equal(good.ok, true, JSON.stringify(good));
   assert.equal(good.title, '收到指令确认');
   const body = titleBodies.at(-1);
-  assert.equal(body?.model, 'workbuddy/deepseek-v4.1-flash');
-  assert.deepEqual(body?.thinking, { type: 'enabled' });
-  assert.equal(body?.reasoning_effort, 'max');
+  assert.equal(body?.provider, 'workbuddy');
+  assert.equal(body?.model, 'hy4flash-free');
+  assert.equal(body?.thinking, undefined);
+  assert.equal(body?.reasoning_effort, 'high');
 });
 
 test('P0-3 标题出口校验：空字符串/纯空白判失败，正常标题通过', () => {

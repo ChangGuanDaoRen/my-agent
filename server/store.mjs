@@ -797,11 +797,19 @@ export function modelCatalog() {
     const models = liveIds
       ? liveIds.map((id) => staticModels.find((item) => item.id === id) ?? { id, name: id, ...defaults })
       : staticModels;
+    // 网关要求显式 provider（workbuddy/qoder/trae/codearts...），界面提供者下拉用这里的清单。
+    const gatewayProviders = [];
+    for (const item of models) {
+      const gp = item.gatewayProvider || liveInfo?.__gatewayProviders?.[name]?.[item.id] || '';
+      if (gp && !gatewayProviders.includes(gp)) gatewayProviders.push(gp);
+    }
     providers[name] = {
       displayName: provider.displayName ?? name,
+      gatewayProviders,
       models: models.map((item) => item.id),
       modelInfo: Object.fromEntries(models.map((item) => {
         const live = liveInfo?.[name]?.[item.id];
+        const gatewayProvider = item.gatewayProvider || liveInfo?.__gatewayProviders?.[name]?.[item.id] || null;
         // 价格（每百万 token）：input/output 必填；缓存单价可选（cacheRead），没配就标未知、不按普通输入价冒充。
         const rawPricing = item.pricing && typeof item.pricing === 'object' ? item.pricing : null;
         const priceNum = (value) => (Number.isFinite(Number(value)) ? Number(value) : null);
@@ -811,6 +819,7 @@ export function modelCatalog() {
         return [item.id, {
           reasoning: live?.reasoning ?? item.reasoning === true,
           thinkingLevelMap: live?.thinkingLevelMap ?? item.thinkingLevelMap ?? null,
+          gatewayProvider,
           // 上下文窗口只给读数用：静态表里有，实时缓存只带思考档位，所以必须从静态表取。
           contextWindow: Number(item.contextWindow) > 0 ? Number(item.contextWindow) : (Number(provider.contextWindow) > 0 ? Number(provider.contextWindow) : 128000),
           maxTokens: Number(item.maxTokens) > 0 ? Number(item.maxTokens) : (Number(provider.maxTokens) > 0 ? Number(provider.maxTokens) : 16384),

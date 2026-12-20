@@ -46,8 +46,9 @@ export async function summarizeMessages(messages, llm, { signal, emit, onUsage }
     for await (const chunk of streamChat({
       baseUrl: llm.baseUrl,
       apiKey: llm.apiKey,
+      provider: llm.gatewayProvider,
       model: llm.model,
-      // 摘要模型（固定 Gateway DeepSeek Flash 最高思考）的档位也要原样发出，不能只传 baseUrl/model。
+      // 摘要模型（固定 hy4flash-free，思考档位 high）的 provider 与档位也要原样发出，不能只传 baseUrl/model。
       thinkingType: llm.thinkingType,
       reasoningEffort: llm.reasoningEffort,
       thinking: llm.thinking,

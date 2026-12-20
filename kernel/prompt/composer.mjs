@@ -2,9 +2,9 @@
 // 分层（先身份/规则，再能力索引，再当前任务上下文，最后参考资料）：
 //   身份与长期口径：persona + 核心记忆
 //   规则与权限：agent-rules（global → host → 项目 AGENTS.md，每轮现读）+ 指令来源与优先级（Host 固定口径）
-//   能力索引：Skills 索引（name+description，全文按需 skill_load）→ 运行环境/执行上下文 → 执行引擎（仅需要时）→ brief → remember/memory 使用口径 → 用户偏好
+//   能力索引：Skills 索引（name+description，全文按需 skill_load）→ 运行环境/执行上下文 → 执行引擎（仅需要时）→ brief → remember/memory 使用口径
 //   服务说明：MCP 服务自述（只作能力说明）→ 每轮记忆背景 → 任务交接 → Goal/Strategy/Plan 摘要 → 研究规划（会话模式）
-// 每轮现读规则、人格、技能索引与偏好；改文件下一轮生效，不需要重启。
+// 每轮现读规则、人格、技能索引；改文件下一轮生效，不需要重启。
 // 诊断：返回 meta.sections（id/title/source/chars/tokens 估算）与总字符/估算 token/指纹，供复盘用（不含正文）。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -39,7 +39,6 @@ const SECTION_META = {
   brief: { priority: 70, trustLevel: 'member', loadPolicy: 'always', scope: 'member' },
   remember: { priority: 60, trustLevel: 'host', loadPolicy: 'always', scope: 'member' },
   'memory-instructions': { priority: 60, trustLevel: 'host', loadPolicy: 'always', scope: 'member' },
-  preferences: { priority: 70, trustLevel: 'member', loadPolicy: 'always', scope: 'global' },
   'mcp-instructions': { priority: 68, trustLevel: 'external', loadPolicy: 'metadata-only', scope: 'session' },
   'memory-prefetch': { priority: 70, trustLevel: 'external', loadPolicy: 'on-demand', scope: 'member' },
   handoff: { priority: 75, trustLevel: 'member', loadPolicy: 'on-demand', scope: 'session' },
@@ -163,14 +162,12 @@ function contextSectionId(text = '') {
   if (text.startsWith('## 这位委员的干活口径')) return 'brief';
   if (text.startsWith('## 记忆草稿')) return 'remember';
   if (text.startsWith('## 长期记忆')) return 'memory-instructions';
-  if (text.startsWith('## 用户偏好')) return 'preferences';
   return 'context-other';
 }
 
 function contextSectionSource(id, rulesRoot) {
   if (id === 'environment' || id === 'execution-engine' || id === 'remember' || id === 'memory-instructions') return 'host';
   if (id === 'brief') return 'member/brief.md';
-  if (id === 'preferences') return 'data/preferences.md';
   return 'host';
 }
 

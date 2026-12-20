@@ -23,13 +23,14 @@ function readJson(file, fallback = null) {
  *  角色只是「建议 + 默认」，不自动路由：不可用时给候选，不静默换成能力不兼容的模型。 */
 export const MODEL_ROLES = ['general', 'reasoning', 'coding', 'vision', 'long_context', 'extraction', 'judge'];
 
-// 2026-12-19 委员长令：
-//   · 统一只走 AI Gateway Hub 一个提供方；
+// 2026-12-20 委员长令：
+//   · 统一只走 AI Gateway Hub 一个客户端提供者；
 //   · 会话选择模型之外的所有固定用途（旁白 / 自动标题 / 上下文摘要 / agent-toolkit）
-//     一律 DeepSeek Flash + 最高思考档位（thinkingLevel=max），不跟会话模型/反代内核/provider 切换走。
-export const FIXED_MODEL = Object.freeze({ provider: 'ai-gateway-hub', model: 'workbuddy/deepseek-v4.1-flash' });
-export const AUX_MODEL = Object.freeze({ ...FIXED_MODEL, thinkingLevel: 'max' });
-export const TOOLKIT_MODEL = Object.freeze({ ...FIXED_MODEL, thinkingLevel: 'max' });
+//     一律显式走网关提供者 workbuddy 的 hy4flash-free（只有一个思考档位 high）。
+//   · models.json 里每个模型用 gatewayProvider 声明请求体要带的 provider 字段。
+export const FIXED_MODEL = Object.freeze({ provider: 'ai-gateway-hub', model: 'hy4flash-free' });
+export const AUX_MODEL = Object.freeze({ ...FIXED_MODEL, thinkingLevel: 'high' });
+export const TOOLKIT_MODEL = Object.freeze({ ...FIXED_MODEL, thinkingLevel: 'high' });
 
 // 角色对模型能力的硬要求：vision 必须能吃图；其余暂不强制（写在这里，将来加就有地方加）。
 const ROLE_REQUIREMENTS = {
@@ -125,10 +126,18 @@ export function loadModel(member, options = {}) {
   const liveInfo = live?.[chosen.provider]?.[chosen.model] ?? null;
   const levelMap = liveInfo?.thinkingLevelMap ?? model.thinkingLevelMap ?? {};
   const wire = resolveThinking({ provider, providerName: chosen.provider, model, level, levelMap });
+  // 网关新契约：请求体顶层 provider 必须显式给出；静态表未收录的实时模型从 models-live.json 取提供者。
+  const liveGatewayProvider = live?.__gatewayProviders?.[chosen.provider]?.[chosen.model];
+  const gatewayProvider = typeof model.gatewayProvider === 'string' && model.gatewayProvider !== ''
+    ? model.gatewayProvider
+    : (typeof liveGatewayProvider === 'string' && liveGatewayProvider !== ''
+      ? liveGatewayProvider
+      : (typeof provider.gatewayProvider === 'string' && provider.gatewayProvider !== '' ? provider.gatewayProvider : undefined));
   return {
     baseUrl: provider.baseURL,
     apiKey,
     model: chosen.model,
+    gatewayProvider,
     maxTokens: fields.maxTokens ?? provider.maxTokens,
     temperature: 0,
     contextWindow: model.contextWindow ?? provider.contextWindow,
