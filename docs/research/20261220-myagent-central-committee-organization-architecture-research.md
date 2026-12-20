@@ -8,7 +8,7 @@
 
 ---
 
-## 0. 执行摘要：对最终核心问题的回答
+## 0 . 执行摘要：对最终核心问题的回答
 
 如果未来my-agent有几十名独立委员、多个职能不同的委员会、跨委员会任职、独立会议与项目，并由中央委员会统一协调，底层不应采用「一个Superintendent Agent＋若干Prompt＋一个共享聊天室」，而应采用以下三层组织操作系统：
 
@@ -30,9 +30,9 @@
 
 # 第一篇　研究方法与中央委员会的历史定位
 
-## 1. 研究方法、证据范围与限制
+## 1 . 研究方法、证据范围与限制
 
-### 1.1实际检查范围
+### 1.1 实际检查范围
 
 **[现状]** 本次直接阅读并交叉核对了以下当前实现，而非只读README：
 
@@ -47,19 +47,19 @@
 
 **[现状]** 本研究未重新跑全量测试，因为任务是只读架构研究且现有部分测试可能启动Host/写临时数据。作为辅助证据，GitHub Actions Run 44（当前同一SHA `8133043`）已查询为`success`，完成于2026-12-20；这不等于本研究重新验证了UI或组织功能。
 
-### 1.2外部资料方法
+### 1.2 外部资料方法
 
 **[外部事实]** 外部资料优先使用官方文档、官方工程博客、NIST、ISO、标准组织与协议规范；关键结论打开正文核对。滚动文档统一标「2026-12-20访问」，不把搜索摘要当原文。ISO 37000官方页面只能取得标准身份信息，正文受访问限制，因此本报告不声称引用其具体条款。
 
-### 1.3研究边界
+### 1.3 研究边界
 
 - 本报告不是实施commit，不定义已经存在的Committee/Meeting功能。
 - 文件布局、API、状态机和矩阵均为可进入实施的**目标合同草案**，实施前仍需冻结ADR与迁移方案。
 - 没有进行几十委员的压力实测、真实模型会议实验或多用户安全验收；这些被列为后续验证，不假装已有读数。
 
-## 2. 中央委员会从中央工作区到中央组织
+## 2 . 中央委员会从中央工作区到中央组织
 
-### 2.1已确认的历史起点
+### 2.1 已确认的历史起点
 
 **[历史]** 长期记忆`20261025-006`记录：早期「中央委员会」指当时的`D:\central-committee`工作区/目录本身，DSH只是其中一个Agent成员，委员长负责拍板，目录与全体Agent共同出方案、统筹和提反面意见。
 
@@ -73,7 +73,7 @@
 
 因此，**当前实现体现的是「中央工作区＋一组中央委员」阶段，不是已经实现的多级组织阶段。**「中央委员会」在当前代码中主要是工作区、UI与Prompt语义，尚不是独立持久组织实体。
 
-### 2.2本次任务提出的新定位
+### 2.2 本次任务提出的新定位
 
 **[设计建议]** 新阶段应正式完成四次分离：
 
@@ -90,7 +90,7 @@
 
 # 第二篇　my-agent当前架构审计
 
-## 3. 当前实现全景
+## 3 . 当前实现全景
 
 **[现状]** 当前真实主路径为：
 
@@ -114,7 +114,7 @@ Browser UI
 
 这条路径已经具备较好的**单委员、多会话、耐久执行底座**，但没有上面的组织控制面与议事工作面。
 
-## 4. 逐项审计矩阵
+## 4 . 逐项审计矩阵
 
 状态含义：**完整**＝在当前目标范围内已有生产实现；**部分**＝有可复用实现但不能满足新组织语义；**合同**＝只有领域工厂/接口或局部证据；**缺失**＝未发现生产实现；**冲突**＝现有语义与目标组织模型不能直接共用。
 
@@ -144,9 +144,9 @@ Browser UI
 | 22. 委员会层级/跨组织任职 | **缺失** | 无Committee、Membership、RoleAssignment、CommitteeRelation | 需要新建；现有`central`与workspaces均不能替代 |
 | 23. 测试与技术债 | 部分 | 134个测试文件覆盖现有运行时；当前SHA对应CI Run 44 success；文档中Phase历史状态与GOALS旧「中央/特派」措辞并存 | 新组织必须新增组织并发、崩溃、权限与议事测试；文档要区分历史合同与当前事实 |
 
-## 5. 可直接复用与绝不能误用的现有资产
+## 5 . 可直接复用与绝不能误用的现有资产
 
-### 5.1直接复用
+### 5.1 直接复用
 
 - **Durable Run机制**：每Run Event Log、严格序号、eventId幂等、文件锁、Projection、Checkpoint、Owner fencing、Recovery Bootstrap。
 - **执行调度**：RunAdmission→SessionActor→Scheduler→RuntimePool→RunCoordinator；会议服务只生成工作请求，不绕过这一层。
@@ -155,7 +155,7 @@ Browser UI
 - **证据基础**：Session/Run/Step/Action/Observation/Artifact refs、Trace、真实Run Evaluation。
 - **修订思想**：Goal/Strategy/Plan的revision、确认、选择、批准分离，可借鉴到Proposal/Decision/Mandate，但不复用其单委员归属语义。
 
-### 5.2不能误用
+### 5.2 不能误用
 
 - `AgentProfile.role='central'` ≠ 组织Role；`permissionLevel='admin'` ≠ 总委员长。
 - `member.workspaces` ≠ 组织辖区或治理权限；只是Toolkit执行资源。
@@ -168,7 +168,7 @@ Browser UI
 
 # 第三篇　目标总体架构
 
-## 6. 三层组织操作系统与五个Bounded Context
+## 6 . 三层组织操作系统与五个Bounded Context
 
 **[设计建议]** 采用分层而不拆仓库、不引入微服务依赖的模块化单体。Bounded Context是领域边界，不要求立即拆进程。
 
@@ -214,9 +214,9 @@ flowchart TB
 | Execution（现有） | Session、Turn、Run、Step、Action、Observation、Checkpoint、Runtime/Model配置 | 不决定组织成员资格、法定人数或决议效力 |
 | Evidence & Knowledge | Artifact、Evidence、Memory、Minutes、组织历史、Trace/Evaluation投影 | 不用向量相似度替代事实来源与权限 |
 
-## 7. 委员会作为独立组织实体
+## 7 . 委员会作为独立组织实体
 
-### 7.1持久存在条件
+### 7.1 持久存在条件
 
 **[设计建议]** 委员会只要具有稳定committeeId、有效或历史Charter、成立依据（用户命令或有效Decision）及组织事件日志，就能在没有任何在线委员、活动Run或进行中会议时继续存在。活跃状态只是生命周期属性，不是存在性的来源。
 
@@ -230,7 +230,7 @@ flowchart TB
 - 资产与知识：Workspace/资源引用、Artifact、组织记忆、会议与决议历史。
 - 运行制度：会议类型、法定人数、表决门槛、异步规则、常设职务、任务与项目。
 
-### 7.2类型不是同一模板
+### 7.2 类型不是同一模板
 
 | 类型 | 主要职能 | 典型决策权 | 生命周期特点 |
 |---|---|---|---|
@@ -243,7 +243,7 @@ flowchart TB
 
 **[设计建议]** 这些类型共享身份、成员、会议和记录核心，不共享同一权限模板。专业委员会的「技术通过」不应自动等于中央委员会的「组织批准」；临时委员会也不能因开会多数决获得章程外权力。
 
-## 8. 层级、隶属、指导与协作
+## 8 . 层级、隶属、指导与协作
 
 **[设计建议]** 必须分成三类CommitteeRelation：
 
@@ -256,9 +256,9 @@ flowchart TB
 - 组织合并、撤销和职能转移通过`CommitteeSuccession/Transfer`事件记录：旧committeeId不改名复用、历史不重写，新委员会引用predecessor/successor与资产移交清单。
 - 历史查询必须按`validFrom/validTo`还原当时层级；当前树只是最新投影。
 
-## 9. 委员作为独立智能主体
+## 9 . 委员作为独立智能主体
 
-### 9.1成立条件
+### 9.1 成立条件
 
 **[设计建议]** 一个真正的Member至少满足：
 
@@ -271,7 +271,7 @@ flowchart TB
 
 当前member.json已满足第1条和部分第2/4条，其余需要组织层补齐。
 
-### 9.2 Member、Model、Runtime、Run、Session、Memory、Role、Membership
+### 9 .2 Member、Model、Runtime、Run、Session、Memory、Role、Membership
 
 - **Member**：持久智能主体。
 - **Model**：某次推理使用的模型配置，可随任务变化；模型能力不自动成为委员能力。
@@ -282,7 +282,7 @@ flowchart TB
 - **Membership**：Principal/Member与Committee的持续关系。
 - **RoleAssignment**：在某一Membership/Committee作用域内担任职务的任期记录。
 
-### 9.3自主性与成长
+### 9.3 自主性与成长
 
 **[设计建议]** 自主行为统一先形成持久WorkRequest/Proposal，而不是让Member Loop无约束跑：
 
@@ -295,7 +295,7 @@ flowchart TB
 
 能力档案采用「声明＋证据＋评估」：CapabilityClaim只表示自我声明；CapabilityAssessment必须引用真实Run、Artifact、审核Decision与适用范围。换更强模型可以重估能力，但不能自动晋升职务或扩权。经验先进入候选Memory，经审核或重复验证才成为可复用Procedure。
 
-## 10. 委员关系网络
+## 10 . 委员关系网络
 
 **[设计建议]** Relationship是持久、带方向、带作用域和历史的实体，不是消息边。至少支持colleague、professional_peer、supervisor、delegator、reviewer、advisor、mentor、supervisee、dependency、competition、temporary_collaboration。
 
@@ -309,7 +309,7 @@ flowchart TB
 
 # 第四篇　外部技术调研与取舍
 
-## 11. 一手资料对照
+## 11 . 一手资料对照
 
 下表同时回答「解决什么、机制、适合什么、不能照搬什么、与现状差异、如何融合、复杂度」。
 
@@ -331,7 +331,7 @@ flowchart TB
 | Robert’s Rules of Order官方网站 | 提供持续维护的议事程序体系，说明会议需要议程、秩序与正式程序而非闲聊 | 作为议程、动议、法定人数、表决、会议记录、复议等制度参考 | 不照搬特定国家/组织规则；每委员会Charter自定义，代码只执行已配置规则 | 中 |
 | ISO 37000:2021官方目录 | 确认存在《Governance of organizations — Guidance》标准 | 仅作后续治理原则研读入口 | 本次官方正文受403限制，未引用具体条款，不用它给设计背书 | 待后续 |
 
-### 11.1调研后的明确技术决定
+### 11.1 调研后的明确技术决定
 
 1. **不引入上述Agent框架**：现有执行底座已覆盖其成熟能力，再叠加会形成第二套Run/Session/Checkpoint。
 2. **组织制度自研，通用执行复用**：新研发集中在Committee/Membership/Meeting/Decision/Work/Policy，不重造模型调用、工具、Workflow。
@@ -343,11 +343,11 @@ flowchart TB
 
 # 第五篇　完整领域模型
 
-## 12. 核心实体、字段、关系、生命周期与归属
+## 12 . 核心实体、字段、关系、生命周期与归属
 
 下表中的「管理模块」是目标职责，不是当前已有文件。**粗体实体建议作为聚合根**；其余可作为聚合内子实体或独立快照，实施时按一致性边界复核。
 
-### 12.1身份与组织
+### 12.1 身份与组织
 
 | 实体 | 为什么存在与核心字段 | 关系与生命周期 | 管理模块 |
 |---|---|---|---|
@@ -362,7 +362,7 @@ flowchart TB
 | **CommitteeRelation** | 委员会之间的隶属/指导/协作/继承；`relationId, fromCommitteeId, toCommitteeId, kind, scope, validFrom/To, sourceDecisionId` | subordination单父且非环；active→ended/superseded | Committee Registry |
 | **Relationship** | 委员间持续关系；`relationshipId, fromPrincipalId, toPrincipalId, kind, scope, status, validFrom/To, establishedBy, evidenceRef` | proposed→active↔suspended→ended；权限另由Policy判定 | Relationship Service |
 
-### 12.2治理、会议与决策
+### 12.2 治理、会议与决策
 
 | 实体 | 为什么存在与核心字段 | 关系与生命周期 | 管理模块 |
 |---|---|---|---|
@@ -381,7 +381,7 @@ flowchart TB
 | **Approval** | 对决议、计划或外部行动的单主体批准，不是Vote；`approvalId, subjectType, subjectId, approverPrincipalId, decision, policySnapshot, parameterFingerprint, status` | pending→approved/denied/cancelled/invalidated；现有Action Approval保持独立类型 | Approval Service＋现有runtime |
 | **Policy / PolicyRevision** | 技术与组织统一规则；`policyId, revision, effect, subjects, actions, resources, conditions, priority, reason` | draft→active→deprecated；求值输出allow/deny/require_approval＋理由 | Policy Engine |
 
-### 12.3事件、项目、任务与承诺
+### 12.3 事件、项目、任务与承诺
 
 | 实体 | 为什么存在与核心字段 | 关系与生命周期 | 管理模块 |
 |---|---|---|---|
@@ -393,7 +393,7 @@ flowchart TB
 | **Commitment** | 受托方明确接受后的责任承诺；`commitmentId, delegationId, taskId, obligorPrincipalId, acceptedScope, acceptanceEvidence, duePolicy, status` | accepted→active↔suspended→fulfilled→verified；可breached/cancelled/superseded | Commitment Service |
 | **WorkRequest** | 触发某委员Run的持久工作请求；`workRequestId, memberId, purpose, meetingId?, taskId?, inputRefs, allowedCapabilities, idempotencyKey, status` | queued→admitted→running→succeeded/failed/waiting/cancelled；映射Run，不等于Message | Member Loop＋RunAdmission |
 
-### 12.4证据、记忆与执行引用
+### 12.4 证据、记忆与执行引用
 
 | 实体 | 为什么存在与核心字段 | 关系与生命周期 | 管理模块 |
 |---|---|---|---|
@@ -406,7 +406,7 @@ flowchart TB
 | **Run（现有）** | 一次执行尝试；增加可选`workRequestId, meetingId, agendaItemId, commitmentId`关联 | 沿用现有created…terminal；不是委员身份 | 现有Run Runtime |
 | **Model / Runtime（现有）** | 模型配置与执行环境；Model由provider/model/thinking描述，Runtime是Host/MCP/工具资源 | 可替换、可恢复、可多实例；均不承担组织身份 | 现有ModelClient/Host |
 
-## 13. 权威来源与防止双事实源
+## 13 . 权威来源与防止双事实源
 
 | 数据 | 唯一权威 | 可重建投影/副本 |
 |---|---|---|
@@ -422,9 +422,9 @@ flowchart TB
 
 # 第六篇　实体关系图
 
-## 14. 九组Mermaid关系图
+## 14 . 九组Mermaid关系图
 
-### 14.1用户、总委员长、中央委员会与协调Agent
+### 14.1 用户、总委员长、中央委员会与协调Agent
 
 ```mermaid
 flowchart TD
@@ -437,7 +437,7 @@ flowchart TD
   M -.不继承用户根权限.-> U
 ```
 
-### 14.2多级委员会组织结构
+### 14.2 多级委员会组织结构
 
 ```mermaid
 erDiagram
@@ -451,7 +451,7 @@ erDiagram
   DECISION ||--o{ COMMITTEE_RELATION : "设立/改组/撤销"
 ```
 
-### 14.3委员、成员关系与职务
+### 14.3 委员、成员关系与职务
 
 ```mermaid
 erDiagram
@@ -466,7 +466,7 @@ erDiagram
   SESSION ||--o{ RUN : "承载"
 ```
 
-### 14.4跨委员会成员关系
+### 14.4 跨委员会成员关系
 
 ```mermaid
 flowchart LR
@@ -480,7 +480,7 @@ flowchart LR
   R2 -.不改变专业表决资格.-> R3
 ```
 
-### 14.5委员关系网络
+### 14.5 委员关系网络
 
 ```mermaid
 flowchart LR
@@ -494,7 +494,7 @@ flowchart LR
   B -.竞争关系不授权.-> C
 ```
 
-### 14.6会议与委员
+### 14.6 会议与委员
 
 ```mermaid
 erDiagram
@@ -509,7 +509,7 @@ erDiagram
   ROLE_ASSIGNMENT ||--o{ MEETING_PARTICIPANT : "主持/记录等"
 ```
 
-### 14.7会议、议题、提案、决议与任务
+### 14.7 会议、议题、提案、决议与任务
 
 ```mermaid
 erDiagram
@@ -527,7 +527,7 @@ erDiagram
   TASK ||--o{ COMMITMENT : "责任承诺"
 ```
 
-### 14.8事件、任务、项目和委员
+### 14.8 事件、任务、项目和委员
 
 ```mermaid
 erDiagram
@@ -544,7 +544,7 @@ erDiagram
   TASK ||--o{ ARTIFACT : "成果"
 ```
 
-### 14.9个人记忆、组织记忆与证据
+### 14.9 个人记忆、组织记忆与证据
 
 ```mermaid
 flowchart TD
@@ -564,11 +564,11 @@ flowchart TD
 
 # 第七篇　核心状态机与关键不变量
 
-## 15. 生命周期设计
+## 15 . 生命周期设计
 
 以下均为**[设计建议]**；每次迁移必须携带actor、时间、依据、expectedRevision并追加事件，非法迁移fail-closed。
 
-### 15.1委员生命周期
+### 15.1 委员生命周期
 
 ```text
 draft → active ⇄ suspended → retired → archived
@@ -579,7 +579,7 @@ retired → active（仅用户/根授权复任，保留同一memberId）
 - retired不再接受新委托，但历史、既有证据和可审计身份永久可读。
 - archived是只读保管状态，不等于删除文件；任何状态都不允许普通委员自我销毁。
 
-### 15.2委员会生命周期
+### 15.2 委员会生命周期
 
 ```text
 proposed → active ⇄ suspended → dissolved → archived
@@ -589,7 +589,7 @@ proposed → active ⇄ suspended → dissolved → archived
 - 成立需用户命令或有权Decision；没有活跃成员不影响存在。
 - dissolved不能接新议案/会议；未完成任务通过Transfer移交，不静默消失。
 
-### 15.3 Membership与RoleAssignment
+### 15 .3 Membership与RoleAssignment
 
 ```text
 Membership:     proposed → active ⇄ suspended → ended → archived
@@ -600,7 +600,7 @@ RoleAssignment: nominated → active ⇄ suspended → ended
 - 跨委员会任职是不同Membership/RoleAssignment，不改变memberId。
 - 有效时间冲突、唯一职务重复、任期重叠必须在写时拒绝。
 
-### 15.4会议生命周期
+### 15.4 会议生命周期
 
 ```text
 draft → called → in_session ⇄ suspended → adjourned → closed
@@ -611,7 +611,7 @@ draft → called → in_session ⇄ suspended → adjourned → closed
 - `closed`表示记录封存；之后只能追加amendment，不能改写原始发言/选票。
 - 未达到quorum：记录quorum_failed，转为suspended/called/cancelled，不产生实体决议。
 
-### 15.5议题生命周期（AgendaItem）
+### 15.5 议题生命周期（AgendaItem）
 
 ```text
 proposed → accepted → presented → deliberating → voting → decided → closed
@@ -622,7 +622,7 @@ proposed → accepted → presented → deliberating → voting → decided → 
 - 议题被接受不等于提案被通过；defer必须保留原因和重新提交条件。
 - 程序性议题可不进入voting，但仍要记录处理结果。
 
-### 15.6提案生命周期
+### 15.6 提案生命周期
 
 ```text
 draft → submitted → under_review → voting → adopted | rejected
@@ -633,7 +633,7 @@ draft → submitted → under_review → voting → adopted | rejected
 - 修订形成新revision，并使旧投票/批准按规则失效；不得沿用旧参数指纹的批准。
 - rejected是有效程序结果，但不应生成执行型Task。
 
-### 15.7决议生命周期
+### 15.7 决议生命周期
 
 ```text
 draft → recorded → pending_approval → effective → executing → fulfilled → archived
@@ -645,7 +645,7 @@ draft → recorded → pending_approval → effective → executing → fulfille
 - `recorded`不必然等于`effective`；生效条件未满足不得生成可执行承诺。
 - revoke/supersede只影响未来效力，已完成事实保留并走补偿流程。
 
-### 15.8任务生命周期
+### 15.8 任务生命周期
 
 沿用现有Task状态，避免第二套枚举：
 
@@ -657,7 +657,7 @@ planned/cancelled等按现有合法表迁移；completed必须先满足验收Evi
 - 普通问答不自动创建Task；会议、项目或持续目标才显式创建。
 - 验收失败不得把「模型自称完成」当completed；可回到active的仅是在尚未正式验收前，终态后另建retry Task。
 
-### 15.9委托与承诺生命周期
+### 15.9 委托与承诺生命周期
 
 ```text
 Delegation: offered → accepted | declined | withdrawn | expired
@@ -676,7 +676,7 @@ Commitment: accepted → active ⇄ suspended → fulfilled → verified
 
 # 第八篇　组织权限与治理矩阵
 
-## 16. 权限模型
+## 16 . 权限模型
 
 **[设计建议]** 采用RBAC＋ABAC＋Mandate：
 
@@ -700,7 +700,7 @@ AuthorizationRequest =
 
 下级授权只能更严格，不能突破上级上限；同一Principal在多个委员会的权限**按作用域分别求值，不做全局并集**。组织治理权与`restricted/executable/user/admin`执行档独立，两者都通过才可执行工具。
 
-### 16.1治理矩阵
+### 16.1 治理矩阵
 
 「章程内」始终包含有效Decision/Mandate与用户保留事项限制；「参与」不等于当然有权，需对应MeetingParticipant资格。
 
@@ -713,11 +713,11 @@ AuthorizationRequest =
 | 普通委员 | 无默认组织管理权 | 仅其被授权事项 | 有Membership/会议资格即可按章提案 | 达章程条件可申请，未必能强制召集 | 作为Participant | 仅合格voter | 无默认批准权 | 接受Commitment后在Mandate/工具档内 | 提交风险、异议、复核申请 |
 | 跨委员会成员 | 各Membership分别计算，不互传 | 各组织内分别计算 | 可分别提案，但需标明代表哪一组织 | 任一组织身份满足才可 | 按具体Participant | 按具体组织资格，禁止身份混用 | 各组织分别，不可自我批准利益冲突事项 | 按具体任务/Committee | 依各组织监督规则 |
 
-### 16.2默认保留给用户的事项
+### 16.2 默认保留给用户的事项
 
 **[设计建议]** 初版至少保留：根宪法与根Policy修改、总委员长任免、人类Principal创建与认证、根凭据/远程入口、永久删除组织历史、跨全部委员会的强制根撤销、对外具有重大法律/财务后果行为、用户明确标记不可委派的决定。普通设立专业委员会是否可由中央自决，由根宪法决定，不能默认。
 
-### 16.3冲突、撤销与回避
+### 16.3 冲突、撤销与回避
 
 - 权限冲突：显式deny→保留事项→有效上级约束→特定授权→Role默认；同级冲突提交上级或用户，不由模型择一。
 - 撤销：Mandate revoked立即停止新动作；在途Action按outcome_unknown/取消安全规则处理，不假定已完成或未执行。
@@ -729,7 +729,7 @@ AuthorizationRequest =
 
 # 第九篇　会议制度的架构地位
 
-## 17. 会议是组织基础，但不是所有工作的容器
+## 17 . 会议是组织基础，但不是所有工作的容器
 
 **[设计建议]** 本报告对任务第6.4节问题的回答是：
 
@@ -743,7 +743,7 @@ AuthorizationRequest =
 
 因此，会议必须与Run、Message、Calendar并列区分开，并成为一等聚合。完整的会议制度、类型、程序、同步/异步和联席机制见专项文档。
 
-## 18. 会议形成组织闭环
+## 18 . 会议形成组织闭环
 
 ```text
 有效召集与参与资格
@@ -763,11 +763,11 @@ AI委员通过独立WorkRequest/Run读取被授权材料并提交候选Opinion/V
 
 # 第十篇　数据库与技术架构方案
 
-## 19. 存储原则：本地文档＋每聚合事件日志
+## 19 . 存储原则：本地文档＋每聚合事件日志
 
 **[设计建议]** 遵守零第三方依赖、无SQLite/向量数据库约束，采用JSON文档、JSONL事件、内容寻址Artifact与可重建索引。不要把所有组织对象塞进一个巨大JSON，也不要把现有Run DomainEvent强改成组织事件。
 
-### 19.1 Organization Event Envelope
+### 19 .1 Organization Event Envelope
 
 ```json
 {
@@ -791,7 +791,7 @@ AI委员通过独立WorkRequest/Run读取被授权材料并提交候选Opinion/V
 
 与现有Run DomainEvent的差别：组织事件可能没有memberId/sessionId/runId，因此以aggregateType/aggregateId＋actorPrincipalId为主；关联执行时再放refs，不能伪造Session。
 
-### 19.2建议文档布局（目标，不是已创建）
+### 19.2 建议文档布局（目标，不是已创建）
 
 ```text
 data/org/
@@ -817,7 +817,7 @@ data/org/
 - `messages.jsonl`保存会议原始发言流，正式Opinion/Minutes另外引用，避免记录与总结混同。
 - 现有`data/members/<id>` 不迁移、不改写；P0以Principal/Member映射引用现有身份。
 
-### 19.3写路径与一致性
+### 19.3 写路径与一致性
 
 单聚合命令：
 
@@ -840,7 +840,7 @@ Command(actor, aggregateId, expectedRevision, idempotencyKey)
 - 模型、工具、外部服务永远不在组织文件锁内调用。
 - 外部副作用沿用`outcome_unknown`阻断和人工核实，不以Saga自动重放冒充安全。
 
-### 19.4索引与查询
+### 19.4 索引与查询
 
 索引全部是派生物：
 
@@ -854,7 +854,7 @@ Command(actor, aggregateId, expectedRevision, idempotencyKey)
 - `businessEventByTypeObservedAt`、`eventByDedupKey`：事件路由与去重。
 - `artifactBySha256`、`evidenceBySubject`：证据链与验收。
 
-### 19.5隔离与记忆存储
+### 19.5 隔离与记忆存储
 
 - 默认私有：Member Memory、私人Session和准备材料。
 - 组织可见：Committee Memory只对有效Membership/Role指定范围；离任后不再读新内容，历史合法访问按Policy。
@@ -863,9 +863,9 @@ Command(actor, aggregateId, expectedRevision, idempotencyKey)
 - 跨委员会共享用MemoryGrant指定memory revision、用途、期限和再共享限制；默认分享受控引用或脱敏副本，不开放整个成员目录。
 - 记忆内容分`formal_record / observed_fact / verified_claim / member_opinion / model_inference / external_claim`；检索结果保持该标签和Evidence链，不升级为事实。
 
-## 20. 模块职责与API边界
+## 20 . 模块职责与API边界
 
-### 20.1目标模块（模块化单体）
+### 20.1 目标模块（模块化单体）
 
 | 模块 | 职责 |
 |---|---|
@@ -881,7 +881,7 @@ Command(actor, aggregateId, expectedRevision, idempotencyKey)
 | Organization Query/API | 命令与查询分离、受信actor、revision/idempotency；不向UI暴露文件直写 |
 | Trace/Evaluation Adapter | 组织span、会议流程评估、成本/公平/决议执行率；不篡改事实 |
 
-### 20.2 API草案
+### 20 .2 API草案
 
 | API族 | 典型命令/查询 | 必要控制 |
 |---|---|---|
@@ -897,7 +897,7 @@ Command(actor, aggregateId, expectedRevision, idempotencyKey)
 | `/api/org/projects`、`/tasks`、`/delegations` | 项目/任务/委托/承诺/验收 | originDecision、能力/资源、Evidence |
 | `/api/org/memory` | 记忆检索/候选写入/共享/撤销 | scope、Evidence、MemoryGrant、脱敏 |
 
-## 21. 会议与现有Runtime的运行时架构
+## 21 . 会议与现有Runtime的运行时架构
 
 ```text
 MeetingService（确定性流程，不是LLM）
@@ -918,7 +918,7 @@ MeetingService（确定性流程，不是LLM）
 
 # 第十一篇　现有架构与目标架构差距报告
 
-## 22. 差距、复用、风险与优先级
+## 22 . 差距、复用、风险与优先级
 
 | 能力 | 现有实现 | 目标缺失/冲突 | 处置 | 难度/优先级 |
 |---|---|---|---|---|
@@ -946,7 +946,7 @@ MeetingService（确定性流程，不是LLM）
 
 # 第十二篇　分阶段实施路线
 
-## 23. P0：组织身份与中央定位（先建立可信根）
+## 23 . P0：组织身份与中央定位（先建立可信根）
 
 ### 范围
 
@@ -963,7 +963,7 @@ MeetingService（确定性流程，不是LLM）
 - 非授权者不能设立下级、任命职务或扩大Mandate；下级无法突破上级上限。
 - 多持久化实例并发写同一Membership/Committee时sequence连续、eventId幂等、revision冲突可诊断。
 
-## 24. P1：会议、关系、提案与决议
+## 24 . P1：会议、关系、提案与决议
 
 ### 范围
 
@@ -980,7 +980,7 @@ MeetingService（确定性流程，不是LLM）
 - 崩溃发生在发言、投票、Decision、Task effect各窗口均可恢复，无重复票、重复任务。
 - 原始记录、少数意见、正式Minutes、Decision可分别读取并互相追溯。
 
-## 25. P2：事件、任务、委托、组织记忆与主动运行
+## 25 . P2：事件、任务、委托、组织记忆与主动运行
 
 ### 范围
 
@@ -997,7 +997,7 @@ MeetingService（确定性流程，不是LLM）
 - 离任委员不能读取新组织记忆；指定历史共享仍按Grant有效。
 - 空事件不调用模型；重复事件不重复执行；自主行为可暂停、可审计、可计量成本。
 
-## 26. P3：多委员会扩展、自主治理成长与外部互联
+## 26 . P3：多委员会扩展、自主治理成长与外部互联
 
 ### 范围
 
@@ -1015,7 +1015,7 @@ MeetingService（确定性流程，不是LLM）
 
 # 第十三篇　关键设计决策与待解决问题
 
-## 27. 主要架构决策
+## 27 . 主要架构决策
 
 | 决策点 | 候选与代价 | 推荐及理由 |
 |---|---|---|
@@ -1032,7 +1032,7 @@ MeetingService（确定性流程，不是LLM）
 | 委员能力是否由模型自评 | 自动化高但易夸大 | **声明、证据、独立评估分离**，不自动升职扩权 |
 | 组织撤销是否物理删除 | 实现简单但破坏历史与责任链 | ** dissolved/retired/archived＋succession，永不改写历史** |
 
-## 28. 必须保留的未决问题
+## 28 . 必须保留的未决问题
 
 1. **人类身份范围**：系统是否永远只有当前这一位用户？若未来有多位人类，现有local-panel/共享remote-token不足，需要真正认证与Principal绑定。[待决]
 2. **创始成员映射**：现有委员是否全部成为中央委员会创始成员，还是按名单逐一任命？本报告不擅自给出迁移名单。[待决]
@@ -1051,7 +1051,7 @@ MeetingService（确定性流程，不是LLM）
 
 # 第十四篇　验收标准对照与最终结论
 
-## 29. 对用户12项验收标准的对应
+## 29 . 对用户12项验收标准的对应
 
 1. **中央工作区演化**：第2节以记忆与当前代码说明从目录到中央委员Host，再到目标中央组织的过程。
 2. **用户/总委员长/中央委员会区别**：第2.2、14.1与第16节明确主体、职务、组织、协调Agent四层。
@@ -1066,7 +1066,7 @@ MeetingService（确定性流程，不是LLM）
 11. **避免重复开发**：第5、11、22节明确现有ModelClient/Run/Approval/Scheduler/Evaluation等复用边界。
 12. **可实施设计文档**：领域字段、状态机、矩阵、文档布局、事件信封、API、 Saga、验收与P0–P3均已给出。
 
-## 30. 最终建议
+## 30 . 最终建议
 
 **第一版不要从「几十委员同时聊天」开始，而要从一个可信的组织根开始：**
 
