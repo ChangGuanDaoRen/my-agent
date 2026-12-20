@@ -13,3 +13,10 @@
 - 父子：context_projection/model_generation 挂对应 step；approval/observation 挂 action；child_run 通过 links 关联 parent，不靠时间推断。
 - 白名单 attributes + usage 计数，脱敏测试覆盖；无终态 span 记入 incomplete，不伪装 completed。
 - 旧 buildRunSpans/Timeline/Tree 与 API 字段保留，新增 unifiedTrace 字段（向后兼容）。
+
+## Batch 7 / D4 补齐（2026-12-20）
+- 新增 `policy_evaluation` span：
+  - approval/requested → effect=require_approval，带 policyVersion/actionFingerprint，与 approval span links 互链。
+  - observation/recorded（execution_error 文本以 TOOL_POLICY_DENIED / APPROVAL_INVALID 等开头）→ effect=deny / policyCode=\<拒绝码\>。
+- Approval ↔ Interruption：interruption/created（payload.approvalId）与对应 approval span 双向 links。
+- 仍为只读投影（Event Log 是唯一事实来源）；model_generation↔context_projection、action↔observation 关联已在 Phase 6.3 完成。

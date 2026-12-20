@@ -3,3 +3,7 @@ export { createEvaluationCase, assertionResult, EVALUATION_DIMENSIONS, ASSERTION
 export { evaluateAssertion, evaluateCase } from './evaluator.mjs';
 export { BUILTIN_CASES, listCases, getCase } from './cases.mjs';
 export { appendEvaluationRun, readEvaluationResults, compareEvaluationRuns, EVAL_RESULT_FILE } from './store.mjs';
+export {
+  buildEvaluationRecord, loadEvaluationRecord, deriveAnswerFromHistory,
+  collectArtifactRefs, defaultArtifactResolver, EVALUATION_RECORD_VERSION,
+} from './record-from-run.mjs';

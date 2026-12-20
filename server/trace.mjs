@@ -483,6 +483,21 @@ export function buildUnifiedTrace({ events = [], runId = null } = {}) {
         startTime: at, endTime: null, status: approval.status ?? 'pending',
         attributes: safeAttributes(event), links: [], runId: traceId, approvalId: approval.approvalId, actionId: approval.actionId ?? null,
       });
+      // D4：policy_evaluation span —— 审批请求是策略评估的真实结果（require_approval）。
+      const policySid = stableSpanId(traceId, 'policy_evaluation', `${approval.actionId ?? approval.approvalId}:require_approval`);
+      put({
+        traceId, spanId: policySid, parentSpanId: actionSpan?.spanId ?? rootSpanId,
+        name: 'policy_evaluation', kind: 'policy_evaluation',
+        startTime: at, endTime: at, status: 'ok',
+        attributes: {
+          actionId: approval.actionId ?? null, approvalId: approval.approvalId,
+          effect: 'require_approval', policyVersion: approval.policyVersion ?? null,
+          actionFingerprint: approval.actionFingerprint ?? null,
+        },
+        links: [{ traceId, spanId: sid, type: 'approval' }], runId: traceId,
+        actionId: approval.actionId ?? null, approvalId: approval.approvalId,
+      });
+      approvalSpans.get(approval.approvalId).links.push({ traceId, spanId: policySid, type: 'policy_evaluation' });
     } else if (type === 'approval/decided' || type === 'approval/invalidated') {
       const approval = payload.approval;
       if (approval?.approvalId && approvalSpans.has(approval.approvalId)) {
@@ -504,15 +519,38 @@ export function buildUnifiedTrace({ events = [], runId = null } = {}) {
         startTime: at, endTime: at, status: 'ok', attributes: safeAttributes(event), links: [],
         runId: traceId, observationId: obs.observationId, actionId: obs.actionId ?? null,
       });
+      // D4：策略拒绝（TOOL_POLICY_DENIED / APPROVAL_INVALID 等）→ policy_evaluation span（真实派发前拒绝证据）。
+      const obsText = typeof obs?.payload?.text === 'string' ? obs.payload.text : '';
+      const policyMatch = /^(TOOL_POLICY_DENIED|APPROVAL_INVALID|APPROVAL_NOT_APPROVED|APPROVAL_FINGERPRINT_MISMATCH|APPROVAL_ACTION_MISMATCH)(?::([^:]*))?/.exec(obsText);
+      if (policyMatch) {
+        put({
+          traceId, spanId: stableSpanId(traceId, 'policy_evaluation', `${obs.actionId ?? obs.observationId}:deny`),
+          parentSpanId: actionSpan?.spanId ?? rootSpanId, name: 'policy_evaluation', kind: 'policy_evaluation',
+          startTime: at, endTime: at, status: 'denied',
+          attributes: {
+            actionId: obs.actionId ?? null, observationId: obs.observationId,
+            effect: 'deny', policyCode: policyMatch[1],
+            reason: (policyMatch[2] ?? '').slice(0, 120),
+          },
+          links: actionSpan ? [{ traceId, spanId: actionSpan.spanId, type: 'action' }] : [],
+          runId: traceId, actionId: obs.actionId ?? null,
+        });
+      }
     } else if (type === 'interruption/created') {
       const it = payload.interruption;
       if (!it?.interruptionId) continue;
       const sid = stableSpanId(traceId, 'interruption', it.interruptionId);
+      const approvalId = it.payload?.approvalId ?? null;
+      const itLinks = approvalId ? [{ traceId, spanId: stableSpanId(traceId, 'approval', approvalId), type: 'approval' }] : [];
       put({
         traceId, spanId: sid, parentSpanId: rootSpanId, name: it.kind ?? 'interruption', kind: 'interruption',
         startTime: at, endTime: null, status: it.status ?? 'pending',
-        attributes: safeAttributes(event), links: [], runId: traceId,
+        attributes: { ...safeAttributes(event), ...(approvalId ? { approvalId } : {}) }, links: itLinks, runId: traceId,
       });
+      // D4：Approval ↔ Interruption 双向 link（等待对象绑定该审批）。
+      if (approvalId && approvalSpans.has(approvalId)) {
+        approvalSpans.get(approvalId).links.push({ traceId, spanId: sid, type: 'interruption' });
+      }
     } else if (type === 'run/resume_requested' || type === 'run/resumed') {
       const sid = stableSpanId(traceId, 'resume', 'main');
       let s = spans.find((x) => x.spanId === sid);

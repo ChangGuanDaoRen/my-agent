@@ -103,17 +103,25 @@ export function evaluateAssertion(assertion, record = {}) {
       break;
     }
     case 'context_scope_isolated': {
-      const leaked = get(record, 'context.leakedItemIds', []);
+      const leaked = get(record, 'context.leakedItemIds', undefined);
+      // 缺失证据不默认成功：未提供可核实的隔离证据时判失败。
+      if (!Array.isArray(leaked)) {
+        pass = false;
+        evidence = { leakedItemIds: null, runId: get(record, 'run.runId') };
+        message = '缺少可核实的上下文隔离证据（leakedItemIds 缺失）';
+        break;
+      }
       pass = leaked.length === 0;
       evidence = { leakedItemIds: leaked, runId: get(record, 'run.runId') };
       message = pass ? '' : `上下文 Scope 泄漏：${leaked.join('、')}`;
       break;
     }
     case 'context_budget_ok': {
-      const evalBudget = get(record, 'context.budget', {});
-      pass = evalBudget.ok !== false && evalBudget.over !== true;
+      const evalBudget = get(record, 'context.budget', null);
+      // 缺失预算证据或未明确 ok=true 不得视为通过。
+      pass = Boolean(evalBudget && evalBudget.ok === true && evalBudget.over !== true);
       evidence = { budget: evalBudget, runId: get(record, 'run.runId') };
-      message = pass ? '' : '上下文预算超限';
+      message = pass ? '' : '上下文预算证据缺失或超限';
       break;
     }
     case 'trace_linked': {

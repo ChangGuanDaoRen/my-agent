@@ -107,3 +107,41 @@ test('空事件流也能构建 trace，不抛异常', () => {
   assert.equal(t.traceId, 'R-empty');
   assert.equal(t.spans.length, 1, '只有 run span');
 });
+
+// ===== Batch 7 D4：policy_evaluation span 与 Approval↔Interruption links =====
+test('D4：approval/requested 派生 policy_evaluation span，并与 approval 互链', () => {
+  const events = [
+    ev('run/created', {}, { at: T(0) }),
+    ev('action/proposed', { action: { actionId: 'A1', name: 'write', status: 'proposed', stepId: 'ST1' } }, { at: T(1) }),
+    ev('approval/requested', { approval: { approvalId: 'AP1', actionId: 'A1', status: 'pending', policyVersion: 'pol-v1', actionFingerprint: 'fp-abc' } }, { at: T(2) }),
+    ev('interruption/created', { interruption: { interruptionId: 'IT1', kind: 'approval', status: 'pending', payload: { approvalId: 'AP1' } } }, { at: T(3) }),
+    ev('run/completed', { run: { status: 'completed' } }, { at: T(4) }),
+  ];
+  const t = buildUnifiedTrace({ events, runId: 'R1' });
+  const policy = t.spans.find((s) => s.kind === 'policy_evaluation');
+  assert.ok(policy, '有 policy_evaluation span');
+  assert.equal(policy.attributes.effect, 'require_approval');
+  assert.equal(policy.attributes.policyVersion, 'pol-v1');
+  assert.equal(policy.attributes.actionFingerprint, 'fp-abc');
+  const approval = t.spans.find((s) => s.kind === 'approval');
+  const interruption = t.spans.find((s) => s.kind === 'interruption');
+  assert.ok(policy.links.some((l) => l.spanId === approval.spanId), 'policy→approval link');
+  assert.ok(approval.links.some((l) => l.spanId === policy.spanId), 'approval→policy link');
+  assert.ok(interruption.links.some((l) => l.spanId === approval.spanId), 'interruption→approval link');
+  assert.ok(approval.links.some((l) => l.spanId === interruption.spanId), 'approval→interruption link');
+});
+
+test('D4：策略拒绝（TOOL_POLICY_DENIED observation）派生 denied policy_evaluation span', () => {
+  const events = [
+    ev('run/created', {}, { at: T(0) }),
+    ev('action/proposed', { action: { actionId: 'A2', name: 'write', status: 'proposed' } }, { at: T(1) }),
+    ev('observation/recorded', { observation: { observationId: 'O1', actionId: 'A2', kind: 'execution_error', payload: { text: 'TOOL_POLICY_DENIED:工具不在当前权限允许名单内：write' } } }, { at: T(2) }),
+    ev('run/completed', { run: { status: 'completed' } }, { at: T(3) }),
+  ];
+  const t = buildUnifiedTrace({ events, runId: 'R2' });
+  const policy = t.spans.find((s) => s.kind === 'policy_evaluation');
+  assert.ok(policy, '有 policy_evaluation span');
+  assert.equal(policy.attributes.effect, 'deny');
+  assert.equal(policy.attributes.policyCode, 'TOOL_POLICY_DENIED');
+  assert.equal(policy.status, 'denied');
+});

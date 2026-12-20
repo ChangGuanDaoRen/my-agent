@@ -8,7 +8,7 @@
     "start": "node server/index.mjs",
     "turn": "node run.mjs",
     "test": "node --test",
-    "eval": "node --test tests/phase6-evaluation.test.mjs",
+    "eval": "node --test tests/phase6-evaluation.test.mjs tests/phase7-batch7-evaluation-real-run.test.mjs tests/phase7-batch7-evaluation-host-e2e.test.mjs",
     "benchmark": "node benchmarks/run.mjs",
     "ui:check": "node scripts/ui-smoke.mjs && node scripts/ui-ux-check.mjs",
     "migrate:workspaces": "node scripts/migrate-workspace-context.mjs"

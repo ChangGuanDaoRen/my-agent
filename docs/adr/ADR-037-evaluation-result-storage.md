@@ -10,3 +10,7 @@
 - store.mjs 用 appendEvaluationRun 以 JSONL 追加（evaluation-results.jsonl），每次运行带 evaluationRunId/时间戳/case 结果数组；不覆盖历史。
 - readEvaluationResults 坏行单独计数、不静默吞掉；compareEvaluationRuns 按 caseId 对比两个 runId，输出 regressions/improvements，支持版本间任务质量变化比较。
 - 存储目录独立于生产 Run 数据；不写 Run Event Log；测试用临时目录隔离。
+
+## Batch 7 说明（2026-12-20）
+- Evaluation Record 在内存中派生（record-from-run.mjs），评测结果仍由 `appendEvaluationRun` 以 JSONL 追加保存，不覆盖历史；`npm run eval` 覆盖 Phase 6.4 + Batch 7 的真实 Run 适配测试。
+- 评测不写入生产 Run Event Log / 不修改生产文件（record 为只读快照）。
