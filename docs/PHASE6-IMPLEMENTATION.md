@@ -29,7 +29,29 @@
 | 6.0 审计与合同 | 完成 | PHASE6-ARCHITECTURE + 本文件初版 + ADR-026..037 | 基线 npm test | `26b679a` |
 | 6.1 Model Client | 完成 | `kernel/model-client/`（client/events/errors/index）；Agent Loop / Compressor / Narrate / SessionTitle 全部迁移；归一化事件（含 requestId/provider/model/at）、tool_call.completed、错误白名单、能力三态、generate 流式聚合 | model-client.test 18/18 + phase6-compressor 4/4 + 相关回归；全量 622/620pass/2skip | `3c53a35`，CI Run 33 success |
 | 6.2 Context Engine | 完成 | `kernel/context/engine/`（items/pipeline/projection/index）；接入 run-coordinator 真实路径，产出 `context/projection` 与 `model/generation` 关联事件；Source Registry 经 collectFromSources 进入选择层 | phase6-context-engine 12/12 + phase6-context-engine-integration 3/3；全量 637/635pass/2skip | 本批次待提交 |
-| 6.3 Trace | 待实施 | — | — | — |
+| 6.3 Trace | 完成 | `server/trace.mjs` 新增 `buildUnifiedTrace`（稳定 traceId/spanId/parentSpanId/kind/attributes/links/incomplete），覆盖 model_generation/context_projection/action/approval/observation/interruption/resume/child_run/step/run；API trace 端点增 unifiedTrace 字段（旧字段不动） | phase6-trace-spans 8/8 + 旧 trace 测试 15/15；全量 645/643pass/2skip | 本批次待提交 |
+
+## Phase 6.3 实施细节（本批次）
+
+### 修改前状态
+- `server/trace.mjs` 有 buildRunSpans/Timeline/Tree，但 Span 无 traceId/spanId/parentSpanId，无 Model Generation/Context Projection Span。
+
+### 解决的架构问题
+- 从 Run Event Log 只读构建统一 Span 树，不新增事实存储；traceId=runId，spanId 基于 kind+业务键稳定哈希（不随机、不依赖查询次数）。
+- 覆盖全部要求 kind；父子关系明确（context/model 挂 step、approval/observation 挂 action、child_run 用 links 关联 parent，不靠时间推断）。
+- 脱敏：attributes 只保留白名单字段（身份/ID/计数/时间/状态），usage 只留计数，不含密钥/正文/敏感参数。
+- 无终态事件不伪装 completed，记入 incomplete。
+- 兼容：旧 buildRunSpans/Timeline/Tree 与 API 字段原样保留，仅新增 unifiedTrace 字段。
+
+### 修改文件
+- 改 `server/trace.mjs`、`server/api.mjs`；新增 `tests/phase6-trace-spans.test.mjs`（8 项）。
+
+### 完整 npm test
+- 第一次 645/642pass/1fail/2skip（phase5-child-advanced 公平时序抖动，单独连跑 3/3 通过）；第二次 645/643pass/0fail/2skip。属既有抖动，未放宽断言。
+
+### 未解决 / 已知边界
+- step span 用通用 kind='step'（stepKind 保留原始类型），model_generation 专指模型生成事件 span。
+- policy_evaluation span 尚未单独生成（当前 approval 决策已含 policyVersion/fingerprint 属性）。
 | 6.4 Evaluation | 待实施 | — | — | — |
 
 ## Phase 6.2 实施细节（本批次）

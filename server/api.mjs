@@ -1526,7 +1526,7 @@ export async function handleApi(req, res, url) {
           const tree = runTreeForSession(dir, session?.id ?? parts[4]);
           const node = tree.all.find((item) => item.runId === targetRunId);
           if (!node) { sendJson(res, 404, { error: 'Run 不存在', code: 'RUN_NOT_FOUND' }); return true; }
-          sendJson(res, 200, { sessionId: parts[4], run: runPanelSummary(node), trace: { spans: node.spans, timeline: node.timeline }, tree: node });
+          sendJson(res, 200, { sessionId: parts[4], run: runPanelSummary(node), trace: { spans: node.spans, timeline: node.timeline, unifiedTrace: node.unifiedTrace ?? null }, tree: node });
           return true;
         }
         if (req.method === 'POST' && parts[6] && parts[7] === 'cancel' && parts.length === 8) {

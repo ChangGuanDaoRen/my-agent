@@ -2,6 +2,7 @@
 // span 类型：turn / model（每步模型请求）/ tool（按 callId 配对）/ compact（压缩）。
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { inspectRunEventLog, listRunLogFiles } from '../kernel/runtime/event-store.mjs';
 import { buildRunProjection } from '../kernel/runtime/run-projection.mjs';
 
@@ -310,6 +311,7 @@ export function buildRunTree({ memberDir, sessionId = null, runId: rootRunId = n
       observations: (projection.observationOrder ?? []).map((id) => projection.observations[id]).filter(Boolean),
       spans: buildRunSpans({ events: log.events, runId: info.runId }),
       timeline: buildRunTimeline({ events: log.events }),
+      unifiedTrace: buildUnifiedTrace({ events: log.events, runId: info.runId }),
       children: [],
     };
     nodes.set(info.runId, node);
@@ -325,4 +327,222 @@ export function buildRunTree({ memberDir, sessionId = null, runId: rootRunId = n
   });
   for (const node of nodes.values()) node.children.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
   return { roots, all: [...nodes.values()], diagnostics };
+}
+
+// ===== Phase 6.3：统一 Span Trace（只读诊断投影，Event Log 仍是唯一事实源）=====
+
+function spanTime(event) {
+  const value = event?.occurredAt ?? event?.timestamp ?? event?.at ?? null;
+  const ms = value ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** 稳定 spanId：同 kind+业务键永远得到同一值，不随机、不依赖查询次数。 */
+function stableSpanId(traceId, kind, businessKey) {
+  return `sp-${crypto.createHash('sha256').update(`${traceId}|${kind}|${businessKey}`).digest('hex').slice(0, 16)}`;
+}
+
+const SAFE_ATTRIBUTE_KEYS = new Set([
+  'stepId', 'actionId', 'observationId', 'approvalId', 'childRunId', 'modelGenerationId',
+  'modelRequestId', 'contextProjectionId', 'model', 'provider', 'finishReason', 'tool', 'status',
+  'decision', 'decidedBy', 'fingerprint', 'sequence', 'step', 'kind', 'runId', 'requestId',
+  'projectionId', 'estimatedTokens', 'selectedCount', 'omittedCount', 'version',
+]);
+
+function safeAttributes(event) {
+  const payload = event?.payload ?? {};
+  const attrs = {};
+  for (const key of SAFE_ATTRIBUTE_KEYS) {
+    const value = payload[key] ?? event?.[key];
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') attrs[key] = value;
+  }
+  // usage 只保留计数，不带正文。
+  const usage = payload.usage ?? event?.usage;
+  if (usage && typeof usage === 'object') {
+    attrs.usage = {
+      prompt_tokens: Number.isFinite(Number(usage.prompt_tokens)) ? Number(usage.prompt_tokens) : null,
+      completion_tokens: Number.isFinite(Number(usage.completion_tokens)) ? Number(usage.completion_tokens) : null,
+      total_tokens: Number.isFinite(Number(usage.total_tokens)) ? Number(usage.total_tokens) : null,
+    };
+  }
+  return attrs;
+}
+
+/**
+ * 从单个 Run 的 Event Log 构建统一 Span 树。
+ * 返回 { traceId, rootSpanId, spans, incomplete, links }。
+ * 不修改事件、不发请求、不写任何状态；Span ID 稳定可重建。
+ */
+export function buildUnifiedTrace({ events = [], runId = null } = {}) {
+  const list = Array.isArray(events) ? events.filter((e) => e && typeof e === 'object') : [];
+  const traceId = runId ?? list.find((e) => e.type === 'run/created')?.runId ?? list[0]?.runId ?? 'unknown';
+  const rootSpanId = stableSpanId(traceId, 'run', traceId);
+  const spans = [];
+  const incomplete = [];
+  const put = (span) => spans.push(span);
+
+  // run span（根）
+  const runCreated = list.find((e) => e.type === 'run/created');
+  const runEnd = [...list].reverse().find((e) => ['run/completed', 'run/failed', 'run/cancelled'].includes(e.type));
+  const runStart = spanTime(runCreated) ?? spanTime(list[0]);
+  const runEndMs = spanTime(runEnd);
+  const runStatus = runEnd?.payload?.run?.status ?? (list.at(-1)?.payload?.run?.status ?? 'running');
+  put({
+    traceId, spanId: rootSpanId, parentSpanId: null, name: 'run', kind: 'run',
+    startTime: runStart, endTime: runEndMs, status: runStatus,
+    attributes: safeAttributes({ ...(runCreated ?? {}), payload: { ...(runCreated?.payload ?? {}), status: runStatus } }),
+    links: [], runId: traceId,
+  });
+  if (!runEnd) incomplete.push({ kind: 'run', runId: traceId, reason: 'no_terminal_event' });
+
+  const stepSpans = new Map();
+  const actionSpans = new Map();
+  const approvalSpans = new Map();
+  const childLinks = [];
+  let lastStepSpanForContext = rootSpanId;
+
+  for (const event of list) {
+    const at = spanTime(event);
+    const type = event.type;
+    const payload = event.payload ?? {};
+
+    if (type === 'step/created' || type === 'step/started') {
+      const step = payload.step;
+      if (!step?.stepId) continue;
+      const sid = stableSpanId(traceId, 'step', step.stepId);
+      if (!stepSpans.has(step.stepId)) {
+        stepSpans.set(step.stepId, {
+          traceId, spanId: sid, parentSpanId: rootSpanId, name: `${step.kind} step ${step.sequence ?? ''}`.trim(),
+          // step 用通用 kind 'step'（stepKind 保留原始类型）；model_generation 专指模型生成事件 span。
+          kind: 'step', stepKind: step.kind,
+          startTime: at, endTime: null, status: step.status ?? 'pending',
+          attributes: safeAttributes(event), links: [], runId: traceId, stepId: step.stepId,
+        });
+        lastStepSpanForContext = sid;
+      } else if (type === 'step/started') {
+        const s = stepSpans.get(step.stepId);
+        s.startTime = s.startTime ?? at; s.status = step.status ?? s.status;
+      }
+    } else if (['step/completed', 'step/failed', 'step/cancelled', 'step/skipped'].includes(type)) {
+      const step = payload.step;
+      if (step?.stepId && stepSpans.has(step.stepId)) {
+        const s = stepSpans.get(step.stepId);
+        s.endTime = at; s.status = step.status ?? s.status;
+        Object.assign(s.attributes, safeAttributes(event));
+      }
+    } else if (type === 'context/projection') {
+      const p = payload;
+      const sid = stableSpanId(traceId, 'context_projection', p.projectionId ?? String(at));
+      put({
+        traceId, spanId: sid, parentSpanId: lastStepSpanForContext, name: 'context_projection', kind: 'context_projection',
+        startTime: at, endTime: at, status: 'ok',
+        attributes: {
+          projectionId: p.projectionId ?? null, fingerprint: p.fingerprint ?? null,
+          selectedCount: p.selectedCount ?? null, omittedCount: p.omittedCount ?? null, version: p.version ?? null,
+        },
+        links: [], runId: traceId, contextProjectionId: p.projectionId ?? null,
+      });
+    } else if (type === 'model/generation') {
+      const p = payload;
+      const sid = stableSpanId(traceId, 'model_generation', p.stepId ?? p.modelRequestId ?? String(at));
+      const stepSpan = p.stepId && stepSpans.has(p.stepId) ? stepSpans.get(p.stepId) : null;
+      put({
+        traceId, spanId: sid, parentSpanId: stepSpan?.spanId ?? rootSpanId, name: 'model_generation', kind: 'model_generation',
+        startTime: at, endTime: at, status: p.finishReason === 'error' ? 'error' : 'ok',
+        attributes: safeAttributes(event),
+        links: p.projectionId ? [{ traceId, spanId: stableSpanId(traceId, 'context_projection', p.projectionId), type: 'context_projection' }] : [],
+        runId: traceId, stepId: p.stepId ?? null, modelGenerationId: p.modelRequestId ?? null,
+        modelRequestId: p.modelRequestId ?? null, contextProjectionId: p.projectionId ?? null,
+      });
+    } else if (type === 'action/proposed') {
+      const action = payload.action;
+      if (!action?.actionId) continue;
+      const sid = stableSpanId(traceId, 'action', action.actionId);
+      const stepSpan = action.stepId && stepSpans.has(action.stepId) ? stepSpans.get(action.stepId) : null;
+      actionSpans.set(action.actionId, {
+        traceId, spanId: sid, parentSpanId: stepSpan?.spanId ?? rootSpanId, name: action.name ?? 'action', kind: 'action',
+        startTime: at, endTime: null, status: action.status ?? 'proposed',
+        attributes: safeAttributes(event), links: [], runId: traceId, actionId: action.actionId, stepId: action.stepId ?? null,
+      });
+    } else if (['action/awaiting_approval', 'action/dispatched', 'action/result_persisted', 'action/outcome_unknown', 'action/not_dispatched', 'action/cancelled'].includes(type)) {
+      const action = payload.action;
+      if (action?.actionId && actionSpans.has(action.actionId)) {
+        const s = actionSpans.get(action.actionId);
+        s.status = action.status ?? s.status;
+        if (['succeeded', 'failed_confirmed', 'not_dispatched', 'cancelled', 'outcome_unknown'].includes(action.status)) s.endTime = at;
+        Object.assign(s.attributes, safeAttributes(event));
+      }
+    } else if (type === 'approval/requested') {
+      const approval = payload.approval;
+      if (!approval?.approvalId) continue;
+      const sid = stableSpanId(traceId, 'approval', approval.approvalId);
+      const actionSpan = approval.actionId && actionSpans.has(approval.actionId) ? actionSpans.get(approval.actionId) : null;
+      approvalSpans.set(approval.approvalId, {
+        traceId, spanId: sid, parentSpanId: actionSpan?.spanId ?? rootSpanId, name: 'approval', kind: 'approval',
+        startTime: at, endTime: null, status: approval.status ?? 'pending',
+        attributes: safeAttributes(event), links: [], runId: traceId, approvalId: approval.approvalId, actionId: approval.actionId ?? null,
+      });
+    } else if (type === 'approval/decided' || type === 'approval/invalidated') {
+      const approval = payload.approval;
+      if (approval?.approvalId && approvalSpans.has(approval.approvalId)) {
+        const s = approvalSpans.get(approval.approvalId);
+        s.status = approval.status ?? s.status; s.endTime = at;
+        Object.assign(s.attributes, safeAttributes(event));
+        // decision/decidedBy 嵌在 payload.approval 内，单独提取安全字段。
+        for (const key of ['decision', 'decidedBy', 'status']) {
+          if (approval[key] !== undefined) s.attributes[key] = approval[key];
+        }
+      }
+    } else if (type === 'observation/created' || type === 'observation/recorded') {
+      const obs = payload.observation;
+      if (!obs?.observationId) continue;
+      const sid = stableSpanId(traceId, 'observation', obs.observationId);
+      const actionSpan = obs.actionId && actionSpans.has(obs.actionId) ? actionSpans.get(obs.actionId) : null;
+      put({
+        traceId, spanId: sid, parentSpanId: actionSpan?.spanId ?? rootSpanId, name: 'observation', kind: 'observation',
+        startTime: at, endTime: at, status: 'ok', attributes: safeAttributes(event), links: [],
+        runId: traceId, observationId: obs.observationId, actionId: obs.actionId ?? null,
+      });
+    } else if (type === 'interruption/created') {
+      const it = payload.interruption;
+      if (!it?.interruptionId) continue;
+      const sid = stableSpanId(traceId, 'interruption', it.interruptionId);
+      put({
+        traceId, spanId: sid, parentSpanId: rootSpanId, name: it.kind ?? 'interruption', kind: 'interruption',
+        startTime: at, endTime: null, status: it.status ?? 'pending',
+        attributes: safeAttributes(event), links: [], runId: traceId,
+      });
+    } else if (type === 'run/resume_requested' || type === 'run/resumed') {
+      const sid = stableSpanId(traceId, 'resume', 'main');
+      let s = spans.find((x) => x.spanId === sid);
+      if (!s) {
+        s = { traceId, spanId: sid, parentSpanId: rootSpanId, name: 'resume', kind: 'resume', startTime: at, endTime: null, status: 'pending', attributes: {}, links: [], runId: traceId };
+        spans.push(s);
+      }
+      if (type === 'run/resumed') { s.endTime = at; s.status = 'ok'; }
+    } else if (type === 'child/requested') {
+      const req = payload.childRequest;
+      if (!req) continue;
+      const childRunId = req.childRunId ?? null;
+      if (childRunId) childLinks.push({ traceId: childRunId, spanId: stableSpanId(childRunId, 'run', childRunId), type: 'child_run', runId: childRunId });
+      put({
+        traceId, spanId: stableSpanId(traceId, 'child_run', req.requestId ?? String(at)), parentSpanId: rootSpanId,
+        name: 'child_run', kind: 'child_run', startTime: at, endTime: null, status: req.status ?? 'pending',
+        attributes: { requestId: req.requestId ?? null, childRunId }, links: childLinks.slice(-1), runId: traceId, childRunId,
+      });
+    }
+  }
+
+  for (const s of stepSpans.values()) put(s);
+  for (const s of actionSpans.values()) put(s);
+  for (const s of approvalSpans.values()) put(s);
+
+  // 无终态事件的 span 明确标记 incomplete，不伪装 completed。
+  for (const s of spans) {
+    if (s.endTime === null && s.kind !== 'run' && s.kind !== 'child_run') incomplete.push({ kind: s.kind, spanId: s.spanId, reason: 'no_terminal_event' });
+  }
+
+  spans.sort((a, b) => (a.startTime ?? 0) - (b.startTime ?? 0) || a.kind.localeCompare(b.kind) || a.spanId.localeCompare(b.spanId));
+  return { traceId, rootSpanId, spans, incomplete, links: childLinks };
 }
