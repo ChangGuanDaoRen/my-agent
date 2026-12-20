@@ -80,7 +80,8 @@ test('两条只读并行：总耗时接近一条，结果按模型给的顺序�
         parameters: { type: 'object', properties: {} },
         execute: async (args) => {
           const started = Date.now();
-          await sleep(150);
+          // 区间重叠证明并行；全量并发下增大睡眠以吸收 CPU 争抢带来的启动时间抖动（断言语义不变）。
+          await sleep(400);
           spans.push({ i: args.i, started, ended: Date.now() });
           return `${name}-${args.i}`;
         },

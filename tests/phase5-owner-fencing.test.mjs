@@ -760,6 +760,9 @@ test('正常 HostService 运行：Owner epoch 初始为 1，Run 完成并终态�
   assert.equal(created.payload.owner.ownerId, baseOwner.ownerId);
   assert.equal(created.payload.owner.epoch, 1, 'HostService 准入的新 Owner 初始 epoch 为 1');
   assert.equal(log.events.some((e) => e.type === 'run/completed'), true);
+  // final 事件在 coordinator 内部 emit，owner 释放在 coordinator 返回后的 finally；
+  // 全量并发下两者存在窗口，等待 owner 真正释放（断言值不变，只修正等待时机）。
+  assert.ok(await waitFor(() => inspectRunOwnership({ memberDir, sessionId, runId }).state === 'released', 10000), 'Run 完成后 owner 应释放');
   const ownership = inspectRunOwnership({ memberDir, sessionId, runId });
   assert.equal(ownership.state, 'released');
   assert.equal(ownership.owner.ownerId, baseOwner.ownerId);
