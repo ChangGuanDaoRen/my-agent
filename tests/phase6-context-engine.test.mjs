@@ -8,7 +8,16 @@ import {
 } from '../kernel/context/engine/index.mjs';
 
 const NOW = '2026-12-20T00:00:00.000Z';
-const item = (o) => createContextItem({ createdAt: NOW, updatedAt: NOW, ...o });
+// 测试辅助：按 kind 自动补默认身份绑定（fail-closed 合同要求每个 scope 必须有绑定）。
+const DEFAULT_REF = { agentId: 'agent-T', sessionId: 'S', taskId: 'T', runId: 'R', stepId: 'ST' };
+const REQUIRED_BY_KIND = { identity: ['agentId'], session: ['sessionId'], task: ['taskId'], working: ['runId'], historical: ['sessionId'], retrieved: ['sessionId'], runtime: ['runId', 'stepId'] };
+const item = (o) => {
+  const keys = REQUIRED_BY_KIND[o.kind] ?? [];
+  // 显式 metadata 身份优先（测试常以 metadata 表达归属），否则用默认值。
+  const defaults = Object.fromEntries(keys.map((k) => [k, o.metadata?.[k] ?? DEFAULT_REF[k]]));
+  const scopeRef = { ...defaults, ...(o.scopeRef ?? {}) };
+  return createContextItem({ createdAt: NOW, updatedAt: NOW, ...o, scopeRef });
+};
 
 test('Context Item schema：字段完整、kind 默认信任正确、缺内容报错', () => {
   const it = item({ kind: 'retrieved', source: 'docs', content: 'hello' });
@@ -22,12 +31,14 @@ test('Context Item schema：字段完整、kind 默认信任正确、缺内容�
 });
 
 test('稳定 ID：同来源同内容稳定，不依赖数组位置/随机；不同内容不同', () => {
-  const a = stableContextItemId({ source: 's', kind: 'session', content: 'x' });
-  const b = stableContextItemId({ source: 's', kind: 'session', content: 'x' });
-  const c = stableContextItemId({ source: 's', kind: 'session', content: 'y' });
+  const a = stableContextItemId({ source: 's', kind: 'session', scope: 'session', scopeRef: { sessionId: 'S' }, content: 'x' });
+  const b = stableContextItemId({ source: 's', kind: 'session', scope: 'session', scopeRef: { sessionId: 'S' }, content: 'x' });
+  const c = stableContextItemId({ source: 's', kind: 'session', scope: 'session', scopeRef: { sessionId: 'S' }, content: 'y' });
   assert.equal(a, b);
   assert.notEqual(a, c);
-  assert.equal(stableContextItemId({ stableKey: 'fixed' }), 'ci-fixed');
+  const keyed = stableContextItemId({ stableKey: 'fixed', scope: 'session', scopeRef: { sessionId: 'S' } });
+  assert.ok(keyed.startsWith('ci-') && keyed !== 'ci-fixed', 'stableKey 也拼接 scope 身份，防止跨 scope 复用');
+  assert.notEqual(keyed, stableContextItemId({ stableKey: 'fixed', scope: 'session', scopeRef: { sessionId: 'OTHER' } }), '不同 session 身份 → 不同 ID');
 });
 
 test('Scope 隔离：session/task/run/step 各归其位，Child 不读 Parent 私有', () => {
@@ -125,16 +136,17 @@ test('Source 适配：retrieve 结果转 retrieved Item，失败不拖垮，取�
       return { items: [{ sourceId: 'docs', text: '命中', ref: 'file.md', title: '文档' }], errors: [] };
     },
   };
-  const out = await collectFromSources(registry, '关键词');
+  const out = await collectFromSources(registry, '关键词', { invocation: { sessionId: 'S' } });
   assert.equal(out.items.length, 1);
   assert.equal(out.items[0].trustLevel, 'external', '外部来源不升级');
+  assert.equal(out.items[0].scopeRef.sessionId, 'S', '外部来源绑定当前 Session');
   assert.deepEqual(out.refs, ['file.md']);
   const ctrl = new AbortController(); ctrl.abort();
   await assert.rejects(() => collectFromSources(registry, 'x', { signal: ctrl.signal }), (e) => e.name === 'AbortError');
 });
 
 test('fromSourceResult：外部来源的 title/score 进 metadata，不成为可信事实', () => {
-  const it = fromSourceResult({ text: 'x', title: 'T', score: 0.8, ref: 'r' }, { id: 'docs', priority: 70 });
+  const it = fromSourceResult({ text: 'x', title: 'T', score: 0.8, ref: 'r' }, { id: 'docs', priority: 70 }, { sessionId: 'S' });
   assert.equal(it.kind, 'retrieved');
   assert.equal(it.trustLevel, 'external');
   assert.equal(it.metadata.title, 'T');

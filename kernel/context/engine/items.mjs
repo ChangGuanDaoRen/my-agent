@@ -12,6 +12,15 @@ export const TRUST_LEVELS = Object.freeze(['trusted', 'verified', 'unverified', 
 export const COMPRESSION_POLICIES = Object.freeze(['retain', 'summarizable', 'droppable']);
 export const RETRIEVAL_POLICIES = Object.freeze(['always', 'on-demand', 'never']);
 
+// 每个 scope 必须有可核实的身份绑定（fail-closed）。缺绑定 ≠ 全局可见。
+export const SCOPE_IDENTITY_KEYS = Object.freeze({
+  agent: ['agentId'],
+  session: ['sessionId'],
+  task: ['taskId'],
+  run: ['runId'],
+  step: ['runId', 'stepId'],
+});
+
 // 各 kind 的默认信任与生命周期（ADR-029）：默认信任保守，外部来源不会自动升级。
 const KIND_DEFAULTS = Object.freeze({
   identity: { trustLevel: 'trusted', scope: 'agent', compressionPolicy: 'retain', retrievalPolicy: 'always' },
@@ -36,15 +45,34 @@ function str(value, fallback = '') {
   return typeof value === 'string' ? value : fallback;
 }
 
-/** 稳定 ID：优先用显式 stableKey；否则用 source+kind+内容哈希（不依赖数组位置/随机值）。 */
-export function stableContextItemId({ stableKey, source, kind, content, contentRef }) {
-  if (typeof stableKey === 'string' && stableKey !== '') return `ci-${stableKey}`;
-  const basis = JSON.stringify({
+/**
+ * 稳定 ID：scope + 身份绑定 + source + kind + 内容哈希。
+ * 同一来源对象在不同 Session/Task/Run/Step 下必须得到不同 ID（身份进入哈希）。
+ * 显式 stableKey 也必须与 scope 身份拼接，避免跨 scope 复用同一 key。
+ */
+export function stableContextItemId({ stableKey, source, kind, scope, scopeRef = {}, content, contentRef }) {
+  const identity = SCOPE_IDENTITY_KEYS[scope] ?? [];
+  const bound = {};
+  for (const key of identity) bound[key] = str(scopeRef?.[key]);
+  const tail = JSON.stringify({
     source: str(source), kind: str(kind),
     content: typeof content === 'string' ? content : null,
     contentRef: str(contentRef),
   });
+  const basis = `${str(scope)}|${JSON.stringify(bound)}|${str(stableKey)}|${tail}`;
   return `ci-${crypto.createHash('sha256').update(basis).digest('hex').slice(0, 24)}`;
+}
+
+/** 从 scopeRef 或 metadata 抽取并校验某 scope 的身份绑定；缺失返回 null（fail-closed）。 */
+export function resolveScopeRef(scope, { scopeRef = {}, metadata = {} } = {}) {
+  const keys = SCOPE_IDENTITY_KEYS[scope] ?? [];
+  const out = {};
+  for (const key of keys) {
+    const value = str(scopeRef[key]) || str(metadata[key]);
+    if (value === '') return null; // 缺绑定 → 拒绝，不 fail-open
+    out[key] = value;
+  }
+  return out;
 }
 
 /**
@@ -71,6 +99,13 @@ export function createContextItem(input = {}) {
   const hasRef = typeof input.contentRef === 'string' && input.contentRef !== '';
   if (!hasContent && !hasRef) throw new ContextItemError('CONTEXT_ITEM_NO_CONTENT', 'Context Item 必须有 content 或 contentRef', { kind });
 
+  const metadata = input.metadata && typeof input.metadata === 'object' ? { ...input.metadata } : {};
+  // fail-closed：每个 scope 必须有可核实的身份绑定，缺绑定直接拒绝。
+  const boundRef = resolveScopeRef(scope, { scopeRef: input.scopeRef ?? {}, metadata });
+  if (!boundRef) {
+    throw new ContextItemError('CONTEXT_ITEM_SCOPE_UNBOUND', `scope=${scope} 缺少身份绑定：${(SCOPE_IDENTITY_KEYS[scope] ?? []).join('、')}`, { scope, kind });
+  }
+
   const now = str(input.createdAt) || new Date().toISOString();
   const content = hasContent ? input.content : null;
   const costBasis = typeof content === 'string' ? content : (isStructured ? JSON.stringify(content) : '');
@@ -81,13 +116,14 @@ export function createContextItem(input = {}) {
   const item = {
     schemaVersion: CONTEXT_ITEM_VERSION,
     contextItemId: stableContextItemId({
-      stableKey: input.stableKey, source: input.source, kind,
+      stableKey: input.stableKey, source: input.source, kind, scope, scopeRef: boundRef,
       content: typeof content === 'string' ? content : null,
       contentRef: hasRef ? input.contentRef : (isStructured ? costBasis : null),
     }),
     kind,
     source: str(input.source, kind),
     scope,
+    scopeRef: boundRef,
     trustLevel,
     priority: Number.isFinite(Number(input.priority)) ? Number(input.priority) : 50,
     createdAt: now,
@@ -97,18 +133,29 @@ export function createContextItem(input = {}) {
     tokenCost,
     compressionPolicy,
     retrievalPolicy,
-    metadata: input.metadata && typeof input.metadata === 'object' ? { ...input.metadata } : {},
+    metadata,
   };
   return Object.freeze(item);
 }
 
-/** 把 Source Registry retrieve() 的旧形状适配成 retrieved Context Item。 */
-export function fromSourceResult(result = {}, source = {}) {
+/**
+ * 把 Source Registry retrieve() 结果适配成 retrieved Context Item。
+ * invocation 必须显式给出当前作用域身份（sessionId/taskId/runId/stepId/agentId）；
+ * 外部检索结果永远是 external/reference，不继承来源信任，不扩大可见范围。
+ */
+export function fromSourceResult(result = {}, source = {}, invocation = {}) {
+  const scope = source.scope === 'agent' || source.scope === 'task' || source.scope === 'run' || source.scope === 'step'
+    ? source.scope : 'session';
+  const scopeRef = {};
+  for (const key of SCOPE_IDENTITY_KEYS[scope]) {
+    if (str(invocation[key]) !== '') scopeRef[key] = str(invocation[key]);
+  }
   return createContextItem({
     kind: 'retrieved',
     source: source.id ?? result.sourceId ?? 'source',
     stableKey: result.ref || result.title || undefined,
-    scope: source.scope === 'agent' || source.scope === 'task' || source.scope === 'run' || source.scope === 'step' ? source.scope : 'session',
+    scope,
+    scopeRef,
     // 外部检索结果永远是 external / unverified，不继承 source 的 trustLevel 作为可信指令。
     trustLevel: 'external',
     priority: Number.isFinite(Number(source.priority)) ? Number(source.priority) : 40,

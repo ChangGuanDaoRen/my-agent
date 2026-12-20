@@ -1,7 +1,7 @@
 // Context Engine Pipeline（ADR-030/031/032/033）：
 // collect → normalize → scope filter → trust evaluate → rank → conflict resolve → budget allocate → compress/retain → project
 // 这一步只做「选择 + 投影」，不写 Canonical History、不改 Pin、不碰 Run 状态、不执行工具。
-import { createContextItem, fromSourceResult, ContextItemError } from './items.mjs';
+import { createContextItem, fromSourceResult, resolveScopeRef, ContextItemError } from './items.mjs';
 import { buildProjection, sha256Short } from './projection.mjs';
 
 const TRUST_RANK = { trusted: 0, verified: 1, unverified: 2, external: 3 };
@@ -38,32 +38,39 @@ export function filterByScope(items = [], access = {}) {
   for (const item of items) {
     let allowed = false;
     let reason = '';
+    // fail-closed：Item 必须有自己的身份绑定；缺绑定一律拒绝，不当成全局可见。
+    const bound = resolveScopeRef(item.scope, { scopeRef: item.scopeRef ?? {}, metadata: item.metadata ?? {} });
+    if (!bound) {
+      omitted.push({ ...item, omittedReason: 'scope_unbound' });
+      continue;
+    }
     switch (item.scope) {
       case 'agent':
-        allowed = !access.agentId || !item.metadata?.agentId || item.metadata.agentId === access.agentId;
+        // agent 级：必须有 access.agentId 且绑定一致；无 agentId 的 invocation 不得使用 agent Item。
+        allowed = !!access.agentId && bound.agentId === access.agentId;
         reason = allowed ? 'scope_agent' : 'scope_agent_mismatch';
         break;
       case 'session':
-        allowed = !!access.sessionId && (!item.metadata?.sessionId || item.metadata.sessionId === access.sessionId);
+        allowed = !!access.sessionId && bound.sessionId === access.sessionId;
         reason = allowed ? 'scope_session' : 'scope_session_mismatch';
         break;
       case 'task':
-        allowed = !!access.taskId && (!item.metadata?.taskId || item.metadata.taskId === access.taskId);
+        allowed = !!access.taskId && bound.taskId === access.taskId;
         reason = allowed ? 'scope_task' : 'scope_task_mismatch';
         break;
       case 'run':
-        allowed = !!access.runId && item.metadata?.runId === access.runId;
+        allowed = !!access.runId && bound.runId === access.runId;
         reason = allowed ? 'scope_run' : 'scope_run_private';
         break;
       case 'step':
-        allowed = !!access.runId && !!access.stepId && item.metadata?.runId === access.runId && item.metadata?.stepId === access.stepId;
+        allowed = !!access.runId && !!access.stepId && bound.runId === access.runId && bound.stepId === access.stepId;
         reason = allowed ? 'scope_step' : 'scope_step_private';
         break;
       default:
         allowed = false; reason = 'scope_unknown';
     }
-    // Child Run 明确不得读取 Parent Run 私有上下文。
-    if (allowed && access.childOfRunId && (item.scope === 'run' || item.scope === 'step') && item.metadata?.runId === access.childOfRunId) {
+    // Child Run 明确不得读取 Parent Run/Step 私有上下文。
+    if (allowed && access.childOfRunId && (item.scope === 'run' || item.scope === 'step') && bound.runId === access.childOfRunId) {
       allowed = false; reason = 'scope_parent_run_private';
     }
     if (allowed) pass.push(item);
@@ -226,7 +233,7 @@ export function projectContext({
       overBudget: budgetResult.overBudget.map((o) => o.contextItemId),
     },
     estimatedTokens: budgetResult.usedTokens,
-    config, promptFingerprint, toolFingerprint, now,
+    config, promptFingerprint, toolFingerprint, now, access,
   });
 
   return {
@@ -241,10 +248,26 @@ export function projectContext({
 }
 
 /** 异步预取 Source Registry：把 retrieve 结果适配为 retrieved Items，失败不拖垮。 */
-export async function collectFromSources(registry, query, { signal = null, limit = 5, budgetChars = 4000 } = {}) {
+export async function collectFromSources(registry, query, { signal = null, limit = 5, budgetChars = 4000, invocation = {} } = {}) {
   if (!registry || typeof registry.retrieve !== 'function' || !query) return { items: [], errors: [], refs: [] };
   const result = await registry.retrieve(query, { limit, budgetChars, signal });
-  const items = (result.items ?? []).map((entry) => fromSourceResult(entry, { id: entry.sourceId, priority: entry.priority }));
-  const refs = (result.items ?? []).map((entry) => entry.ref ?? entry.title ?? '').filter(Boolean);
-  return { items, errors: result.errors ?? [], refs, truncated: result.truncated ?? false };
+  // invocation 显式传入当前作用域身份；来源失败/取消/无绑定都不扩大可见范围（不产生可用 item）。
+  const items = [];
+  const errors = [...(result.errors ?? [])];
+  const refs = [];
+  for (const entry of (result.items ?? [])) {
+    try {
+      items.push(fromSourceResult(
+        entry,
+        { id: entry.sourceId, priority: entry.priority, scope: entry.scope ?? 'session' },
+        invocation,
+      ));
+      const ref = entry.ref ?? entry.title ?? '';
+      if (ref) refs.push(ref);
+    } catch (error) {
+      // 无身份绑定等构造失败：记入 errors，不中断、不注入（fail-closed）。
+      errors.push({ sourceId: entry.sourceId ?? 'source', error: String(error?.message ?? error) });
+    }
+  }
+  return { items, errors, refs, truncated: result.truncated ?? false };
 }

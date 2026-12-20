@@ -620,12 +620,14 @@ export async function runCoordinator(options = {}) {
     try {
       const sourcesResult = loadConfiguredContextSources(memberDir);
       const registry = createContextSourceRegistry({ sources: sourcesResult.sources });
-      const collected = await collectFromSources(registry, typeof text === 'string' ? text : '', { signal, limit: 5 });
+      const invocation = { agentId: memberId, sessionId, taskId: effectiveTaskId, runId: run.runId, stepId: null };
+      const collected = await collectFromSources(registry, typeof text === 'string' ? text : '', { signal, limit: 5, invocation });
       const rawContextItems = [...collected.items];
-      // 当前 Run 的运行时元数据作为 runtime item（step 私有，其他 Run 不可见）。
+      // 当前 Run 的任务元数据作为 task item，显式绑定 taskId 与 scopeRef（fail-closed）。
       if (effectiveTaskId) {
         rawContextItems.push(createContextItem({
-          kind: 'task', source: 'task', content: `当前任务 ID：${effectiveTaskId}。按已批准的计划推进，不要擅自扩大范围。`,
+          kind: 'task', source: 'task', content: `当前任务 ID：${effectiveTaskId}。按已批准的计划推进，不要擅自扩大范围。`, scope: 'task',
+          scopeRef: { taskId: effectiveTaskId },
           metadata: { taskId: effectiveTaskId, sessionId },
         }));
       }
@@ -637,7 +639,7 @@ export async function runCoordinator(options = {}) {
       };
       const projected = projectContext({
         rawItems: rawContextItems,
-        access: { sessionId, taskId: effectiveTaskId, runId: run.runId, stepId: null, childOfRunId: run.kind === 'child' ? run.parentRunId ?? null : null },
+        access: { agentId: memberId, sessionId, taskId: effectiveTaskId, runId: run.runId, stepId: null, childOfRunId: run.kind === 'child' ? run.parentRunId ?? null : null },
         sources: collected.refs,
         config: { model: llm.model, provider: member?.model?.provider ?? null, contextWindow: llm.contextWindow, maxTokens: llm.maxTokens },
         budget: ctxBudget,

@@ -11,3 +11,7 @@
 - 稳定 ID 优先显式 stableKey，否则按 source+kind+内容哈希，不依赖数组位置/随机值。
 - content 支持字符串与结构化对象/数组（图片 parts/附件），tokenCost 按 JSON 估算，不 String() 强转。
 - fromSourceResult 把外部检索结果固定为 external/droppable，不继承来源信任。
+
+## Batch 1 加固（2026-12-20）
+- stableContextItemId 纳入 scope + scopeRef 身份绑定：同内容不同 Session/Task/Run/Step 得到不同 ID；显式 stableKey 也拼接 scope 身份，防止跨 scope 复用。
+- Item 新增 scopeRef 字段（校验后的身份绑定），与 metadata 分离；metadata 仍可携带展示信息。

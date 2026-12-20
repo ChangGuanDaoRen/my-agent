@@ -13,26 +13,36 @@ function stableStringify(value) {
 
 /**
  * 稳定 fingerprint：相同输入顺序与配置产生相同值。
- * 反映真实模型输入相关的 item 顺序、内容哈希与配置；不只根据 item ID。
+ * 反映真实模型输入相关的：作用范围身份、策略、item 顺序、内容哈希、配置与版本。
+ * 不同 Session/Task/Run/Step 身份即使内容相同，fingerprint 也不同。
  */
 export function projectionFingerprint({
   selected = [], itemRefs = [], config = {}, promptFingerprint = null, toolFingerprint = null,
+  access = null,
 } = {}) {
   const basis = {
     version: PROJECTION_VERSION,
     promptFingerprint: promptFingerprint ?? null,
     toolFingerprint: toolFingerprint ?? null,
+    // 作用范围身份进入 fingerprint：同内容不同 Session/Task/Run/Step 必须不同。
+    access: access ? {
+      agentId: access.agentId ?? null, sessionId: access.sessionId ?? null,
+      taskId: access.taskId ?? null, runId: access.runId ?? null, stepId: access.stepId ?? null,
+    } : null,
     config: {
       contextWindow: config.contextWindow ?? null,
       maxTokens: config.maxTokens ?? null,
       model: config.model ?? null,
       provider: config.provider ?? null,
     },
-    // itemRefs 保序；每项带内容哈希，内容变则 fingerprint 变。
+    // itemRefs 保序；每项带 scope 身份、策略与内容哈希，任一变化 fingerprint 即变。
     items: itemRefs.map((ref, index) => ({
       index,
       contextItemId: ref.contextItemId ?? null,
       kind: ref.kind ?? null,
+      scope: ref.scope ?? null,
+      scopeRef: ref.scopeRef ?? null,
+      trustLevel: ref.trustLevel ?? null,
       contentHash: ref.contentHash ?? null,
     })),
     selectedCount: selected.length,
@@ -51,11 +61,13 @@ export function buildProjection({
   runId = null, stepId = null, modelGenerationId = null, requestId = null,
   selected = [], omitted = [], sourceRefs = [], budgetBreakdown = {},
   estimatedTokens = 0, config = {}, promptFingerprint = null, toolFingerprint = null, now = null,
+  access = null,
 } = {}) {
   const itemRefs = selected.map((item) => ({
     contextItemId: item.contextItemId,
     kind: item.kind,
     scope: item.scope,
+    scopeRef: item.scopeRef ?? null,
     trustLevel: item.trustLevel,
     contentHash: sha256Short(item.content ?? item.contentRef ?? ''),
     tokenCost: item.tokenCost,
@@ -69,7 +81,7 @@ export function buildProjection({
     tokenCost: item.tokenCost,
     omittedReason: item.omittedReason ?? 'unspecified',
   }));
-  const fingerprint = projectionFingerprint({ selected, itemRefs, config, promptFingerprint, toolFingerprint });
+  const fingerprint = projectionFingerprint({ selected, itemRefs, config, promptFingerprint, toolFingerprint, access });
   return Object.freeze({
     schemaVersion: PROJECTION_VERSION,
     projectionId: projectionId ?? `cp-${fingerprint.slice(0, 16)}`,
