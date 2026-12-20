@@ -24,14 +24,33 @@ function keyOf(provider) {
   }
 }
 
+// 长上下文档位词表：上游/各内核叫法不一（Trae 用 light/high/extra_high，Qoder 用 low/high/max，
+// OpenAI 系用 minimal/low/medium/high，CodeArts 常不声明）。界面与 pi 只认 off/minimal/low/medium/high/xhigh/max，
+// 所以这里把上游词归一化到这套键上，线上仍发上游原词（thinkingLevelMap 的值）。
+const PI_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const LEVEL_ALIASES = { light: 'low', extra_high: 'max', 'extra-high': 'max', ultra: 'max', highest: 'max', none: 'off', disabled: 'off' };
+
 function levelsOf(model) {
-  const map = {};
+  const raw = [];
   if (Array.isArray(model?.reasoning_efforts)) {
     for (const level of model.reasoning_efforts) {
-      if (typeof level === 'string' && level !== '') map[level] = level;
+      if (typeof level === 'string' && level !== '') raw.push(level);
     }
   }
-  if (model?.reasoning_can_disable === true) map.off = 'none';
+  const canDisable = model?.reasoning_can_disable === true;
+  if (raw.length === 0 && !canDisable) return null;
+  const map = {};
+  // 第一轮：上游本身就是 pi 档位名的，直接落位，优先级最高。
+  for (const level of raw) {
+    if (PI_LEVELS.includes(level)) map[level] = level;
+  }
+  // 第二轮：别名映射；已被精确档位占用的键不覆盖。
+  for (const level of raw) {
+    const key = PI_LEVELS.includes(level) ? level : LEVEL_ALIASES[level];
+    if (!key) continue;
+    if (key !== 'off' && map[key] === undefined) map[key] = level;
+  }
+  if (canDisable || raw.some((level) => LEVEL_ALIASES[level] === 'off' || level === 'none')) map.off = 'none';
   return Object.keys(map).length > 0 ? map : null;
 }
 
