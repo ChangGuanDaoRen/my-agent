@@ -25,7 +25,7 @@
 | 子阶段 | 状态 | 实际实现 | 测试 | 提交 |
 |---|---|---|---|---|
 | 6.0 审计与合同 | 完成 | 本文件 + PHASE6-ARCHITECTURE + ADR-026..037 | 基线 npm test（见风险 2） | 待提交 |
-| 6.1 Model Client | 待实施 | — | — | — |
+| 6.1 Model Client | 模块层已完成，调用者迁移待确认 | `kernel/model-client/`（client/events/errors/index），12 项测试；Agent Loop/Compressor 迁移未做（见基线风险 1） | model-client.test 12/12 | 待提交 |
 | 6.2 Context Engine | 待实施 | — | — | — |
 | 6.3 Trace | 待实施 | — | — | — |
 | 6.3 Evaluation | 待实施 | — | — | — |
