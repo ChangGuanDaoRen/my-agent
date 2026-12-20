@@ -17,7 +17,7 @@ import { queueFileOf, takeQueue, appendQueueMany } from '../queue.mjs';
 import { createToolJournal, UNSAFE_RECOVERY_STATES } from '../tool-journal.mjs';
 import {
   prepareActiveContext, buildContextBreakdown, estimateMessagesTokens,
-  buildContextPlan, partsFromPromptSections, evaluateRequestBudget,
+  buildContextPlan, partsFromPromptSections, evaluateRequestBudget, selectionBudgetFor,
   loadConfiguredContextSources, createContextSourceRegistry,
 } from '../context/index.mjs';
 import {
@@ -631,12 +631,10 @@ export async function runCoordinator(options = {}) {
           metadata: { taskId: effectiveTaskId, sessionId },
         }));
       }
-      const ctxBudget = {
-        maxTokens: Number(llm.contextWindow) > 0
-          ? Math.floor(Number(llm.contextWindow) * 0.25) // 只给「选择层」分配一部分窗口，主体仍留给 History/Input。
-          : 2000,
-        reserved: 0,
-      };
+      // D1：两段预算口径统一（selectionBudgetFor 与最终门禁 evaluateRequestBudget 同一把尺）：
+      // 选择层上限 = min(窗口 25%, 最终门禁估算的剩余额度)；不得把请求推向超限，超限仍由 enforceRequestBudget 阻断/压缩。
+      const selectionBudget = selectionBudgetFor({ llm, messages: messagesForWire(messages, llm), tools: chatTools });
+      const ctxBudget = { maxTokens: selectionBudget.maxTokens, reserved: 0 };
       const projected = projectContext({
         rawItems: rawContextItems,
         access: { agentId: memberId, sessionId, taskId: effectiveTaskId, runId: run.runId, stepId: null, childOfRunId: run.kind === 'child' ? run.parentRunId ?? null : null },
@@ -658,6 +656,9 @@ export async function runCoordinator(options = {}) {
         selectedCount: contextProjection.itemRefs.length,
         omittedCount: contextProjection.omittedItems.length,
         estimatedTokens: contextProjection.estimatedTokens,
+        // D1：选择层预算额度与依据（window_ratio / remaining / no_window_fallback），供审计口径。
+        selectionMaxTokens: ctxBudget.maxTokens,
+        selectionBudgetBasis: selectionBudget.basis,
         sourceErrors: collected.errors.length,
         version: contextProjection.version,
       });

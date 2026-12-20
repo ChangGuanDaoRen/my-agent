@@ -111,3 +111,22 @@ export function evaluateRequestBudget({ llm = {}, messages = [], tools = [], saf
     note: '本地估算（非提供方真实 token 计数）；超过窗口时必须在请求前压缩或阻止请求，不能静默发送。',
   };
 }
+
+/**
+ * Context Engine 选择层预算（ADR-032/D1）：与最终门禁 evaluateRequestBudget 口径统一。
+ * 上限 = min(窗口 * ratio, 最终门禁估算的剩余额度)，用同一把尺（均 TOKEN_SOURCE_ESTIMATE），
+ * 选择层不得把请求推向超限；最终仍由 evaluateRequestBudget 阻断/压缩。
+ */
+export function selectionBudgetFor({ llm = {}, messages = [], tools = [], ratio = 0.25, fallbackTokens = 2000 } = {}) {
+  const budget = compactBudget(llm);
+  const window = Number(budget.contextWindow) > 0 ? Number(budget.contextWindow) : 0;
+  const byRatio = window > 0 ? Math.floor(window * ratio) : fallbackTokens;
+  if (!window) return { maxTokens: byRatio, basis: 'no_window_fallback', window: null, remaining: null, finalGate: null };
+  const finalGate = evaluateRequestBudget({ llm, messages, tools });
+  const remaining = Math.max(0, window - Number(finalGate.total ?? 0));
+  return {
+    maxTokens: Math.min(byRatio, remaining),
+    basis: remaining < byRatio ? 'remaining' : 'window_ratio',
+    window, remaining, finalGate,
+  };
+}
