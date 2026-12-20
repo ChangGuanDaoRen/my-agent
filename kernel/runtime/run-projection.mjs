@@ -369,9 +369,8 @@ function applyGeneration(projection, event, payload) {
   };
 }
 
-export function applyRunEvent(projectionInput, rawEvent) {
-  if (!projectionInput || typeof projectionInput !== 'object') throw fail('RUN_PROJECTION_INVALID', 'projection 必须是对象');
-  const projection = clone(projectionInput);
+// 就地应用事件（只给内部 buildRunProjection / 已克隆的对象用）；对外导出的 applyRunEvent 仍克隆保持纯性。
+function applyRunEventInPlace(projection, rawEvent) {
   const event = validateDomainEvent(rawEvent);
   if (event.schemaVersion !== 1) throw fail('DOMAIN_EVENT_UNSUPPORTED_SCHEMA_VERSION', `不支持的 schemaVersion ${event.schemaVersion}`);
   if (!RUN_EVENT_SET.has(event.type)) throw fail('RUN_EVENT_UNKNOWN_TYPE', `未知 Run 事件类型：${event.type}`);
@@ -544,6 +543,12 @@ export function applyRunEvent(projectionInput, rawEvent) {
   return projection;
 }
 
+/** 纯函数式应用：不修改入参（克隆后应用）。run-mutation 事务内每次 append 用它。 */
+export function applyRunEvent(projectionInput, rawEvent) {
+  if (!projectionInput || typeof projectionInput !== 'object') throw fail('RUN_PROJECTION_INVALID', 'projection 必须是对象');
+  return applyRunEventInPlace(clone(projectionInput), rawEvent);
+}
+
 export function buildRunProjection(events = [], options = {}) {
   if (!Array.isArray(events)) throw fail('RUN_PROJECTION_INVALID', 'events 必须是数组');
   let projection = options.base ? clone(options.base) : emptyRunProjection();
@@ -552,7 +557,8 @@ export function buildRunProjection(events = [], options = {}) {
   }
   for (const event of events) {
     if (options.afterSequence !== undefined && event.sequence <= options.afterSequence) continue;
-    projection = applyRunEvent(projection, event);
+    // E5：重建用就地应用，避免每事件深拷贝整个 Projection（O(n²) → O(n)）。
+    projection = applyRunEventInPlace(projection, event);
   }
   if (options.requireRun !== false && !projection.run && events.length > 0) {
     throw fail('RUN_PROJECTION_RUN_MISSING', 'Projection 重建完成但没有 Run');
