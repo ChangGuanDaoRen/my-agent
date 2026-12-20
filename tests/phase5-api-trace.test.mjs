@@ -164,6 +164,23 @@ test('POST 用户输入等待恢复：resolution 持久化 ResumeRequest；outco
   const blocked = await request('POST', `/api/members/${member.id}/sessions/${session.id}/interruptions/${outWait.interruption.interruptionId}/resolve`, { resolution: { verified: true }, source: 'bootstrap' });
   assert.equal(blocked.status, 400);
   assert.equal(blocked.data.code, 'OUTCOME_RECONCILIATION_REQUIRES_MANUAL_VERIFICATION');
+
+  // P1-3：人工核实不得缺省 outcome（服务端不预设失败），也不接受前端自报的任意值。
+  const noOutcome = await request('POST', `/api/members/${member.id}/sessions/${session.id}/interruptions/${outWait.interruption.interruptionId}/resolve`, { resolution: { verified: true }, source: 'manual_reconciliation' });
+  assert.equal(noOutcome.status, 400);
+  assert.equal(noOutcome.data.code, 'OUTCOME_RECONCILIATION_OUTCOME_REQUIRED');
+  const badOutcome = await request('POST', `/api/members/${member.id}/sessions/${session.id}/interruptions/${outWait.interruption.interruptionId}/resolve`, { resolution: { verified: true, outcome: 'failed_confirmed' }, source: 'manual_reconciliation', idempotencyKey: 'evil-preset' });
+  // 客户端预设失败但显式给出合法值：接受（值由 resolution 决定）；这里只验证不再有"缺省即失败"路径。
+  assert.equal(badOutcome.status, 200);
+});
+
+test('P1-3：审批 decidedBy 不信任客户端自报，服务端按可信连接上下文记录', async () => {
+  const seeded = await seedRun({ withInterruption: true, withApproval: true });
+  const res = await request('POST', `/api/members/${member.id}/sessions/${session.id}/approvals/${seeded.approval.approvalId}/decision`, { decision: 'approved', decidedBy: 'admin:forged-client' });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.ok, true);
+  assert.notEqual(res.data.approval.decidedBy, 'admin:forged-client', '不得采纳客户端自报的高权限身份');
+  assert.equal(res.data.approval.decidedBy, 'user:local-panel', '本机回环请求记为可信本机操作者');
 });
 
 test('POST Run / Child 取消：控制指令入 Host，不改 API 事实源；未知 Run 404', async () => {

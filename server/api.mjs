@@ -168,6 +168,20 @@ function runPanelSummary(node) {
   };
 }
 
+/**
+ * 审批/恢复决策者身份只能来自可信请求上下文（连接来源 + 令牌），
+ * 绝不读取客户端自报的 decidedBy / requestedBy —— 那只是审计文本，不是身份凭证。
+ * 本机面板无登录体系，操作者即本机用户；远程入口需令牌，记为 token 主体（不含令牌值）。
+ */
+function trustedActor(req) {
+  const loopback = String(req?.socket?.remoteAddress ?? '');
+  if (loopback === '127.0.0.1' || loopback === '::1' || loopback === '::ffff:127.0.0.1') return 'user:local-panel';
+  const token = String(req?.headers?.['x-my-agent-token'] ?? '').trim()
+    || String(req?.headers?.authorization ?? '').replace(/^Bearer\s+/i, '').trim()
+    || /(?:^|;\s*)my-agent-token=([^;]+)/.exec(String(req?.headers?.cookie ?? ''))?.[1];
+  return token ? 'user:remote-token' : 'user:unknown-remote';
+}
+
 function sendJson(res, code, value) {
   if (res.writableEnded) return;
   try {
@@ -1556,7 +1570,7 @@ export async function handleApi(req, res, url) {
         try {
           const decided = await decideApproval({
             memberDir: dir, sessionId: node.sessionId, runId: node.runId, approvalId,
-            decision, decidedBy: String(body.decidedBy ?? 'user:chair'), note: String(body.note ?? ''),
+            decision, decidedBy: trustedActor(req), note: String(body.note ?? ''),
           });
           const interruption = node.interruptions.find((item) => item.kind === 'approval' && item.payload?.approvalId === approvalId)
             ?? node.interruptions.find((item) => item.kind === 'approval') ?? null;
@@ -1593,9 +1607,17 @@ export async function handleApi(req, res, url) {
         const body = await readBody(req);
         const resolution = body.resolution && typeof body.resolution === 'object' && !Array.isArray(body.resolution) ? body.resolution : {};
         const source = String(body.source ?? 'user');
-        if (interruption.kind === 'outcome_reconciliation' && !(source === 'manual_reconciliation' && resolution.verified === true)) {
-          sendJson(res, 400, { error: 'outcome_reconciliation 必须显式人工核实（source=manual_reconciliation 且 resolution.verified=true）', code: 'OUTCOME_RECONCILIATION_REQUIRES_MANUAL_VERIFICATION' });
-          return true;
+        if (interruption.kind === 'outcome_reconciliation') {
+          if (!(source === 'manual_reconciliation' && resolution.verified === true)) {
+            sendJson(res, 400, { error: 'outcome_reconciliation 必须显式人工核实（source=manual_reconciliation 且 resolution.verified=true）', code: 'OUTCOME_RECONCILIATION_REQUIRES_MANUAL_VERIFICATION' });
+            return true;
+          }
+          // 人工核实必须表达真实结果，服务端不接受缺省或前端预设的失败值。
+          // outcome_unknown 表示"仍无法确认"：保留阻断、不伪造成功/失败，也不重派发。
+          if (!['succeeded', 'failed_confirmed', 'outcome_unknown'].includes(String(resolution.outcome ?? ''))) {
+            sendJson(res, 400, { error: 'outcome_reconciliation 必须显式给出 outcome=succeeded / failed_confirmed / outcome_unknown（由人工判断，服务端不预设失败）', code: 'OUTCOME_RECONCILIATION_OUTCOME_REQUIRED' });
+            return true;
+          }
         }
         try {
           const resolved = await resolveRunInterruption({

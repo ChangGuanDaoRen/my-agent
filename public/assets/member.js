@@ -3300,7 +3300,8 @@ function renderRunPanelCard(run) {
           const decide = async (decision) => {
             approve.disabled = true; deny.disabled = true;
             try {
-              await api(`/api/members/${member.id}/sessions/${currentSession.id}/approvals/${approval.approvalId}/decision`, { method: 'POST', body: JSON.stringify({ decision, decidedBy: 'user:chair' }) });
+              // 决策者身份由服务端按可信请求上下文记录，客户端不得自报。
+              await api(`/api/members/${member.id}/sessions/${currentSession.id}/approvals/${approval.approvalId}/decision`, { method: 'POST', body: JSON.stringify({ decision }) });
               toast(decision === 'approved' ? '已批准一次，恢复将重新校验权限' : '已拒绝，工具不会派发');
               runPanelSignature = ''; await loadRunPanel();
             } catch (error) { toast(`审批失败：${error.message}`); approve.disabled = false; deny.disabled = false; }
@@ -3317,18 +3318,46 @@ function renderRunPanelCard(run) {
     } else if (['user_input', 'external_action', 'outcome_reconciliation'].includes(pendingInterruption.kind)) {
       const actions = el('div', 'phase5-actions');
       const input = el('input', '', '');
-      input.placeholder = pendingInterruption.kind === 'user_input' ? '输入回复…' : pendingInterruption.kind === 'external_action' ? '外部动作结果…' : '人工核实说明…';
+      input.placeholder = pendingInterruption.kind === 'user_input' ? '输入回复…' : pendingInterruption.kind === 'external_action' ? '外部动作结果…' : '人工核实说明（可选）';
       const button = el('button', '', pendingInterruption.kind === 'outcome_reconciliation' ? '人工核实并恢复' : '提交恢复');
+      // 未知副作用的人工核实：结果必须由用户表达，界面绝不预设"失败"。
+      let outcomeSelect = null;
+      if (pendingInterruption.kind === 'outcome_reconciliation') {
+        outcomeSelect = el('select', '', '');
+        for (const [value, label] of [
+          ['', '请选择外部操作的真实结果…'],
+          ['succeeded', '已确认成功'],
+          ['failed_confirmed', '已确认失败'],
+          ['still_unknown', '仍然无法确认'],
+        ]) {
+          const option = el('option', '', label);
+          option.value = value;
+          outcomeSelect.append(option);
+        }
+        actions.append(outcomeSelect);
+      }
       button.onclick = async () => {
         button.disabled = true;
         try {
-          const resolution = pendingInterruption.kind === 'outcome_reconciliation'
-            ? { verified: true, outcome: 'failed_confirmed', note: input.value || '人工核实' }
-            : pendingInterruption.kind === 'user_input' ? { answer: input.value } : { text: input.value };
+          let resolution;
+          let source = 'user';
+          if (pendingInterruption.kind === 'outcome_reconciliation') {
+            const outcome = outcomeSelect?.value ?? '';
+            if (!outcome) { toast('请先选择外部操作的真实结果'); button.disabled = false; return; }
+            if (outcome === 'still_unknown') {
+              // 仍无法确认：保留 outcome_unknown 阻断，只记录人工说明，不伪造成功/失败。
+              resolution = { verified: true, outcome: 'outcome_unknown', note: input.value || '人工核实：仍无法确认' };
+            } else {
+              resolution = { verified: true, outcome, note: input.value || '人工核实' };
+            }
+            source = 'manual_reconciliation';
+          } else {
+            resolution = pendingInterruption.kind === 'user_input' ? { answer: input.value } : { text: input.value };
+          }
           await api(`/api/members/${member.id}/sessions/${currentSession.id}/interruptions/${pendingInterruption.interruptionId}/resolve`, {
             method: 'POST', body: JSON.stringify({
               resolution,
-              source: pendingInterruption.kind === 'outcome_reconciliation' ? 'manual_reconciliation' : 'user',
+              source,
               idempotencyKey: `ui:${pendingInterruption.interruptionId}:${Date.now().toString(36)}`,
             }),
           });
