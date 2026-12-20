@@ -53,7 +53,25 @@ export function validateOwnerRecord(owner) {
   if (typeof owner.ownerId !== 'string' || owner.ownerId.trim() === '') return false;
   if (!Number.isInteger(owner.pid) || owner.pid <= 0) return false;
   if (owner.generationId !== undefined && !Number.isInteger(owner.generationId)) return false;
+  if (owner.epoch !== undefined && (!Number.isInteger(owner.epoch) || owner.epoch <= 0)) return false;
   return true;
+}
+
+function currentEpochOf(record) {
+  return Number.isInteger(record?.epoch) && record.epoch > 0 ? record.epoch : 1;
+}
+
+function ownerSummary(record) {
+  if (!record) return null;
+  return {
+    ownerId: record.ownerId,
+    hostId: record.hostId ?? null,
+    generationId: record.generationId ?? null,
+    pid: record.pid,
+    epoch: Number.isInteger(record.epoch) ? record.epoch : null,
+    releasedAt: record.releasedAt ?? null,
+    startedAt: record.startedAt ?? null,
+  };
 }
 
 function readOwnerFile(file) {
@@ -115,19 +133,53 @@ export async function claimRunOwnership({
   const lockFile = runOwnerLockFile(memberDir, sessionId, runId);
   return withFileLock(lockFile, async () => {
     const current = readOwnerFile(file);
+    const callerEpoch = Number.isInteger(owner.epoch) && owner.epoch > 0 ? owner.epoch : null;
     if (!current.exists) {
       if (!allowCreate) return { claimed: false, code: 'OWNER_MISSING', error: 'owner.json 不存在，拒绝无依据接管', file };
-      writeOwner(file, { ...owner, claimedAt: nowIso(), heartbeatAt: nowIso() });
-      return { claimed: true, created: true, previous: null, owner: { ...owner }, file };
+      const at = nowIso();
+      const next = { ...owner, epoch: callerEpoch ?? 1, claimedAt: at, heartbeatAt: at };
+      writeOwner(file, next);
+      return { claimed: true, created: true, previous: null, owner: next, file };
     }
     if (!current.ok) {
       return { claimed: false, code: current.code ?? 'OWNER_FILE_CORRUPT', error: current.error, file };
     }
     const prev = current.owner;
+    const prevEpoch = currentEpochOf(prev);
     if (prev.ownerId === owner.ownerId) {
-      const next = { ...owner, claimedAt: prev.claimedAt ?? prev.startedAt ?? nowIso(), heartbeatAt: nowIso() };
+      if (!prev.releasedAt) {
+        if (callerEpoch !== null && callerEpoch !== prevEpoch) {
+          return { claimed: false, code: 'OWNER_EPOCH_STALE', error: `Owner epoch 已过期（当前 ${prevEpoch}，收到 ${callerEpoch}）`, currentOwner: prev, file };
+        }
+        const next = {
+          ...prev, ...owner, epoch: prevEpoch,
+          claimedAt: prev.claimedAt ?? prev.startedAt ?? nowIso(), heartbeatAt: nowIso(),
+        };
+        writeOwner(file, next);
+        return { claimed: true, sameOwner: true, previous: prev, owner: next, file };
+      }
+      // 同 ownerId 释放后重新认领：epoch 递增，隔离释放前的迟到回调。
+      if (callerEpoch !== null && callerEpoch !== prevEpoch) {
+        return { claimed: false, code: 'OWNER_EPOCH_STALE', error: `Owner epoch 已过期（当前 ${prevEpoch}，收到 ${callerEpoch}）`, currentOwner: prev, file };
+      }
+      if (!allowTakeover) {
+        return { claimed: false, code: 'OWNER_RELEASED', error: '不允许接管已释放 Owner', currentOwner: prev, file };
+      }
+      const at = nowIso();
+      const nextEpoch = prevEpoch + 1;
+      const next = {
+        ...prev, ...owner, epoch: nextEpoch, claimedAt: at, heartbeatAt: at,
+        releasedAt: undefined, releaseReason: undefined,
+        previousOwner: ownerSummary(prev),
+        takeoverReason: 'released_reclaim', takeoverAt: at,
+        takeoverHistory: [...(Array.isArray(prev.takeoverHistory) ? prev.takeoverHistory : []), {
+          fromEpoch: prevEpoch, toEpoch: nextEpoch, fromOwnerId: prev.ownerId, toOwnerId: owner.ownerId, reason: 'released_reclaim', at,
+        }].slice(-20),
+      };
+      delete next.releasedAt;
+      delete next.releaseReason;
       writeOwner(file, next);
-      return { claimed: true, sameOwner: true, previous: prev, owner: next, file };
+      return { claimed: true, takenOver: true, reclaimed: true, previous: prev, owner: next, file };
     }
     if (!prev.releasedAt && pidAlive(prev.pid)) {
       return {
@@ -137,20 +189,67 @@ export async function claimRunOwnership({
     if (!allowTakeover) {
       return { claimed: false, code: prev.releasedAt ? 'OWNER_RELEASED' : 'OWNER_DEAD', error: '不允许接管失效 Owner', currentOwner: prev, file };
     }
+    const at = nowIso();
+    const nextEpoch = prevEpoch + 1;
+    const reason = prev.releasedAt ? 'released' : 'owner_process_dead';
     const next = {
       ...owner,
-      claimedAt: nowIso(),
-      heartbeatAt: nowIso(),
-      previousOwner: {
-        ownerId: prev.ownerId, hostId: prev.hostId ?? null, generationId: prev.generationId ?? null,
-        pid: prev.pid, releasedAt: prev.releasedAt ?? null, startedAt: prev.startedAt ?? null,
-      },
-      takeoverReason: prev.releasedAt ? 'released' : 'owner_process_dead',
-      takeoverAt: nowIso(),
+      epoch: nextEpoch,
+      claimedAt: at,
+      heartbeatAt: at,
+      previousOwner: ownerSummary(prev),
+      takeoverReason: reason,
+      takeoverAt: at,
+      takeoverHistory: [...(Array.isArray(prev.takeoverHistory) ? prev.takeoverHistory : []), {
+        fromEpoch: prevEpoch, toEpoch: nextEpoch, fromOwnerId: prev.ownerId, toOwnerId: owner.ownerId, reason, at,
+      }].slice(-20),
     };
     writeOwner(file, next);
     return { claimed: true, takenOver: true, previous: prev, owner: next, file };
   }, { timeoutMs: lockTimeoutMs, staleMs });
+}
+
+/**
+ * 校验当前调用者是否仍持有该 Run 的当前 Owner Epoch（只读 owner.json，不获取锁）。
+ * 用于关键状态写入前与 Action 派发前的 fencing 检查。
+ */
+export function verifyRunOwnershipFence({
+  memberDir, sessionId, runId, owner, requireEpoch = true, allowReleased = false,
+} = {}) {
+  if (!owner || typeof owner !== 'object' || typeof owner.ownerId !== 'string' || owner.ownerId.trim() === '') {
+    return { ok: false, code: 'OWNER_FENCE_REQUIRED', error: '缺少 Owner Fencing Token' };
+  }
+  if (!validateOwnerRecord(owner)) {
+    return { ok: false, code: 'OWNER_FENCE_INVALID', error: 'Owner Fencing Token 不合法' };
+  }
+  const hasEpoch = Number.isInteger(owner.epoch) && owner.epoch > 0;
+  if (requireEpoch && !hasEpoch) {
+    return { ok: false, code: 'OWNER_EPOCH_REQUIRED', error: 'Owner Fencing Token 缺少 epoch' };
+  }
+  const file = runOwnerFile(memberDir, sessionId, runId);
+  const current = readOwnerFile(file);
+  if (!current.exists) return { ok: false, code: 'OWNER_FENCE_MISSING', error: 'owner.json 不存在，拒绝写入', file };
+  if (!current.ok) return { ok: false, code: 'OWNER_FENCE_INVALID', error: current.error ?? 'owner.json 损坏', file };
+  const currentOwner = current.owner;
+  if (currentOwner.ownerId !== owner.ownerId) {
+    return { ok: false, code: 'OWNER_FENCE_STALE', error: `Owner 已变更（当前 ${currentOwner.ownerId}，调用者 ${owner.ownerId}）`, currentOwner, file };
+  }
+  const currentEpoch = currentEpochOf(currentOwner);
+  if (hasEpoch && currentEpoch !== owner.epoch) {
+    return { ok: false, code: 'OWNER_EPOCH_STALE', error: `Owner epoch 已过期（当前 ${currentEpoch}，调用者 ${owner.epoch}）`, currentOwner, file };
+  }
+  if (currentOwner.releasedAt && !allowReleased) {
+    return { ok: false, code: 'OWNER_FENCE_RELEASED', error: 'Owner 已释放，拒绝写入', currentOwner, file };
+  }
+  return { ok: true, owner: currentOwner, currentOwner, epoch: currentEpoch, file };
+}
+
+export function assertRunOwnershipFence(params = {}) {
+  const report = verifyRunOwnershipFence(params);
+  if (!report.ok) {
+    throw Object.assign(new Error(`${report.code}:${report.error ?? report.code}`), { code: report.code, currentOwner: report.currentOwner ?? null });
+  }
+  return report;
 }
 
 /** 续写 heartbeatAt（仅本人持有；不改变 Owner 判定依据：判定仍看 PID 存活）。 */
@@ -160,6 +259,10 @@ export async function touchRunOwnership({ memberDir, sessionId, runId, owner, lo
   return withFileLock(runOwnerLockFile(memberDir, sessionId, runId), async () => {
     const current = readOwnerFile(file);
     if (!current.ok || current.owner.ownerId !== owner.ownerId) return { touched: false, code: 'OWNER_NOT_CURRENT', current: current.owner ?? null };
+    if (Number.isInteger(owner.epoch) && owner.epoch > 0 && currentEpochOf(current.owner) !== owner.epoch) {
+      return { touched: false, code: 'OWNER_EPOCH_STALE', currentOwner: current.owner };
+    }
+    if (current.owner.releasedAt) return { touched: false, code: 'OWNER_FENCE_RELEASED', currentOwner: current.owner };
     const next = { ...current.owner, heartbeatAt: nowIso() };
     writeOwner(file, next);
     return { touched: true, owner: next };
@@ -177,7 +280,14 @@ export async function releaseRunOwnership({ memberDir, sessionId, runId, owner, 
     if (current.owner.ownerId !== owner.ownerId) {
       return { released: false, code: 'OWNER_NOT_CURRENT', currentOwner: current.owner };
     }
-    const next = { ...current.owner, releasedAt: nowIso(), releaseReason: 'host_run_finished' };
+    const currentEpoch = currentEpochOf(current.owner);
+    if (Number.isInteger(owner.epoch) && owner.epoch > 0 && owner.epoch !== currentEpoch) {
+      return { released: false, code: 'OWNER_EPOCH_STALE', currentOwner: current.owner };
+    }
+    if (current.owner.releasedAt) {
+      return { released: true, alreadyReleased: true, owner: current.owner, file };
+    }
+    const next = { ...current.owner, releasedAt: nowIso(), releaseReason: 'host_run_finished', releasedEpoch: currentEpoch };
     writeOwner(file, next);
     return { released: true, owner: next, file };
   }, { timeoutMs: lockTimeoutMs });

@@ -10,7 +10,7 @@ export function isTerminalRun(run) {
 }
 
 /** 从 Event Log 新鲜重建 Projection；损坏/缺失明确返回错误，不把损坏当日志空。 */
-export function loadRunState({ memberDir, sessionId, runId, projection: overrideProjection = null } = {}) {
+export function loadRunState({ memberDir, sessionId, runId, projection: overrideProjection = null, owner = null } = {}) {
   const log = inspectRunEventLog({ memberDir, sessionId, runId });
   if (!log.ok) return { ok: false, code: log.code, error: log.detail ?? log.error ?? 'event log invalid', file: log.file, log };
   if (!log.events || log.events.length === 0) return { ok: false, code: 'EVENT_LOG_EMPTY', error: '事件日志为空', file: log.file, log };
@@ -26,6 +26,7 @@ export function loadRunState({ memberDir, sessionId, runId, projection: override
   const persistence = createRunPersistence({
     memberDir, memberId: projection.memberId, sessionId, runId,
     turnId: projection.turnId, taskId: projection.taskId ?? null, projection,
+    ...(owner && typeof owner === 'object' && owner.ownerId ? { owner } : {}),
   });
   return {
     ok: true, log, projection, run: projection.run, request, ownerEvent, persistence,

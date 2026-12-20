@@ -31,6 +31,7 @@ import { withVision } from './attachments.mjs';
 import { messagesForWire, scrubToolInput, callFingerprint } from './message-utils.mjs';
 import { noteToolMessage, journalToolMessage } from './tool-result.mjs';
 import { createRunPersistence } from './run-persistence.mjs';
+import { verifyRunOwnershipFence } from './run-owner.mjs';
 import { createCheckpointForRun } from './checkpoint-store.mjs';
 import { createInterruptionWait } from './interruption-runtime.mjs';
 import { createApprovalRequest, invalidateApproval, latestApprovalForAction } from './approval-manager.mjs';
@@ -74,9 +75,17 @@ export async function runCoordinator(options = {}) {
   const {
     member = {}, memberDir = '', sessionId, text, attachments, emit, signal, llm, runtime, mode, researchStage,
     taskId = null, onObservation = null, resumeState = null, admittedRun = null, requestId = null,
-    childRunManager = null, allowedCapabilities = null,
+    childRunManager = null, allowedCapabilities = null, owner = null,
   } = options;
   const resumeMode = Boolean(resumeState);
+  const fencedOwner = owner && typeof owner === 'object' && typeof owner.ownerId === 'string' && owner.ownerId
+    ? owner
+    : (admittedRun?.owner && typeof admittedRun.owner === 'object' && admittedRun.owner.ownerId ? admittedRun.owner : null);
+  const OWNER_FENCE_ERROR_CODES = new Set([
+    'OWNER_FENCE_REQUIRED', 'OWNER_FENCE_INVALID', 'OWNER_EPOCH_REQUIRED',
+    'OWNER_FENCE_MISSING', 'OWNER_FENCE_STALE', 'OWNER_EPOCH_STALE', 'OWNER_FENCE_RELEASED',
+  ]);
+  const isOwnerFenceError = (error) => OWNER_FENCE_ERROR_CODES.has(error?.code);
   const memberId = typeof member?.id === 'string' && member.id ? member.id : 'unknown';
   const startedAt = Date.now();
   const createdAt = new Date(startedAt).toISOString();
@@ -112,6 +121,7 @@ export async function runCoordinator(options = {}) {
     effectiveTaskId = run.taskId ?? null;
     persistence = createRunPersistence({
       memberDir, memberId, sessionId, runId: run.runId, turnId, taskId: effectiveTaskId, projection: rs.projection,
+      ...(fencedOwner ? { owner: fencedOwner } : {}),
     });
     run = transitionRun(run, 'running', { at: nowIso(), resume: true });
     await persistence.recordRun(run, 'run/resumed');
@@ -130,6 +140,7 @@ export async function runCoordinator(options = {}) {
     effectiveTaskId = run.taskId ?? null;
     persistence = createRunPersistence({
       memberDir, memberId, sessionId, runId: run.runId, turnId, taskId: effectiveTaskId, projection: admittedRun.projection,
+      ...(fencedOwner ? { owner: fencedOwner } : {}),
     });
     // 请求准入时已经写过 run/created + run/queued；调度启动时只做 queued→running，不创建第二个 Run。
     run = transitionRun(run, 'running', { at: nowIso() });
@@ -142,6 +153,7 @@ export async function runCoordinator(options = {}) {
     }, { now: createdAt });
     persistence = createRunPersistence({
       memberDir, memberId, sessionId, runId: run.runId, turnId, taskId: taskId ?? null,
+      ...(fencedOwner ? { owner: fencedOwner } : {}),
     });
     await persistence.append('run/created', {
       run,
@@ -157,6 +169,16 @@ export async function runCoordinator(options = {}) {
   }
   // Tool Journal 文件使用独立 turn 键：resume 不覆盖旧 turn 的派发证据。
   const journalTurnId = resumeMode ? `${turnId}-r${startedAt.toString(36)}-${crypto.randomBytes(2).toString('hex')}` : turnId;
+
+  const assertOwnerCurrent = () => {
+    if (!fencedOwner) return;
+    const report = verifyRunOwnershipFence({ memberDir, sessionId, runId: run.runId, owner: fencedOwner });
+    if (!report.ok) {
+      throw Object.assign(new Error(`${report.code}:${report.error ?? report.code}`), { code: report.code, fence: report });
+    }
+  };
+  // Owner 已失效时直接拒绝，不进入任何共享历史/事件写入路径。
+  assertOwnerCurrent();
 
   const adapter = createLegacyEventAdapter({ emit: rawEmit, runId: run.runId, turnId, sessionId, memberId });
   const turnUsage = newUsageTotal();
@@ -191,6 +213,7 @@ export async function runCoordinator(options = {}) {
   let step = 0;
   let toolJournalFinished = false;
   let legacyTurnEnded = false;
+  let ownerFencedOut = false;
   let cleanedUp = false;
   let loopHandled = false;
   let unresolvedPending = false;
@@ -289,6 +312,7 @@ export async function runCoordinator(options = {}) {
 
     context = createRunContext({
       memberId, sessionId, turnId, runId: run.runId, taskId: effectiveTaskId, requestId,
+      ownerId: fencedOwner?.ownerId ?? null, ownerEpoch: fencedOwner?.epoch ?? null,
       permissionLevel, sessionMode: planMode ? 'research_plan' : 'normal',
       researchStage: planMode ? planStage : null,
       executionContext: turnMember.executionContext ?? null,
@@ -678,6 +702,9 @@ export async function runCoordinator(options = {}) {
         record.approvalId = result.approval.approvalId;
         return result.approval;
       },
+      authorizeDispatch: fencedOwner
+        ? async () => verifyRunOwnershipFence({ memberDir, sessionId, runId: run.runId, owner: fencedOwner })
+        : null,
       onApprovalInvalidated: async ({ record, approval, reason }) => {
         if (!approval?.approvalId) return;
         try {
@@ -877,6 +904,7 @@ export async function runCoordinator(options = {}) {
           throw new Error(`STEP_LIMIT:跑满 ${maxSteps} 步还没交回正文；把任务拆小，或直接汇报当前进展`);
         }
         if (signal?.aborted) throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
+        assertOwnerCurrent();
         await drainSteering();
 
         const modelStepCreated = await createRunStep('model_generation');
@@ -894,6 +922,7 @@ export async function runCoordinator(options = {}) {
           run, step: modelStep, stepNumber: step, messages, tools: chatTools, llm, signal,
           emit: adapter.emit, turnId, startedAt,
         });
+        assertOwnerCurrent();
         if (result.firstTokenAt && !firstTokenAt) firstTokenAt = result.firstTokenAt;
         if (result.usage) {
           lastUsage = result.usage;
@@ -1076,6 +1105,7 @@ export async function runCoordinator(options = {}) {
             const requestIds = delegated.map((item) => item.request.requestId).filter((id) => id);
             const waited = await createInterruptionWait({
               memberDir, sessionId, runId: run.runId, memberId, stepId: waitStep.stepId,
+              ...(fencedOwner ? { owner: fencedOwner } : {}),
               kind: 'child_run', reason: `等待 ${delegated.length} 个 Child Run`, requestedBy: 'model',
               payload: {
                 childRequestIds: requestIds,
@@ -1121,6 +1151,7 @@ export async function runCoordinator(options = {}) {
         const waitRecord = error.record;
         const waited = await createInterruptionWait({
           memberDir, sessionId, runId: run.runId, memberId, stepId: waitRecord.step.stepId,
+          ...(fencedOwner ? { owner: fencedOwner } : {}),
           kind: 'approval', reason: `等待审批：${waitRecord.toolName}`,
           requestedBy: 'policy',
           payload: {
@@ -1164,9 +1195,15 @@ export async function runCoordinator(options = {}) {
         };
       }
       loopHandled = true;
+      turnError = String(error?.message ?? error);
+      if (isOwnerFenceError(error)) {
+        // 旧 Owner 被接管后只允许退出：不再写共享 Session 历史、旧诊断事件或伪造未派发结果。
+        ownerFencedOut = true;
+        pendingRecords.clear();
+        throw error;
+      }
       // 补齐未回填的 tool_call，保持 assistant(tool_calls) 与 tool 结果成对。
       // 未派发 → not_dispatched；已派发未确认 → outcome_unknown（绝不写成「没有执行」）。
-      turnError = String(error?.message ?? error);
       unresolvedPending = false;
       let existingHistory = new Set();
       try {
@@ -1362,6 +1399,10 @@ export async function runCoordinator(options = {}) {
     if (!loopHandled) {
       // 初始化/上下文/Prompt/用户消息落盘等模型循环之前的失败也要收尾 Run/日志/事件。
       turnError = String(error?.message ?? error);
+      if (isOwnerFenceError(error)) {
+        ownerFencedOut = true;
+        throw error;
+      }
       try {
         if (!domainIsTerminal(run.status)) {
           if (signal?.aborted || error?.name === 'AbortError') {
@@ -1388,7 +1429,7 @@ export async function runCoordinator(options = {}) {
         toolJournalFinished = true;
         try { toolJournal.finish(waitingReason ? 'waiting' : (turnError ? 'failed' : (signal?.aborted ? 'cancelled' : 'completed'))); } catch { /* 日志失败不覆盖主异常 */ }
       }
-      if (!legacyTurnEnded) {
+      if (!legacyTurnEnded && !ownerFencedOut) {
         legacyTurnEnded = true;
         appendEvent(memberDir, sessionId, {
           type: 'turn/end',

@@ -55,9 +55,10 @@ export async function bootstrapRecovery({
       return { claimed: false, code: error?.code ?? 'OWNER_CLAIM_FAILED', error: String(error?.message ?? error) };
     }
   };
-  const release = async (scan) => {
-    if (!owner) return;
-    try { await releaseRunOwnership({ memberDir, sessionId: scan.sessionId, runId: scan.runId, owner }); } catch { /* ignore */ }
+  const release = async (scan, claimResult = null) => {
+    const token = claimResult?.owner ?? owner;
+    if (!token) return;
+    try { await releaseRunOwnership({ memberDir, sessionId: scan.sessionId, runId: scan.runId, owner: token }); } catch { /* ignore */ }
   };
   const enqueueJob = async (job) => {
     if (typeof enqueue !== 'function') return false;
@@ -111,16 +112,19 @@ export async function bootstrapRecovery({
         diag({ code: 'OWNER_CLAIM_BLOCKED', ...base, claimCode: claimResult.code, error: claimResult.error ?? null, logCode: scan.logCode });
         continue;
       }
-      const rec = await recoverRun({ memberDir, sessionId: scan.sessionId, runId: scan.runId, memberId, repairTail });
+      const rec = await recoverRun({ memberDir, sessionId: scan.sessionId, runId: scan.runId, memberId, repairTail, owner: claimResult.owner });
       if (!rec.ok || rec.outcome === 'blocked' || rec.outcome === 'waiting' || rec.outcome === 'error') {
         result.blocked += 1;
         actions.push({ ...base, action: 'recovery_blocked', code: rec.code ?? scan.logCode, outcome: rec.outcome ?? 'blocked', logCode: scan.logCode });
         diag({ code: 'RUN_RECOVERY_BLOCKED', ...base, recoveryCode: rec.code ?? scan.logCode, outcome: rec.outcome ?? 'blocked', error: rec.error ?? null });
-        await release(scan);
+        await release(scan, claimResult);
         continue;
       }
       if (rec.outcome === 'resumable' && rec.status === 'interrupted') {
-        const requested = await enqueueJob({ kind: 'resume', sessionId: scan.sessionId, runId: scan.runId, memberId, recovery: rec, request: rec.request ?? null, tailRepair: rec.tailRepair ?? null });
+        const requested = await enqueueJob({
+          kind: 'resume', sessionId: scan.sessionId, runId: scan.runId, memberId, recovery: rec, request: rec.request ?? null,
+          tailRepair: rec.tailRepair ?? null, fencedOwner: claimResult.owner ?? null, ownerEpoch: claimResult.owner?.epoch ?? null,
+        });
         if (requested) {
           result.resumed += 1;
           actions.push({ ...base, action: 'enqueue_resume', outcome: 'resumable', tailRepair: rec.tailRepair ? { droppedBytes: rec.tailRepair.droppedBytes } : null });
@@ -128,12 +132,12 @@ export async function bootstrapRecovery({
           result.blocked += 1;
           actions.push({ ...base, action: 'recovery_not_enqueued', outcome: 'resumable' });
           diag({ code: 'RECOVERY_NOT_ENQUEUED', ...base });
-          await release(scan);
+          await release(scan, claimResult);
         }
       } else {
         result.skipped += 1;
         actions.push({ ...base, action: `skip_${rec.outcome ?? rec.status}`, status: rec.status ?? null });
-        await release(scan);
+        await release(scan, claimResult);
       }
       continue;
     }
@@ -174,13 +178,14 @@ export async function bootstrapRecovery({
         result.blocked += 1;
         actions.push({ ...base, action: 'queued_request_missing', status: runStatus });
         diag({ code: 'QUEUED_RUN_REQUEST_MISSING', ...base });
-        await release(scan);
+        await release(scan, claimResult);
         continue;
       }
       const requested = await enqueueJob({
         kind: 'queued', sessionId: scan.sessionId, runId: scan.runId, runIdSet: true, memberId: loaded.run.memberId ?? memberId,
         run: loaded.run, projection: loaded.projection, request: loaded.request,
-        ownership: claimResult.takenOver ? { previousOwner: claimResult.previous ?? null, takenOverAt: nowIso() } : null,
+        fencedOwner: claimResult.owner ?? null, ownerEpoch: claimResult.owner?.epoch ?? null,
+        ownership: claimResult.takenOver ? { previousOwner: claimResult.previous ?? null, takenOverAt: nowIso(), ownerEpoch: claimResult.owner?.epoch ?? null } : null,
       });
       if (requested) {
         result.queued += 1;
@@ -189,7 +194,7 @@ export async function bootstrapRecovery({
         result.blocked += 1;
         actions.push({ ...base, action: 'queued_not_enqueued', status: runStatus });
         diag({ code: 'QUEUED_RUN_NOT_ENQUEUED', ...base });
-        await release(scan);
+        await release(scan, claimResult);
       }
       continue;
     }
@@ -203,9 +208,12 @@ export async function bootstrapRecovery({
         diag({ code: 'OWNER_CLAIM_BLOCKED', ...base, claimCode: claimResult.code, error: claimResult.error ?? null });
         continue;
       }
-      const rec = await recoverRun({ memberDir, sessionId: scan.sessionId, runId: scan.runId, memberId: loaded.run.memberId ?? memberId, repairTail });
+      const rec = await recoverRun({ memberDir, sessionId: scan.sessionId, runId: scan.runId, memberId: loaded.run.memberId ?? memberId, repairTail, owner: claimResult.owner });
       const requested = (rec.ok && rec.outcome === 'resumable' && rec.status === 'interrupted')
-        ? await enqueueJob({ kind: 'resume', sessionId: scan.sessionId, runId: scan.runId, memberId: loaded.run.memberId ?? memberId, recovery: rec, request: loaded.request ?? null })
+        ? await enqueueJob({
+          kind: 'resume', sessionId: scan.sessionId, runId: scan.runId, memberId: loaded.run.memberId ?? memberId, recovery: rec, request: loaded.request ?? null,
+          fencedOwner: claimResult.owner ?? null, ownerEpoch: claimResult.owner?.epoch ?? null,
+        })
         : false;
       if (requested) {
         result.resumed += 1;
@@ -214,7 +222,7 @@ export async function bootstrapRecovery({
         result.blocked += 1;
         actions.push({ ...base, action: 'recovery_blocked', outcome: rec.outcome ?? 'error', code: rec.code ?? null });
         diag({ code: 'INTERRUPTED_RECOVERY_BLOCKED', ...base, recoveryCode: rec.code ?? null, outcome: rec.outcome ?? 'error' });
-        await release(scan);
+        await release(scan, claimResult);
       }
       continue;
     }
@@ -227,16 +235,19 @@ export async function bootstrapRecovery({
       diag({ code: 'OWNER_CLAIM_BLOCKED', ...base, claimCode: claimResult.code, error: claimResult.error ?? null });
       continue;
     }
-    const rec = await recoverRun({ memberDir, sessionId: scan.sessionId, runId: scan.runId, memberId: loaded.run.memberId ?? memberId, repairTail });
+    const rec = await recoverRun({ memberDir, sessionId: scan.sessionId, runId: scan.runId, memberId: loaded.run.memberId ?? memberId, repairTail, owner: claimResult.owner });
     if (!rec.ok || rec.outcome === 'blocked' || rec.outcome === 'waiting' || rec.outcome === 'error') {
       result.blocked += 1;
       actions.push({ ...base, action: 'recovery_blocked', status: runStatus, outcome: rec.outcome ?? 'blocked', code: rec.code ?? null, reason: rec.reason ?? null });
       diag({ code: 'RUN_RECOVERY_BLOCKED', ...base, recoveryCode: rec.code ?? null, outcome: rec.outcome ?? 'blocked', error: rec.error ?? null });
-      await release(scan);
+      await release(scan, claimResult);
       continue;
     }
     if (rec.outcome === 'resumable' && rec.status === 'interrupted') {
-      const requested = await enqueueJob({ kind: 'resume', sessionId: scan.sessionId, runId: scan.runId, memberId: loaded.run.memberId ?? memberId, recovery: rec, request: loaded.request ?? null });
+      const requested = await enqueueJob({
+        kind: 'resume', sessionId: scan.sessionId, runId: scan.runId, memberId: loaded.run.memberId ?? memberId, recovery: rec, request: loaded.request ?? null,
+        fencedOwner: claimResult.owner ?? null, ownerEpoch: claimResult.owner?.epoch ?? null,
+      });
       if (requested) {
         result.resumed += 1;
         actions.push({ ...base, action: 'enqueue_resume', status: rec.status, recoveredFrom: runStatus });
@@ -244,13 +255,13 @@ export async function bootstrapRecovery({
         result.blocked += 1;
         actions.push({ ...base, action: 'recovery_not_enqueued', status: rec.status });
         diag({ code: 'RECOVERY_NOT_ENQUEUED', ...base });
-        await release(scan);
+        await release(scan, claimResult);
       }
       continue;
     }
     result.skipped += 1;
     actions.push({ ...base, action: `skip_${rec.outcome ?? rec.status}`, status: rec.status ?? null });
-    await release(scan);
+    await release(scan, claimResult);
   }
   return result;
 }

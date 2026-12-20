@@ -49,22 +49,33 @@ export async function admitRun({
     ...(parentStepId ? { parentStepId } : {}),
     ...(childRequestId ? { childRequestId } : {}),
   }, { now: createdAt });
+  let claimedOwner = null;
   if (owner) {
     const claimed = await claimRunOwnership({ memberDir, sessionId, runId: run.runId, owner, allowCreate: true });
     if (!claimed.claimed) {
       throw Object.assign(new Error(`RUN_OWNER_CLAIM_FAILED:${claimed.code}:${claimed.error ?? ''}`), { code: 'RUN_OWNER_CLAIM_FAILED', detail: claimed });
     }
+    claimedOwner = claimed.owner;
   }
-  const persistence = createRunPersistence({ memberDir, memberId, sessionId, runId: run.runId, turnId: resolvedTurnId, taskId: taskId ?? null });
+  const persistence = createRunPersistence({
+    memberDir, memberId, sessionId, runId: run.runId, turnId: resolvedTurnId, taskId: taskId ?? null,
+    ...(claimedOwner ? { owner: claimedOwner } : {}),
+  });
   const request = normalizeAdmissionRequest({ text, attachments, mode, researchStage, requestId, submissionId, admittedAt: createdAt, extra: extraRequest });
   await persistence.append('run/created', {
     run,
     request,
-    ...(owner ? { owner: { ownerId: owner.ownerId, hostId: owner.hostId ?? null, generationId: owner.generationId ?? 0, pid: owner.pid } } : {}),
+    ...(claimedOwner ? { owner: {
+      v: claimedOwner.v, ownerId: claimedOwner.ownerId, hostId: claimedOwner.hostId ?? null,
+      generationId: claimedOwner.generationId ?? 0, pid: claimedOwner.pid, epoch: claimedOwner.epoch,
+    } } : {}),
   }, { turnId: resolvedTurnId });
   run = transitionRun(run, 'queued', { at: nowIso() });
   await persistence.recordRun(run, 'run/queued');
-  return { run, projection: persistence.projection, request, runId: run.runId, turnId: resolvedTurnId };
+  return {
+    run, projection: persistence.projection, request, runId: run.runId, turnId: resolvedTurnId,
+    owner: claimedOwner, ownerEpoch: claimedOwner?.epoch ?? null,
+  };
 }
 
 function currentRunState({ memberDir, sessionId, runId }) {
@@ -90,9 +101,11 @@ export async function cancelQueuedRun({
     return { ok: false, cancelled: false, code: 'RUN_NOT_QUEUED', status: state.run.status };
   }
   if (state.run.status === 'interrupted') return { ok: false, cancelled: false, code: 'RUN_NOT_QUEUED', status: state.run.status };
+  const fenceOwner = owner && Number.isInteger(owner.epoch) && owner.epoch > 0 ? owner : null;
   const persistence = createRunPersistence({
     memberDir, memberId: memberId ?? state.run.memberId, sessionId, runId,
     turnId: state.run.turnId, taskId: state.run.taskId ?? null, projection: state.projection,
+    ...(fenceOwner ? { owner: fenceOwner } : {}),
   });
   const cancelled = transitionRun(state.run, 'cancelled', { at: nowIso(), error: reason });
   await persistence.recordRun(cancelled, 'run/cancelled');
@@ -111,9 +124,11 @@ export async function failQueuedRun({
   if (!['created', 'queued'].includes(state.run.status)) {
     return { ok: false, failed: false, code: 'RUN_NOT_QUEUED', status: state.run.status };
   }
+  const fenceOwner = owner && Number.isInteger(owner.epoch) && owner.epoch > 0 ? owner : null;
   const persistence = createRunPersistence({
     memberDir, memberId: memberId ?? state.run.memberId, sessionId, runId,
     turnId: state.run.turnId, taskId: state.run.taskId ?? null, projection: state.projection,
+    ...(fenceOwner ? { owner: fenceOwner } : {}),
   });
   const failed = transitionRun(state.run, 'failed', { at: nowIso(), error: String(error ?? 'RUN_SETUP_FAILED') });
   await persistence.recordRun(failed, 'run/failed');

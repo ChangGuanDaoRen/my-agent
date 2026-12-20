@@ -145,7 +145,7 @@ export function createHostService({
       const runId = item.admittedRun.runId;
       item.cancelWork = (async () => {
         try {
-          await cancelQueuedRun({ memberDir, sessionId: item.sessionId, runId, memberId: item.memberId ?? resolvedOwner?.memberId ?? null, owner: resolvedOwner, reason });
+          await cancelQueuedRun({ memberDir, sessionId: item.sessionId, runId, memberId: item.memberId ?? resolvedOwner?.memberId ?? null, owner: item.admittedRun?.owner ?? item.fencedOwner ?? resolvedOwner, reason });
         } catch (error) {
           reportDiagnostic({ code: 'QUEUED_RUN_CANCEL_FAILED', sessionId: item.sessionId, runId, error: String(error?.message ?? error) });
         }
@@ -172,8 +172,10 @@ export function createHostService({
     const sessionId = item.sessionId;
     const runId = admitted.run.runId;
     const turnId = admitted.run.turnId;
+    const runOwner = admitted.owner ?? item.fencedOwner ?? null;
     const inv = createInvocationContext({
       memberId: admitted.run.memberId, sessionId, turnId, runId, requestId: item.eventId,
+      ownerId: runOwner?.ownerId ?? null, ownerEpoch: runOwner?.epoch ?? null,
       emit: emitTurnForRequest, signal, memberDir,
     });
     return runWithInvocationContext(inv, async () => {
@@ -199,7 +201,8 @@ export function createHostService({
           emit: emitTurnForRequest, signal, llm: model, runtime: lease.runtime,
           mode: admitted.request.mode === 'research_plan' ? 'plan' : '',
           researchStage: admitted.request.researchStage ?? 'research',
-          admittedRun: { run: admitted.run, projection: admitted.projection },
+          admittedRun: { run: admitted.run, projection: admitted.projection, owner: runOwner },
+          ...(runOwner ? { owner: runOwner } : {}),
           requestId: item.eventId, childRunManager,
           ...(isChild ? { allowedCapabilities: Array.isArray(admitted.request.allowedCapabilities) ? admitted.request.allowedCapabilities : [] } : {}),
         });
@@ -209,7 +212,7 @@ export function createHostService({
           try {
             await failQueuedRun({
               memberDir, sessionId, runId, memberId: admitted.run.memberId ?? null,
-              error: String(error?.message ?? error), owner: resolvedOwner,
+              error: String(error?.message ?? error), owner: runOwner ?? resolvedOwner,
             });
           } catch (failError) {
             reportDiagnostic({ code: 'FAIL_QUEUED_RUN_FAILED', sessionId, runId, error: String(failError?.message ?? failError) });
@@ -218,7 +221,7 @@ export function createHostService({
         throw error;
       } finally {
         try { lease?.release(); } catch { /* ignore */ }
-        try { await releaseRunOwnership({ memberDir, sessionId, runId, owner: resolvedOwner }); } catch { /* ignore */ }
+        try { await releaseRunOwnership({ memberDir, sessionId, runId, owner: runOwner ?? resolvedOwner }); } catch { /* ignore */ }
       }
     });
   }
@@ -227,8 +230,11 @@ export function createHostService({
     const emitTurnForRequest = (event) => emitTurn(item.eventId, event);
     const sessionId = item.sessionId;
     const runId = item.runId;
+    const runOwner = item.fencedOwner ?? item.admittedRun?.owner ?? null;
+    const fencedOwner = runOwner && Number.isInteger(runOwner.epoch) && runOwner.epoch > 0 ? runOwner : null;
     const inv = createInvocationContext({
       memberId: item.memberId ?? null, sessionId, runId, requestId: item.eventId,
+      ownerId: runOwner?.ownerId ?? null, ownerEpoch: runOwner?.epoch ?? null,
       emit: emitTurnForRequest, signal, memberDir,
     });
     return runWithInvocationContext(inv, async () => {
@@ -248,6 +254,7 @@ export function createHostService({
         const result = await resumeRun({
           memberDir, sessionId, runId, member: turnMember, llm: model,
           runtime: lease.runtime, emit: emitTurnForRequest, signal,
+          ...(fencedOwner ? { owner: fencedOwner } : {}),
           options: isChildResume ? { allowedCapabilities: Array.isArray(item.request.allowedCapabilities) ? item.request.allowedCapabilities : [] } : {},
         });
         if (!result?.ok || result.resumed === false || result.outcome === 'blocked' || result.outcome === 'error' || result.outcome === 'waiting') {
@@ -258,7 +265,7 @@ export function createHostService({
         return result;
       } finally {
         try { lease?.release(); } catch { /* ignore */ }
-        try { await releaseRunOwnership({ memberDir, sessionId, runId, owner: resolvedOwner }); } catch { /* ignore */ }
+        try { await releaseRunOwnership({ memberDir, sessionId, runId, owner: runOwner ?? resolvedOwner }); } catch { /* ignore */ }
       }
     });
   }
@@ -274,6 +281,7 @@ export function createHostService({
     return runWithInvocationContext(inv, async () => {
       let lease = null;
       let claimed = false;
+      let claimedOwner = null;
       try {
         const member = readJson(path.join(memberDir, 'member.json'));
         if (!member) throw new Error(`MEMBER_NOT_FOUND:${memberDir}`);
@@ -290,12 +298,16 @@ export function createHostService({
             return { ok: false, outcome: 'blocked', code: claim.code ?? 'RUN_OWNER_CLAIM_FAILED', error: claim.error ?? '无法接管等待 Run 的 Owner' };
           }
           claimed = true;
+          claimedOwner = claim.owner;
+          inv.ownerId = claimedOwner.ownerId;
+          inv.ownerEpoch = claimedOwner.epoch ?? null;
         }
         lease = await pool.acquire({ member: turnMember, memberDir, root });
         emitTurnForRequest({ type: 'status', phase: 'running', sessionId });
         const result = await resumeWaitingRun({
           memberDir, sessionId, runId, resumeRequestId: item.resumeRequestId ?? null,
           member: turnMember, llm: model, runtime: lease.runtime, emit: emitTurnForRequest, signal,
+          ...(claimedOwner ? { owner: claimedOwner } : {}),
           options: { requestId: item.eventId, childRunManager },
         });
         if (result?.waiting) {
@@ -322,7 +334,7 @@ export function createHostService({
         return { ok: false, error: String(error?.message ?? error) };
       } finally {
         try { lease?.release(); } catch { /* ignore */ }
-        if (claimed) { try { await releaseRunOwnership({ memberDir, sessionId, runId, owner: resolvedOwner }); } catch { /* ignore */ } }
+        if (claimed) { try { await releaseRunOwnership({ memberDir, sessionId, runId, owner: claimedOwner ?? resolvedOwner }); } catch { /* ignore */ } }
       }
     });
   }
@@ -335,10 +347,14 @@ export function createHostService({
     }
     const actor = getOrCreateActor(job.sessionId, job.memberId ?? null);
     const eventId = `child-${job.childRequestId ?? job.runId}`;
+    const fencedOwner = job.fencedOwner ?? job.admittedRun?.owner ?? null;
+    const admittedRun = job.admittedRun
+      ? { ...job.admittedRun, owner: job.admittedRun.owner ?? fencedOwner }
+      : null;
     const item = {
       requestId: eventId, eventId, sessionId: job.sessionId, kind: 'child_run',
       ready: true, canceled: false, admitting: false,
-      memberId: job.memberId ?? null, admittedRun: job.admittedRun ?? null,
+      memberId: job.memberId ?? null, admittedRun, fencedOwner,
       request: job.request ?? null, runId: job.runId,
       childRequestId: job.childRequestId ?? null, parentSessionId: job.parentSessionId ?? null,
       parentRunId: job.parentRunId ?? null, parentStepId: job.parentStepId ?? null,
@@ -477,6 +493,7 @@ export function createHostService({
         kind: 'waiting_resume', runId: job.runId, resumeRequestId: job.resumeRequestId,
         ready: true, canceled: false, admitting: false,
         memberId: job.memberId ?? null, request: req,
+        fencedOwner: job.fencedOwner ?? null,
         addedForRecovery: true, admittedRun: null, recovery: null,
         ...(req?.kind === 'child' ? {
           childRequestId: req.childRequestId ?? null, parentSessionId: req.parentSessionId ?? null,
@@ -496,13 +513,15 @@ export function createHostService({
     const actor = getOrCreateActor(job.sessionId, job.memberId ?? null);
     const eventId = `recovered-${job.runId}`;
     const req = job.request ?? null;
+    const fencedOwner = job.fencedOwner ?? job.admittedRun?.owner ?? null;
     const item = {
       requestId: eventId, eventId, sessionId: job.sessionId,
       kind: job.kind === 'queued' ? 'queued' : 'resume',
       ready: true, canceled: false, admitting: false,
       runId: job.runId, memberId: job.memberId ?? null,
+      fencedOwner,
       addedForRecovery: true,
-      admittedRun: job.kind === 'queued' ? { run: job.run, projection: job.projection, request: job.request } : null,
+      admittedRun: job.kind === 'queued' ? { run: job.run, projection: job.projection, request: job.request, owner: fencedOwner } : null,
       request: req,
       recovery: job.recovery ?? null,
       ...(req?.kind === 'child' ? {
@@ -617,7 +636,7 @@ export function createHostService({
         if (item.canceled) {
           try {
             await cancelQueuedRun({
-              memberDir, sessionId, runId: admitted.runId, memberId: member.id, owner: resolvedOwner, reason: item.cancelReason ?? 'stopped',
+              memberDir, sessionId, runId: admitted.runId, memberId: member.id, owner: admitted.owner ?? resolvedOwner, reason: item.cancelReason ?? 'stopped',
             });
           } catch (error) {
             reportDiagnostic({ code: 'QUEUED_RUN_CANCEL_FAILED', sessionId, runId: admitted.runId, error: String(error?.message ?? error) });

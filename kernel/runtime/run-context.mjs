@@ -55,6 +55,11 @@ export function createRunContext(input = {}, options = {}) {
   if (signal !== null && (typeof signal !== 'object' || typeof signal.aborted !== 'boolean')) {
     fail('DOMAIN_FIELD_TYPE', 'RunContext.signal 必须是 AbortSignal 或 null', { field: 'signal' });
   }
+  const ownerEpoch = input.ownerEpoch === undefined || input.ownerEpoch === null ? null : input.ownerEpoch;
+  if (ownerEpoch !== null && (!Number.isInteger(ownerEpoch) || ownerEpoch <= 0)) {
+    fail('DOMAIN_FIELD_VALUE', `RunContext.ownerEpoch 不合法：${String(ownerEpoch)}`, { field: 'ownerEpoch' });
+  }
+  const ownerId = typeof input.ownerId === 'string' && input.ownerId.trim() !== '' ? input.ownerId : null;
   const createdAt = recentIso(input.startedAt, options.now);
   const context = {
     memberId,
@@ -63,6 +68,8 @@ export function createRunContext(input = {}, options = {}) {
     runId,
     taskId,
     requestId,
+    ownerId,
+    ownerEpoch,
     permissionLevel,
     sessionMode,
     researchStage,
@@ -97,6 +104,9 @@ export function assertRunContext(context, { allowNullRuntime = false } = {}) {
   assertTurnId(context.turnId);
   assertDomainId('run', context.runId);
   if (context.taskId !== null && context.taskId !== undefined) assertDomainId('task', context.taskId);
+  if (context.ownerEpoch !== null && context.ownerEpoch !== undefined && (!Number.isInteger(context.ownerEpoch) || context.ownerEpoch <= 0)) {
+    fail('DOMAIN_FIELD_VALUE', 'RunContext.ownerEpoch 不合法', { field: 'ownerEpoch' });
+  }
   if (!PERMISSION_LEVELS.includes(context.permissionLevel)) fail('DOMAIN_FIELD_VALUE', 'RunContext.permissionLevel 不合法');
   if (!SESSION_MODES.includes(context.sessionMode)) fail('DOMAIN_FIELD_VALUE', 'RunContext.sessionMode 不合法');
   if (context.researchStage !== null && context.researchStage !== undefined) {
@@ -139,12 +149,18 @@ export function createInvocationContext(input = {}, options = {}) {
   if (signal !== null && (typeof signal !== 'object' || typeof signal.aborted !== 'boolean')) {
     fail('DOMAIN_FIELD_TYPE', 'InvocationContext.signal 必须是 AbortSignal 或 null', { field: 'signal' });
   }
+  const ownerEpoch = input.ownerEpoch === undefined || input.ownerEpoch === null ? null : input.ownerEpoch;
+  if (ownerEpoch !== null && (!Number.isInteger(ownerEpoch) || ownerEpoch <= 0)) {
+    fail('DOMAIN_FIELD_VALUE', `InvocationContext.ownerEpoch 不合法：${String(ownerEpoch)}`, { field: 'ownerEpoch' });
+  }
   return {
     memberId,
     sessionId,
     turnId,
     runId,
     requestId,
+    ownerId: typeof input.ownerId === 'string' && input.ownerId.trim() !== '' ? input.ownerId : null,
+    ownerEpoch,
     permissionLevel: input.permissionLevel ?? null,
     sessionMode: input.sessionMode ?? null,
     researchStage: input.researchStage ?? null,

@@ -12,6 +12,7 @@ import {
   buildRunProjection, readOrRebuildRunProjection, emptyRunProjection,
 } from './run-projection.mjs';
 import { createRunPersistence } from './run-persistence.mjs';
+import { verifyRunOwnershipFence } from './run-owner.mjs';
 import { loadLatestCheckpoint, checkpointStorageRef } from './checkpoint-store.mjs';
 import { listToolJournals, readToolJournalReport, writeToolJournalData } from '../tool-journal.mjs';
 import { loadHistory, appendHistoryIdempotentLocked, hasToolResult } from '../session.mjs';
@@ -171,8 +172,14 @@ function closeActionStep(persistence, action, mode) {
  * 修复一个 Run：尾部损坏显式备份截断；重建 Projection；清理 Checkpoint；协调 Tool Journal/History/事件；
  * 安全结果可恢复为 interrupted，未知副作用进入 waiting outcome_reconciliation 并阻断。
  */
-export async function recoverRun({ memberDir, sessionId, runId, memberId: memberIdHint = null, repairTail = true } = {}) {
+export async function recoverRun({ memberDir, sessionId, runId, memberId: memberIdHint = null, repairTail = true, owner = null } = {}) {
   const diagnostics = [];
+  if (owner) {
+    const fence = verifyRunOwnershipFence({ memberDir, sessionId, runId, owner });
+    if (!fence.ok) {
+      return { ok: false, outcome: 'blocked', code: fence.code, error: fence.error, diagnostics, runId, sessionId };
+    }
+  }
   let log = inspectRunEventLog({ memberDir, sessionId, runId });
   let tailRepair = null;
   if (!log.ok) {
@@ -201,6 +208,7 @@ export async function recoverRun({ memberDir, sessionId, runId, memberId: member
   if (!memberId) return { ok: false, outcome: 'blocked', code: 'RECOVERY_MEMBER_UNKNOWN', diagnostics, runId, sessionId };
   const persistence = createRunPersistence({
     memberDir, memberId, sessionId, runId, turnId: projection.turnId, taskId: projection.taskId ?? null, projection,
+    ...(owner ? { owner } : {}),
   });
 
   if (tailRepair?.repaired && log.events.length > 0) {
@@ -537,9 +545,9 @@ export async function recoverAllRuns({ memberDir, memberId = null, repairTail = 
  */
 export async function resumeRun({
   memberDir, sessionId, runId, member = null, llm = null, runtime = undefined,
-  emit = undefined, signal = undefined, options = {},
+  emit = undefined, signal = undefined, options = {}, owner = null,
 } = {}) {
-  const recovery = await recoverRun({ memberDir, sessionId, runId, memberId: member?.id ?? null });
+  const recovery = await recoverRun({ memberDir, sessionId, runId, memberId: member?.id ?? null, owner });
   if (!recovery.ok) return recovery;
   if (recovery.outcome === 'terminal' || recovery.outcome === 'cancelled') return { ...recovery, resumed: false };
   if (recovery.outcome === 'blocked' || recovery.outcome === 'waiting') return { ...recovery, resumed: false };
@@ -558,6 +566,7 @@ export async function resumeRun({
   if (!memberObj) return { ...recovery, ok: false, outcome: 'blocked', code: 'MEMBER_NOT_FOUND', resumed: false, projection };
   const persistence = createRunPersistence({
     memberDir, memberId: projection.memberId, sessionId, runId, turnId: projection.turnId, taskId: projection.taskId ?? null, projection,
+    ...(owner ? { owner } : {}),
   });
   // 完成前检查点：崩溃发生在最终历史写入后、Run completed 事件前；直接显式恢复并完成，不再请求模型/工具。
   if (resumeInfo?.kind === 'before_completion') {
@@ -595,6 +604,7 @@ export async function resumeRun({
       mode: recovery.request?.mode === 'research_plan' ? 'research_plan' : (options.mode ?? ''),
       researchStage: recovery.request?.researchStage ?? options.researchStage,
       emit, signal, llm: modelConfig, runtime, resumeState, ...options,
+      ...(owner ? { owner } : {}),
     });
     return { ...result, ok: true, resumed: true, outcome: 'completed', recovery };
   } catch (error) {

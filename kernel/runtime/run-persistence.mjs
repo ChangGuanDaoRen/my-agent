@@ -7,6 +7,7 @@ import {
   createRunEventStore, readRunEventLog, inspectRunEventLog, runEventLogFile,
 } from './event-store.mjs';
 import { withRunMutation } from './run-mutation.mjs';
+import { verifyRunOwnershipFence } from './run-owner.mjs';
 import {
   emptyRunProjection, saveRunProjection, projectionFile,
   readOrRebuildRunProjection, projectionSummary,
@@ -33,11 +34,19 @@ function cleanRefs(refs = {}) {
 
 export function createRunPersistence({
   memberDir, memberId, sessionId, runId, turnId = null, taskId = null,
-  projection = null, eventStore = null,
+  projection = null, eventStore = null, owner = null,
 } = {}) {
   assertMemberId(memberId);
   assertSessionId(sessionId);
   assertDomainId('run', runId);
+  const fenceOwner = owner && typeof owner === 'object' && typeof owner.ownerId === 'string' && owner.ownerId ? owner : null;
+  const assertWriteFence = () => {
+    if (!fenceOwner) return;
+    const report = verifyRunOwnershipFence({ memberDir, sessionId, runId, owner: fenceOwner });
+    if (!report.ok) {
+      throw Object.assign(new Error(`${report.code}:${report.error ?? report.code}`), { code: report.code, currentOwner: report.currentOwner ?? null });
+    }
+  };
   const store = eventStore ?? createRunEventStore({ memberDir, memberId, sessionId, runId });
   let localProjection = projection ? JSON.parse(JSON.stringify(projection)) : emptyRunProjection();
   if (localProjection.runId && localProjection.runId !== runId) {
@@ -69,6 +78,7 @@ export function createRunPersistence({
       hasEventId: (eventId) => tx.hasEventId(eventId),
       findEvent: (eventId) => tx.findEvent(eventId),
       append(spec = {}, options = {}) {
+        assertWriteFence();
         const mergedRefs = cleanRefs({ turnId, taskId, runId, ...(spec.refs ?? {}) });
         const eventId = spec.eventId ?? options.eventId ?? spec.refs?.eventId;
         const res = tx.append({
@@ -93,10 +103,12 @@ export function createRunPersistence({
   async function append(typeOrBuilder, payload = {}, refs = {}, options = {}) {
     let result = null;
     await withRunMutation({ memberDir, memberId, sessionId, runId }, async (tx) => {
+      assertWriteFence();
       const mutation = mutationView(tx, options);
       let spec;
       if (typeof typeOrBuilder === 'function') {
         spec = await typeOrBuilder(mutation);
+        assertWriteFence();
         if (spec === null || spec === undefined) {
           localProjection = tx.projection;
           result = { ok: true, duplicate: true, skipped: true, event: null, entity: null, projection: localProjection };
@@ -131,8 +143,10 @@ export function createRunPersistence({
     }
     let result = null;
     await withRunMutation({ memberDir, memberId, sessionId, runId }, async (tx) => {
+      assertWriteFence();
       const mutation = mutationView(tx, options);
       result = await fn(mutation);
+      assertWriteFence();
     });
     return result;
   }
@@ -162,7 +176,7 @@ export function createRunPersistence({
   }
 
   return {
-    memberDir, memberId, sessionId, runId, turnId, taskId,
+    memberDir, memberId, sessionId, runId, turnId, taskId, owner: fenceOwner,
     eventStore: store,
     eventLogFile: runEventLogFile(memberDir, sessionId, runId),
     projectionFile: projectionFile(memberDir, sessionId, runId),

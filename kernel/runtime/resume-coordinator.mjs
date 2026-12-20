@@ -20,6 +20,7 @@ import { loadLatestCheckpoint } from './checkpoint-store.mjs';
 import { inspectRunEventLog } from './event-store.mjs';
 import { buildRunProjection } from './run-projection.mjs';
 import { loadModel } from '../model.mjs';
+import { verifyRunOwnershipFence } from './run-owner.mjs';
 
 function nowIso() { return new Date().toISOString(); }
 function clone(value) { return value === undefined ? undefined : JSON.parse(JSON.stringify(value)); }
@@ -178,14 +179,14 @@ async function resolveRunInterruptionCore({
 
 /** 拒绝一个 pending ResumeRequest（Run 已终态/权限不满足等），保留历史不物理删除。 */
 export async function rejectResumeRequest({
-  memberDir, sessionId, runId, resumeRequestId, error = 'RESUME_REJECTED', now = null,
+  memberDir, sessionId, runId, resumeRequestId, error = 'RESUME_REJECTED', now = null, owner = null,
 } = {}) {
-  return withRunPhase5Lock({ memberDir, sessionId, runId }, () => rejectResumeRequestCore({ memberDir, sessionId, runId, resumeRequestId, error, now }));
+  return withRunPhase5Lock({ memberDir, sessionId, runId }, () => rejectResumeRequestCore({ memberDir, sessionId, runId, resumeRequestId, error, now, owner }));
 }
 async function rejectResumeRequestCore({
-  memberDir, sessionId, runId, resumeRequestId, error = 'RESUME_REJECTED', now = null,
+  memberDir, sessionId, runId, resumeRequestId, error = 'RESUME_REJECTED', now = null, owner = null,
 } = {}) {
-  const state = loadRunState({ memberDir, sessionId, runId });
+  const state = loadRunState({ memberDir, sessionId, runId, owner });
   if (!state.ok) throw runtimeError(state.code ?? 'RUN_LOAD_FAILED', state.error ?? state.code);
   let outcome = null;
   await state.persistence.mutate(async (m) => {
@@ -208,14 +209,14 @@ async function rejectResumeRequestCore({
 
 /** 标记 ResumeRequest 已被调度器接受（开始恢复）；之后崩溃由 Run Recovery 接管，不重复派发。 */
 export async function markResumeRequestApplied({
-  memberDir, sessionId, runId, resumeRequestId, now = null,
+  memberDir, sessionId, runId, resumeRequestId, now = null, owner = null,
 } = {}) {
-  return withRunPhase5Lock({ memberDir, sessionId, runId }, () => markResumeRequestAppliedCore({ memberDir, sessionId, runId, resumeRequestId, now }));
+  return withRunPhase5Lock({ memberDir, sessionId, runId }, () => markResumeRequestAppliedCore({ memberDir, sessionId, runId, resumeRequestId, now, owner }));
 }
 async function markResumeRequestAppliedCore({
-  memberDir, sessionId, runId, resumeRequestId, now = null,
+  memberDir, sessionId, runId, resumeRequestId, now = null, owner = null,
 } = {}) {
-  const state = loadRunState({ memberDir, sessionId, runId });
+  const state = loadRunState({ memberDir, sessionId, runId, owner });
   if (!state.ok) throw runtimeError(state.code ?? 'RUN_LOAD_FAILED', state.error ?? state.code);
   let outcome = null;
   await state.persistence.mutate(async (m) => {
@@ -275,9 +276,18 @@ export function loadValidatedCheckpointForResume({ memberDir, sessionId, runId, 
 export async function resumeWaitingRun({
   memberDir, sessionId, runId, resumeRequestId = null,
   member = null, llm = null, runtime = undefined, emit = undefined, signal = undefined,
-  options = {},
+  options = {}, owner = null,
 } = {}) {
-  const state = loadRunState({ memberDir, sessionId, runId });
+  if (owner) {
+    const fence = verifyRunOwnershipFence({ memberDir, sessionId, runId, owner });
+    if (!fence.ok) {
+      return {
+        ok: false, outcome: 'blocked', code: fence.code, error: fence.error, resumed: false,
+        runId, sessionId, currentOwner: fence.currentOwner ?? null,
+      };
+    }
+  }
+  const state = loadRunState({ memberDir, sessionId, runId, owner });
   if (!state.ok) return { ok: false, outcome: 'error', code: state.code, error: state.error, runId, sessionId };
   let request = null;
   if (resumeRequestId) {
@@ -329,10 +339,10 @@ export async function resumeWaitingRun({
     }
   }
   if (request.status === 'pending') {
-    try { await markResumeRequestApplied({ memberDir, sessionId, runId, resumeRequestId: request.resumeRequestId }); }
+    try { await markResumeRequestApplied({ memberDir, sessionId, runId, resumeRequestId: request.resumeRequestId, owner }); }
     catch (error) { return { ok: false, outcome: 'error', code: error?.code ?? 'RESUME_APPLY_FAILED', error: String(error?.message ?? error), runId, sessionId }; }
   }
-  const fresh = loadRunState({ memberDir, sessionId, runId });
+  const fresh = loadRunState({ memberDir, sessionId, runId, owner });
   if (!fresh.ok) return { ok: false, outcome: 'error', code: fresh.code, error: fresh.error, runId, sessionId };
   const validated = loadValidatedCheckpointForResume({ memberDir, sessionId, runId, state: fresh });
   const checkpoint = validated.ok ? validated.checkpoint : null;
@@ -379,6 +389,7 @@ export async function resumeWaitingRun({
       emit, signal, llm: modelConfig, runtime, resumeState, requestId: options.requestId ?? null,
       ...(requestPayload.kind === 'child' ? { allowedCapabilities: Array.isArray(requestPayload.allowedCapabilities) ? requestPayload.allowedCapabilities : [] } : {}),
       ...options,
+      ...(owner ? { owner } : {}),
     });
     return { ...result, ok: true, resumed: result.waiting ? false : true, resumeRequest: request };
   } catch (error) {

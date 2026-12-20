@@ -121,7 +121,7 @@ export async function createInterruptionWait(params = {}) {
   const { memberDir, sessionId, runId } = params;
   assertSessionId(sessionId);
   assertDomainId('run', runId);
-  const state = loadRunState({ memberDir, sessionId, runId });
+  const state = loadRunState({ memberDir, sessionId, runId, owner: params.owner ?? null });
   if (!state.ok) throw runtimeError(state.code ?? 'RUN_LOAD_FAILED', state.error ?? state.code);
   if (params.memberId && state.projection.memberId !== params.memberId) throw runtimeError('RUN_MEMBER_MISMATCH', `${state.projection.memberId}!=${params.memberId}`);
   const { persistence } = state;

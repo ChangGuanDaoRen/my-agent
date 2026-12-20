@@ -82,7 +82,7 @@ export function createActionExecutor({
   planMode = false, planStage = 'research', signal = null,
   hooks = defaultHookRegistry, onObservationReady,
   onActionEvent = null, onObservationRecorded = null, onStepEvent = null, onActionResultPersisted = null,
-  onApprovalRequired = null, onApprovalInvalidated = null,
+  onApprovalRequired = null, onApprovalInvalidated = null, authorizeDispatch = null,
 } = {}) {
   const journalOwnerTurnId = journalTurnId ?? turnId;
   if (!toolJournal) throw new Error('ACTION_EXECUTOR_NO_JOURNAL');
@@ -252,6 +252,32 @@ export function createActionExecutor({
         observationId: observation.observationId,
       });
       throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
+    }
+
+    // Fencing：真正派发前校验当前 Owner Epoch；旧 Owner 一律拒绝，不得产生 dispatch_started 或调用工具。
+    if (typeof authorizeDispatch === 'function') {
+      let fence = null;
+      try {
+        fence = await authorizeDispatch({ record, tool, action: record.action });
+      } catch (error) {
+        fence = { ok: false, code: error?.code ?? 'OWNER_FENCE_REJECTED', error: String(error?.message ?? error) };
+      }
+      if (fence && fence.ok === false) {
+        const code = fence.code ?? 'OWNER_FENCE_REJECTED';
+        safeTransitionAction(record, 'not_dispatched', { at: nowIso() });
+        safeTransitionStep(record, 'skipped', nowIso());
+        toolJournal.setCall(callId, {
+          ...baseJournal,
+          state: 'not_dispatched',
+          status: 'error',
+          finishedAt: nowIso(),
+          actionState: record.action.status,
+          error: code,
+        });
+        throw Object.assign(new Error(`${code}:${fence.error ?? code}`), {
+          code, fence, record, toolName: record.toolName,
+        });
+      }
     }
 
     // 2) 真正派发：Action authorized → dispatching → dispatched；每个阶段先落事件/日志再执行工具。

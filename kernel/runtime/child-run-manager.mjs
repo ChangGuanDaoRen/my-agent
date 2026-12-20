@@ -198,12 +198,17 @@ export function createChildRunManager({
         diag({ code: 'CHILD_ENQUEUE_UNAVAILABLE', requestId, childRunId });
         continue;
       }
+      const ownerToken = childState.owner && typeof childState.owner === 'object' && childState.owner.ownerId
+        ? (childState.owner.v ? childState.owner : { ...childState.owner, v: 1 })
+        : null;
       const queued = await enqueueChild({
         kind: 'child_run', sessionId: req.childSessionId, runId: childRunId,
         memberId: req.memberId ?? parentState.projection.memberId,
         parentSessionId, parentRunId, parentStepId: req.parentStepId,
         childRequestId: req.requestId, providerCallId: req.metadata?.providerCallId ?? null,
-        childRequest: req, admittedRun: { run: childState.run, projection: childState.projection, request: childState.request },
+        childRequest: req,
+        admittedRun: { run: childState.run, projection: childState.projection, request: childState.request, owner: ownerToken },
+        fencedOwner: ownerToken,
         request: childState.request,
       });
       if (queued !== false) scheduled.push({ requestId, childRunId, childSessionId: req.childSessionId });
@@ -368,10 +373,13 @@ export function createChildRunManager({
     const childRunId = req.childRunId;
     if (childRunId) {
       const childState = loadRunState({ memberDir, sessionId: req.childSessionId, runId: childRunId });
+      const childOwnerToken = childState.ok && childState.ownerEvent && childState.ownerEvent.ownerId
+        ? (childState.ownerEvent.v ? childState.ownerEvent : { ...childState.ownerEvent, v: 1 })
+        : owner;
       if (childState.ok && childState.run.status === 'waiting') {
         try {
           const { cancelWaitingRun } = await import('./run-cancel.mjs');
-          await cancelWaitingRun({ memberDir, sessionId: req.childSessionId, runId: childRunId, reason, owner, now });
+          await cancelWaitingRun({ memberDir, sessionId: req.childSessionId, runId: childRunId, reason, owner: childOwnerToken, now });
           await recordChildOutcome({
             childRunId, childSessionId: req.childSessionId, parentSessionId, parentRunId,
             childRequestId, status: 'cancelled', summary: `子任务取消：${reason}`, output: null,
@@ -382,7 +390,7 @@ export function createChildRunManager({
       }
       if (childState.ok && ['created', 'queued', 'interrupted'].includes(childState.run.status) && propagateToQueued) {
         try {
-          await cancelQueuedRun({ memberDir, sessionId: req.childSessionId, runId: childRunId, memberId: req.memberId ?? null, owner, reason });
+          await cancelQueuedRun({ memberDir, sessionId: req.childSessionId, runId: childRunId, memberId: req.memberId ?? null, owner: childOwnerToken, reason });
         } catch (e) { diag({ code: 'CHILD_QUEUED_CANCEL_FAILED', childRunId, error: String(e?.message ?? e) }); }
         await recordChildOutcome({
           childRunId, childSessionId: req.childSessionId, parentSessionId, parentRunId,
