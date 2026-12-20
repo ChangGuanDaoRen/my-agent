@@ -892,11 +892,11 @@ try {
     await page.evaluate(`(async () => { for (let i = 0; i < 120; i += 1) { if (document.querySelector('.ctx-manage-btn')) return; await new Promise((r) => setTimeout(r, 120)); } })()`);
     const ctxPlacement = await page.evaluate(`(() => {
       const btn = document.querySelector('.ctx-manage-btn');
-      const right = document.querySelector('#cbarRight');
-      return JSON.stringify({ inComposer: Boolean(btn && right && right.contains(btn)), inUsage: Boolean(document.querySelector('#cusage .ctx-manage-btn')), text: btn?.textContent ?? '' });
+      const left = document.querySelector('#cbarLeft');
+      return JSON.stringify({ inComposer: Boolean(btn && left && left.contains(btn)), inUsage: Boolean(document.querySelector('#cusage .ctx-manage-btn')), text: btn?.textContent ?? '' });
     })()`);
     const ctxPlacementData = JSON.parse(ctxPlacement);
-    check(ctxPlacementData.inComposer && !ctxPlacementData.inUsage && /上下文/.test(ctxPlacementData.text), '上下文按钮在输入卡右侧（不在用量区里）', ctxPlacement);
+    check(ctxPlacementData.inComposer && !ctxPlacementData.inUsage && /上下文/.test(ctxPlacementData.text), '上下文按钮在输入卡左侧（不在用量区里）', ctxPlacement);
     const flow = await page.evaluate(`(async () => {
       const wait = async (fn, ms = 8000) => { const start = Date.now(); while (Date.now() - start < ms) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 100)); } return null; };
       document.querySelector('.ctx-manage-btn')?.click();

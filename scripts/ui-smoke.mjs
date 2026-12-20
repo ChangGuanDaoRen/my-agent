@@ -124,7 +124,7 @@ try {
     expanded: document.querySelector('#cusage .cusage-toggle')?.getAttribute('aria-expanded'),
     empty: !!document.querySelector('#cusage .u-empty'),
     ctxBtn: !!document.querySelector('.ctx-manage-btn'),
-    ctxInComposer: !!document.querySelector('#cbarRight .ctx-manage-btn'),
+    ctxInComposer: !!document.querySelector('#cbarLeft .ctx-manage-btn'),
     detailWord: /详情|收起/.test(document.querySelector('#cusage .cusage-toggle')?.textContent ?? ''),
     extraInUsage: !!document.querySelector('#cusage .u-more, #cusage .ctx-manage-btn'),
     fixedHeight: Math.round(document.querySelector('#cusage')?.getBoundingClientRect().height ?? 0),

@@ -2434,12 +2434,15 @@ function paintJournal(journal) {
 /* ---------------- 输入区 ---------------- */
 
 function composerSignature() {
-  const info = state?.models?.providers?.[member.model.provider]?.modelInfo?.[member.model.model];
+  const providerEntry = state?.models?.providers?.[member.model.provider];
+  const info = providerEntry?.modelInfo?.[member.model.model];
   return JSON.stringify({
     provider: member.model.provider,
     model: member.model.model,
     thinking: member.model.thinkingLevel ?? '',
     thinkingMap: info?.thinkingLevelMap ?? null,
+    gatewayProvider: info?.gatewayProvider ?? '',
+    gatewayProviders: providerEntry?.gatewayProviders ?? [],
     catalog: Object.entries(state?.models?.providers ?? {})
       .map(([key, item]) => `${key}:${(item.models ?? []).join('|')}`).join(','),
   });
@@ -2453,22 +2456,15 @@ function renderComposer() {
   left.innerHTML = '';
   right.innerHTML = '';
 
-  // 输入卡里只放一个发送键。模型、类型这些是设置，不属于说话的地方——
-  // 原来这里塞了 provider 下拉、model 下拉、类型按钮、图片按钮，像个后台表单。
-  // 左下角：圆形「＋」，紧挨着模型下拉（委员长要求把模型选择放这儿）
+  // 发送框按钮排布（2026-12-20 委员长令）：
+  // 左侧：＋附件，右边依次是原右侧那排按钮（排队、权限、上下文、研究规划）；
+  // 右侧：发送键左边依次是思考强度、模型名、提供者。
   const attach = el('button', 'attach', '＋');
   attach.title = '添加文件或图片（也可以直接粘贴）';
   attach.setAttribute('aria-label', '添加文件或图片');
   attach.onclick = () => pickImage();
-  // 左侧：加号、思考档位、模型选择；右侧：规划开关、发送键。
   left.append(attach);
-  const thinking = renderThinkingPick();
-  if (thinking) left.append(thinking);
-  left.append(renderModelPick());
 
-  const primary = el('button', 'send');
-  primary.id = 'primary';
-  primary.onclick = () => { if (turnRunning()) stopTurn(); else sendTurn(); };
   // 运行中：发送键仍是停止；另外给两个明确的动作，手机上没有 Alt 键也能用。
   if (turnRunning()) {
     const steer = el('button', 'pill queue-add', '追加指令');
@@ -2477,12 +2473,11 @@ function renderComposer() {
     const followup = el('button', 'pill queue-add', '排到下一轮');
     followup.title = '这一轮结束后自动作为新任务执行';
     followup.onclick = () => queueTurn('followup');
-    right.append(steer, followup);
+    left.append(steer, followup);
   }
-  // 权限切换入口：发送框「上下文」按钮左侧，就地切四档（受限制 / 可执行 / 用户 / 管理员）。
+  // 权限切换入口、上下文管理、研究规划：全部放在发送框左侧（加号右边）。
   const permSwitch = renderPermissionSwitch();
-  if (permSwitch) right.append(permSwitch);
-  // 上下文管理入口：放在「研究规划」按钮左侧。
+  if (permSwitch) left.append(permSwitch);
   const ctxBtn = el('button', 'pill ctx-manage-btn', '上下文');
   ctxBtn.type = 'button';
   const ctxReady = sessionHasContent(currentSession);
@@ -2492,10 +2487,21 @@ function renderComposer() {
     ? '查看上下文占用、压缩块、保护与版本（不改写原文）'
     : '空会话还没有上下文可管理；先发一条消息';
   ctxBtn.onclick = () => openContextModal();
-  right.append(ctxBtn);
+  left.append(ctxBtn);
   // 研究规划是会话模式，所有中央委员都能开启。
   const planToggle = renderPlanToggle();
-  if (planToggle) right.append(planToggle);
+  if (planToggle) left.append(planToggle);
+
+  // 右侧：提供者 → 模型名 → 思考强度 → 发送键。
+  const providerPick = renderProviderPick();
+  if (providerPick) right.append(providerPick);
+  right.append(renderModelPick());
+  const thinking = renderThinkingPick();
+  if (thinking) right.append(thinking);
+
+  const primary = el('button', 'send');
+  primary.id = 'primary';
+  primary.onclick = () => { if (turnRunning()) stopTurn(); else sendTurn(); };
   right.append(primary);
   // 重建发送键后要把图标/禁用状态一起同步；只调 syncSendState 会在运行中显示成箭头。
   updateBusy();
@@ -2634,15 +2640,16 @@ async function toggleResearchStage() {
 const THINKING_LABELS = { off: '关', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' };
 
 /* 档位来自模型声明：thinkingLevelMap 里值为 null 的档位不提供，缺省表示用上游默认。 */
-function thinkingLevels() {
+function thinkingLevelsFor(modelId) {
   const provider = state?.models?.providers?.[member.model.provider];
-  const info = provider?.modelInfo?.[member.model.model];
+  const info = provider?.modelInfo?.[modelId];
   if (!info?.reasoning) return [];
   const map = info.thinkingLevelMap ?? {};
   return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
     .filter((key) => map[key] !== null && map[key] !== undefined)
     .map((key) => ({ key, label: THINKING_LABELS[key] ?? key }));
 }
+function thinkingLevels() { return thinkingLevelsFor(member.model.model); }
 
 async function saveThinkingLevel(level) {
   try {
@@ -2664,15 +2671,19 @@ function renderThinkingPick() {
   if (levels.length === 0) return null;
   const select = el('select', 'select effort-pill');
   select.title = '思考强度';
-  const auto = el('option', '', '默认');
-  auto.value = '';
-  select.append(auto);
+  select.setAttribute('aria-label', '思考强度');
+  // 模型只有一个档位（如 hy4flash-free 仅 high）时只列该档并直接显示它，不给「默认」。
+  if (levels.length > 1) {
+    const auto = el('option', '', '默认');
+    auto.value = '';
+    select.append(auto);
+  }
   for (const level of levels) {
     const option = el('option', '', level.label);
     option.value = level.key;
     select.append(option);
   }
-  select.value = member.model.thinkingLevel ?? '';
+  select.value = levels.length === 1 ? levels[0].key : (member.model.thinkingLevel ?? '');
   select.onchange = () => saveThinkingLevel(select.value);
   return select;
 }
@@ -2689,6 +2700,58 @@ function modelButtonText() {
   return member?.model?.model || '选择模型';
 }
 
+/* 网关提供者（workbuddy / qoder / trae / codearts）从模型目录的 gatewayProvider 得出。 */
+function gatewayProvidersFor(providerName) {
+  const entry = state?.models?.providers?.[providerName];
+  return Array.isArray(entry?.gatewayProviders) ? entry.gatewayProviders : [];
+}
+
+function gatewayProviderOf(modelId, providerName = modelPickerProvider()) {
+  const info = state?.models?.providers?.[providerName]?.modelInfo?.[modelId];
+  return typeof info?.gatewayProvider === 'string' ? info.gatewayProvider : '';
+}
+
+function currentGatewayProvider() {
+  return gatewayProviderOf(member?.model?.model) || gatewayProvidersFor(modelPickerProvider())[0] || '';
+}
+
+function modelsOfGatewayProvider(providerName, gatewayProvider) {
+  const entry = state?.models?.providers?.[providerName];
+  const ids = entry?.models ?? [];
+  if (!gatewayProvider) return ids;
+  return ids.filter((id) => gatewayProviderOf(id, providerName) === gatewayProvider);
+}
+
+async function chooseGatewayProvider(nextProvider) {
+  const providerName = modelPickerProvider();
+  const ids = modelsOfGatewayProvider(providerName, nextProvider);
+  if (ids.length === 0) { toast(`提供者 ${nextProvider} 没有可用模型`); renderComposer(); return; }
+  const keep = ids.includes(member.model.model);
+  const nextModel = keep ? member.model.model : ids[0];
+  if (nextModel === member.model.model) { renderComposer(); return; }
+  await saveModel(providerName, nextModel);
+}
+
+function renderProviderPick() {
+  const providerName = modelPickerProvider();
+  const list = gatewayProvidersFor(providerName);
+  if (list.length === 0) return null;
+  const select = el('select', 'select provider-pill');
+  select.title = '提供者';
+  select.setAttribute('aria-label', '提供者');
+  for (const gp of list) {
+    const option = el('option', '', gp);
+    option.value = gp;
+    select.append(option);
+  }
+  const current = currentGatewayProvider();
+  if (current) select.value = current;
+  select.onchange = () => {
+    chooseGatewayProvider(select.value).catch((error) => { toast(`切换提供者失败：${error.message}`); renderComposer(); });
+  };
+  return select;
+}
+
 function closeModelMenu() {
   if (modelMenuOpen) { modelMenuOpen.remove(); modelMenuOpen = null; }
   modelMenuSeq += 1;
@@ -2698,32 +2761,50 @@ function closeModelMenu() {
 
 function refreshThinkingControl() {
   if (!member) return;
-  const old = document.querySelector('#cbarLeft .effort-pill');
+  const old = document.querySelector('.effort-pill');
   const next = renderThinkingPick();
   if (old && next) old.replaceWith(next);
   else if (old && !next) old.remove();
   else if (!old && next) {
-    const anchor = document.querySelector('#cbarLeft .attach');
+    // 思考强度在右侧模型按钮与发送键之间。
+    const anchor = document.querySelector('#cbarRight .model-picker');
     if (anchor) anchor.after(next);
+    else document.querySelector('#cbarRight')?.append(next);
+  }
+}
+
+function refreshProviderControl() {
+  if (!member) return;
+  const old = document.querySelector('.provider-pill');
+  const next = renderProviderPick();
+  if (old && next) old.replaceWith(next);
+  else if (old && !next) old.remove();
+  else if (!old && next) {
+    const right = document.querySelector('#cbarRight');
+    if (right) right.prepend(next);
   }
 }
 
 function renderModelMenu(menu, providerName, { loading = false, error = null, upstreamCount = null } = {}) {
   if (!menu) return;
   const provider = state?.models?.providers?.[providerName];
-  const ids = provider?.models ?? [];
+  const allIds = provider?.models ?? [];
+  const gatewayProvider = currentGatewayProvider();
+  const filteredIds = gatewayProvider ? allIds.filter((id) => gatewayProviderOf(id, providerName) === gatewayProvider) : allIds;
+  const ids = filteredIds.length ? filteredIds : allIds;
   const displayName = provider?.displayName || providerName || '模型上游';
   menu.innerHTML = '';
   const head = el('div', 'model-menu-head');
+  const scope = gatewayProvider ? `${gatewayProvider} · ` : '';
   if (loading) {
     head.textContent = `正在从上游获取模型…`;
   } else if (error) {
     head.textContent = `获取失败：${error}（显示本地缓存）`;
     head.classList.add('bad');
   } else if (upstreamCount === 0) {
-    head.textContent = `${displayName} 上游暂无可用模型（显示本地缓存）`;
+    head.textContent = `${scope}${displayName} 上游暂无可用模型（显示本地缓存）`;
   } else {
-    head.textContent = `${displayName} · 上游可用 ${upstreamCount ?? ids.length} 个模型`;
+    head.textContent = `${scope}${displayName} · 上游可用 ${upstreamCount ?? allIds.length} 个模型`;
   }
   menu.append(head);
   const list = el('div', 'model-menu-list');
@@ -2773,6 +2854,7 @@ async function openModelMenu(button) {
     const result = await api('/api/models/refresh', { method: 'POST', body: JSON.stringify({ provider: providerName }) });
     if (modelMenuOpen !== menu || seq !== modelMenuSeq) return;
     if (result.models) state.models = result.models;
+    refreshProviderControl();
     refreshThinkingControl();
     const status = result.status?.[providerName];
     const upstreamCount = status?.ok ? status.count : null;
@@ -2817,8 +2899,16 @@ function renderModelPick() {
 
 async function saveModel(provider, model) {
   try {
-    await api(`/api/members/${member.id}/model`, { method: 'POST', body: JSON.stringify({ provider, model }) });
+    const levels = thinkingLevelsFor(model);
+    const prev = member.model.thinkingLevel;
+    let nextLevel = '';
+    if (levels.length === 1) nextLevel = levels[0].key;
+    else if (levels.length > 1) nextLevel = levels.some((item) => item.key === prev) ? prev : '';
+    const body = { provider, model };
+    if (nextLevel) body.thinkingLevel = nextLevel;
+    await api(`/api/members/${member.id}/model`, { method: 'POST', body: JSON.stringify(body) });
     member.model = { provider, model };
+    if (nextLevel) member.model.thinkingLevel = nextLevel;
     toast('模型已切换，下一轮生效');
     renderComposer();
   } catch (error) {

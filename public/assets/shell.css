@@ -579,10 +579,11 @@ button, input, select, textarea { font: inherit; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
+  flex-wrap: wrap;
   padding: 4px 8px 8px;
 }
-.cbar .left, .cbar .right { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.cbar .left, .cbar .right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
 .cbar .right { flex: none; margin-left: auto; }
 
 /* 输入卡里的小控件：28 高胶囊（模型选择、工具按钮） */
@@ -950,8 +951,10 @@ button, input, select, textarea { font: inherit; }
 
 /* 思考档位：发送键左边的小下拉，只列模型声明支持的档位 */
 .effort-pill { height: 28px; max-width: 112px; font-size: 12.5px; margin-right: 6px; }
+.provider-pill { height: 28px; max-width: 120px; font-size: 12.5px; margin-right: 6px; }
 @media (max-width: 768px) {
   .effort-pill { height: 34px; max-width: 100px; margin-right: 4px; }
+  .provider-pill { height: 34px; max-width: 104px; margin-right: 4px; }
 }
 
 /* 头部销毁按钮：与设置同为 pill，但用危险色 */
