@@ -9,7 +9,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const sleep = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 function parseLockText(text) {
   try {
