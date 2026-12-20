@@ -3,7 +3,7 @@
 // 不执行工具、不写 Tool Journal、不做权限授权、不创建下一步 / 不推进 Run 生命周期。
 import { DomainError } from '../domain/errors.mjs';
 import { isDomainId, assertDomainId } from '../domain/ids.mjs';
-import { streamChat } from '../llm.mjs';
+import { createModelClient } from '../model-client/index.mjs';
 import { messagesForWire, parseArgs, persistedToolCalls, withReasoning } from './message-utils.mjs';
 
 function fail(code, message, details) { throw new DomainError(code, message, details); }
@@ -47,6 +47,8 @@ export async function runModelGeneration({
   let reasoningSummary = '';
   let lastUsage = null;
   let firstTokenAt = null;
+  let modelRequestId = null;
+  let terminalEvent = null;
   const eventBase = {
     turnId,
     runId,
@@ -54,12 +56,15 @@ export async function runModelGeneration({
     ...(stepNumber !== null ? { step: stepNumber } : {}),
   };
 
-  for await (const chunk of streamChat({
-    baseUrl: llm.baseUrl,
-    apiKey: llm.apiKey,
-    provider: llm.gatewayProvider,
-    model: llm.model,
-    messages: messagesForWire(messages, llm),
+  // Model Client 是统一模型入口；底层仍走 llm.mjs Adapter（streamChat 兼容入口）。
+  // messagesForWire 作为 transformMessages 注入，兼容处理旧 assistant 历史，不被 Model Client 绕过。
+  const client = createModelClient({
+    config: llm,
+    transformMessages: (wire, model) => messagesForWire(wire, model),
+  });
+
+  for await (const event of client.stream({
+    messages,
     tools,
     temperature: llm.temperature ?? 0,
     maxTokens: llm.maxTokens,
@@ -69,37 +74,37 @@ export async function runModelGeneration({
     timeoutMs: llm.timeoutMs,
     signal,
   })) {
-    if (chunk.type === 'thinking' || chunk.type === 'text') {
+    if (event.type === 'response.started') { modelRequestId = event.requestId ?? null; continue; }
+    if (event.type === 'response.failed' || event.type === 'response.cancelled') { terminalEvent = event; continue; }
+    if (event.type === 'response.completed') continue;
+    if (event.type === 'usage.updated') { lastUsage = event.usage; continue; }
+    if (event.type === 'reasoning.delta' || event.type === 'text.delta') {
       if (!firstTokenAt) {
         firstTokenAt = Date.now();
         send({ type: 'status', phase: 'first_token', ms: firstTokenAt - startedAt, ...eventBase });
       }
     }
-    if (chunk.type === 'thinking') {
-      reasoning += chunk.text;
-      send({ type: 'thinking', text: chunk.text, ...eventBase });
+    if (event.type === 'reasoning.delta') {
+      reasoning += event.text;
+      send({ type: 'thinking', text: event.text, ...eventBase });
       continue;
     }
-    if (chunk.type === 'thinking_summary') {
-      reasoningSummary += chunk.text;
-      send({ type: 'thinking_summary', text: chunk.text, ...eventBase });
+    if (event.type === 'reasoning_summary.delta') {
+      reasoningSummary += event.text;
+      send({ type: 'thinking_summary', text: event.text, ...eventBase });
       continue;
     }
-    if (chunk.type === 'usage') {
-      lastUsage = chunk.usage;
-      continue;
-    }
-    if (chunk.type === 'text') {
-      text += chunk.text;
+    if (event.type === 'text.delta') {
+      text += event.text;
       send({ type: 'text', text, ...eventBase });
       continue;
     }
-    if (chunk.type === 'tool_call') {
-      const key = chunk.index ?? 0;
+    if (event.type === 'tool_call.started' || event.type === 'tool_call.delta') {
+      const key = event.index ?? 0;
       const current = calls.get(key) ?? { id: '', name: '', args: '', announcedId: '' };
-      if (chunk.id) current.id = chunk.id;
-      if (chunk.name) current.name = chunk.name;
-      current.args += chunk.args ?? '';
+      if (event.id) current.id = event.id;
+      if (event.name) current.name = event.name;
+      current.args += event.argsDelta ?? '';
       // 模型还在吐参数阶段就先告诉旧面板「准备参数」，真实工具执行仍必须等 Agent Loop 返回 Action Request。
       if (!current.announcedId && (current.id || current.name)) {
         current.announcedId = current.id || `call_${stepNumber ?? 0}_${key}`;
@@ -113,7 +118,30 @@ export async function runModelGeneration({
         });
       }
       calls.set(key, current);
+      continue;
     }
+    if (event.type === 'tool_call.completed') {
+      const key = event.index ?? 0;
+      const current = calls.get(key) ?? { id: '', name: '', args: '', announcedId: '' };
+      if (event.id) current.id = event.id;
+      if (event.name) current.name = event.name;
+      // completed 携带累积后的完整参数，以它为准（started/delta 的拼接作兜底）。
+      if (typeof event.args === 'string') current.args = event.args;
+      calls.set(key, current);
+    }
+  }
+
+  // 终止事件必须转成 Coordinator 可识别的失败/取消，不能当成正常空回答。
+  if (terminalEvent) {
+    if (terminalEvent.type === 'response.cancelled') {
+      throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
+    }
+    const err = terminalEvent.error ?? {};
+    const message = String(err.message ?? '模型生成失败');
+    const failure = new Error(message);
+    failure.kind = err.kind ?? 'unknown';
+    failure.modelRequestId = modelRequestId;
+    throw failure;
   }
 
   const assistantCalls = [];
@@ -153,6 +181,7 @@ export async function runModelGeneration({
     usage: lastUsage,
     finishReason: actionRequests.length > 0 ? 'tool_calls' : 'stop',
     firstTokenAt,
+    modelRequestId,
   };
 }
 

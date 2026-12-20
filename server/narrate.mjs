@@ -13,7 +13,7 @@
 // 2026-12-20：统一走 AI Gateway Hub 显式提供者 workbuddy 的 hy4flash-free（唯一思考档位 high）；
 //   不再退回委员当前模型——无论会话切到哪个反代内核或提供方，旁白始终是同一固定模型。
 import { loadModel, AUX_MODEL } from '../kernel/model.mjs';
-import { streamChat } from '../kernel/llm.mjs';
+import { createModelClient } from '../kernel/model-client/index.mjs';
 
 const RECENT_ACTIONS = 8;
 const RESULT_CLIP = 300;
@@ -145,27 +145,23 @@ export function createNarrator({ member, session, text, emit }) {
     const local = newUsage();
     let reply = '';
     try {
-      for await (const chunk of streamChat({
-        baseUrl: state.model.baseUrl,
-        apiKey: state.model.apiKey,
-        provider: state.model.gatewayProvider,
-        model: state.model.model,
+      const client = createModelClient({ config: state.model });
+      const result = await client.generate({
         messages: [
           { role: 'system', content: SYS },
           { role: 'user', content: buildPrompt({ userText: state.userText, batch, prev: state.prev, last: state.last }) },
         ],
         temperature: 0,
         // 输出不设上限（用户要求）：以前按 pi 的 300 token 截，现在让它把话说完。
-        // 思考档位由 loadModel 算好：固定模型 + max → thinkingType enabled + reasoningEffort max（deepseek 类），
-        // 由 llm.mjs 映射成上游的 thinking:{type:'enabled'} 与 reasoning_effort:'max'；不认识的 provider 就留空。
-        ...(state.model.thinkingType ? { thinkingType: state.model.thinkingType } : {}),
-        ...(state.model.reasoningEffort ? { reasoningEffort: state.model.reasoningEffort } : {}),
-        ...(state.model.thinking === false ? { thinking: false } : {}),
+        // 思考档位由 loadModel 算好并由 Model Client 经 llm.mjs 原样发出，不改变路由策略。
+        keepEvents: false,
+        onEvent: (event) => { if (event.type === 'usage.updated' && event.usage) addUsage(local, event.usage); },
         signal: ctrl.signal,
-      })) {
-        if (chunk.type === 'text') reply += chunk.text;
-        else if (chunk.type === 'usage') addUsage(local, chunk.usage);
+      });
+      if (result.status === 'failed' || result.status === 'cancelled') {
+        throw Object.assign(new Error(result.error?.message ?? 'narrate failed'), { name: result.status === 'cancelled' ? 'AbortError' : 'Error' });
       }
+      reply = result.text ?? '';
     } catch (error) {
       // 失败不重试、不报错：屏上保留上一句。但要在服务端日志里留一行，
       // 否则「旁白一直不出现」会变成无人可查的静默失败。

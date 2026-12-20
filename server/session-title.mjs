@@ -16,7 +16,7 @@
 // 规则标题（suggestTitle）作为即时占位（titleSource=rule），模型命名成功后替换为 auto；
 // 失败保留规则标题，只记 failed；手动改名（PATCH title）直接锁定。
 import path from 'node:path';
-import { streamChat } from '../kernel/llm.mjs';
+import { createModelClient } from '../kernel/model-client/index.mjs';
 import { loadModel, readJson, ROOT, AUX_MODEL } from '../kernel/model.mjs';
 import { loadMember, saveMember, suggestTitle, isPlaceholderSessionTitle } from './store.mjs';
 
@@ -192,28 +192,26 @@ export async function generateTitleWithModel({ llm, userText, answer = '', attac
   }
   let text = '';
   try {
-    for await (const chunk of streamChat({
-      baseUrl: llm.baseUrl,
-      apiKey: llm.apiKey,
-      provider: llm.gatewayProvider,
-      model: llm.model,
+    const client = createModelClient({ config: llm });
+    const result = await client.generate({
       messages: buildTitleMessages({ userText, answer, attachments, maxChars }),
       temperature: 0,
       maxTokens: llm.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
       timeoutMs: llm.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      thinkingType: llm.thinkingType,
-      reasoningEffort: llm.reasoningEffort,
-      thinking: llm.thinking,
-      signal: controller.signal,
-    })) {
-      if (chunk.type === 'text') text += chunk.text;
-      else if (chunk.type === 'usage' && chunk.usage) {
+      keepEvents: false,
+      onEvent: (event) => {
+        if (event.type !== 'usage.updated' || !event.usage) return;
         const n = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
-        usage.prompt_tokens += n(chunk.usage.prompt_tokens);
-        usage.completion_tokens += n(chunk.usage.completion_tokens);
-        usage.total_tokens += n(chunk.usage.total_tokens);
-      }
+        usage.prompt_tokens += n(event.usage.prompt_tokens);
+        usage.completion_tokens += n(event.usage.completion_tokens);
+        usage.total_tokens += n(event.usage.total_tokens);
+      },
+      signal: controller.signal,
+    });
+    if (result.status === 'failed' || result.status === 'cancelled') {
+      return { ok: false, title: '', usage, error: `TITLE_REQUEST_FAILED:${String(result.error?.message ?? 'model failed')}` };
     }
+    text = result.text ?? '';
   } catch (error) {
     return { ok: false, title: '', usage, error: `TITLE_REQUEST_FAILED:${String(error?.message ?? error)}` };
   } finally {

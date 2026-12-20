@@ -149,3 +149,84 @@ test('client：请求关联 ID 稳定、不含密钥', async () => {
   assert.notEqual(r2.requestId, 'fixed-id');
   assert.ok(r2.requestId.startsWith('mreq-'));
 });
+
+test('事件全部带 requestId/provider/model/at 关联字段', async () => {
+  const client = createModelClient({
+    config: { ...baseConfig, gatewayProvider: 'workbuddy' },
+    stream: fakeStream([{ type: 'text', text: 'hi' }, { type: 'usage', usage: { total_tokens: 3 } }]),
+  });
+  const events = [];
+  for await (const e of client.stream({ messages: [] })) events.push(e);
+  for (const e of events) {
+    assert.ok(e.requestId, `${e.type} 应有 requestId`);
+    assert.equal(e.provider, 'workbuddy', `${e.type} 应有 provider`);
+    assert.equal(e.model, 'test-model', `${e.type} 应有 model`);
+    assert.ok(e.at, `${e.type} 应有时间戳`);
+  }
+});
+
+test('tool_call.completed：流结束时按累积状态补发，且参数完整', async () => {
+  const client = createModelClient({
+    config: baseConfig,
+    stream: fakeStream([
+      { type: 'tool_call', index: 0, id: 'c0', name: 'read', args: '{"p"' },
+      { type: 'tool_call', index: 0, args: ':1}' },
+      { type: 'tool_call', index: 1, id: 'c1', name: 'write', args: '{"x":2}' },
+    ]),
+  });
+  const events = [];
+  for await (const e of client.stream({ messages: [] })) events.push(e);
+  const completed = events.filter((e) => e.type === 'tool_call.completed');
+  assert.equal(completed.length, 2, '两个工具调用各发一个 completed');
+  assert.deepEqual(completed.map((c) => c.index), [0, 1]);
+  assert.equal(completed[0].args, '{"p":1}');
+  assert.equal(completed[1].name, 'write');
+  const agg = aggregateModelEvents(events);
+  assert.ok(agg.toolCalls.every((c) => c.complete === true), '结果中工具调用标记 complete');
+  assert.equal(agg.toolCalls[0].arguments, '{"p":1}');
+});
+
+test('未完成的工具调用不会在流中断时形成 completed', async () => {
+  const client = createModelClient({
+    config: baseConfig,
+    stream: async function* () { yield { type: 'tool_call', index: 0, id: 'c0', name: 'write', args: '{"x"' }; throw new Error('LLM_NETWORK:断流'); },
+  });
+  const events = [];
+  for await (const e of client.stream({ messages: [] })) events.push(e);
+  assert.equal(events.some((e) => e.type === 'tool_call.completed'), false, '异常终止不发 completed');
+  assert.equal(events.at(-1).type, 'response.failed');
+});
+
+test('能力三态：未声明为 unknown，不臆测工具/推理能力', () => {
+  const caps = describeCapabilities({ baseUrl: 'x', model: 'm' });
+  assert.equal(caps.toolCalling, 'unknown');
+  assert.equal(caps.reasoning, 'unknown');
+  assert.equal(caps.imageInput, 'unknown');
+  assert.equal(caps.contextWindow, null);
+  const explicit = describeCapabilities({ baseUrl: 'x', model: 'm', capabilities: { toolCalling: false, reasoning: true, imageInput: false } });
+  assert.equal(explicit.toolCalling, false, '显式声明 false 时返回 false');
+  assert.equal(explicit.reasoning, true, '显式声明 true 时返回 true');
+  assert.equal(explicit.imageInput, false, '显式声明 false 时返回 false');
+});
+
+test('已分类错误对象也过白名单：apiKey/headers 字段被剥离', () => {
+  const evil = { kind: 'network', message: 'x', apiKey: 'SECRET', headers: { authorization: 'Bearer SECRET' }, requestId: 'r1' };
+  const norm = normalizeModelError(evil);
+  assert.equal(norm.kind, 'network');
+  assert.equal(norm.requestId, 'r1');
+  assert.equal(JSON.stringify(norm).includes('SECRET'), false);
+  assert.equal('apiKey' in norm, false);
+  assert.equal('headers' in norm, false);
+});
+
+test('工具描述以领域形状传给底层 Adapter，不被 Model Client 双重 wire 化', async () => {
+  let receivedTools = null;
+  const client = createModelClient({
+    config: baseConfig,
+    stream: async function* (opts) { receivedTools = opts.tools; yield { type: 'text', text: 'ok' }; },
+  });
+  const domainTool = { name: 'read', description: '读文件', parameters: { type: 'object', properties: { path: { type: 'string' } } } };
+  await client.generate({ messages: [], tools: [domainTool] });
+  assert.deepEqual(receivedTools, [domainTool], '传给 llm.mjs 的仍是领域工具形状');
+  assert.equal(receivedTools[0].name, 'read', 'wire 转换只由底层 Adapter 做一次');
+});

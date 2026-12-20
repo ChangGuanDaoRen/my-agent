@@ -1,6 +1,6 @@
 // Compression Engine：把一段原始消息压成摘要（调用当前模型，temperature=0）。
 // 摘要失败（非取消）时返回空摘要并报告原因，由调用方保持原始上下文不变。
-import { streamChat } from '../llm.mjs';
+import { createModelClient } from '../model-client/index.mjs';
 import { governToolOutput } from './tool-output.mjs';
 
 const SUMMARY_SYSTEM_PROMPT = [
@@ -42,27 +42,25 @@ export async function summarizeMessages(messages, llm, { signal, emit, onUsage }
   let out = '';
   const usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, steps: 0, known: { cached: false, reasoning: false } };
   const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
+  const client = createModelClient({ config: llm });
   try {
-    for await (const chunk of streamChat({
-      baseUrl: llm.baseUrl,
-      apiKey: llm.apiKey,
-      provider: llm.gatewayProvider,
-      model: llm.model,
-      // 摘要模型（固定 hy4flash-free，思考档位 high）的 provider 与档位也要原样发出，不能只传 baseUrl/model。
-      thinkingType: llm.thinkingType,
-      reasoningEffort: llm.reasoningEffort,
-      thinking: llm.thinking,
+    // 摘要模型（固定 hy4flash-free，思考档位 high）的 provider 与档位由 config 原样带入，不改变路由策略。
+    // keepEvents:false —— 摘要不需要缓存全量帧；onEvent 只对 usage 帧记账。
+    const result = await client.generate({
       messages: [
         { role: 'system', content: SUMMARY_SYSTEM_PROMPT },
         { role: 'user', content: flattenForSummary(messages) },
       ],
       temperature: 0,
       maxTokens: 2000,
+      reasoningEffort: llm.reasoningEffort,
+      thinkingType: llm.thinkingType,
+      thinking: llm.thinking,
       signal,
-    })) {
-      if (chunk.type === 'text') out += chunk.text;
-      else if (chunk.type === 'usage' && chunk.usage) {
-        const u = chunk.usage;
+      keepEvents: false,
+      onEvent: (event) => {
+        if (event.type !== 'usage.updated' || !event.usage) return;
+        const u = event.usage;
         usage.prompt_tokens += num(u.prompt_tokens);
         usage.completion_tokens += num(u.completion_tokens);
         usage.total_tokens += num(u.total_tokens);
@@ -76,8 +74,14 @@ export async function summarizeMessages(messages, llm, { signal, emit, onUsage }
         }
         usage.steps += 1;
         onUsage?.(u);
-      }
+      },
+    });
+    if (result.status === 'cancelled') throw Object.assign(new Error('ABORTED'), { name: 'AbortError' });
+    if (result.status === 'failed') {
+      emit?.({ type: 'status', phase: 'compact_error', error: String(result.error?.message ?? '模型生成失败') });
+      return { summary: '', usage };
     }
+    out = result.text ?? '';
   } catch (error) {
     if (error?.name === 'AbortError') throw error; // 停止时不要再往下走「总结失败、保持原样」
     emit?.({ type: 'status', phase: 'compact_error', error: String(error?.message ?? error) });
