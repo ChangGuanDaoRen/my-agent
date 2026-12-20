@@ -29,7 +29,7 @@
 | 6.0 审计与合同 | 完成 | PHASE6-ARCHITECTURE + 本文件初版 + ADR-026..037 | 基线 npm test | `26b679a` |
 | 6.1 Model Client | 完成 | `kernel/model-client/`（client/events/errors/index）；Agent Loop / Compressor / Narrate / SessionTitle 全部迁移；归一化事件（含 requestId/provider/model/at）、tool_call.completed、错误白名单、能力三态、generate 流式聚合 | model-client.test 18/18 + phase6-compressor 4/4 + 相关回归；全量 622/620pass/2skip | `3c53a35`，CI Run 33 success |
 | 6.2 Context Engine | 完成 | `kernel/context/engine/`（items/pipeline/projection/index）；接入 run-coordinator 真实路径，产出 `context/projection` 与 `model/generation` 关联事件；Source Registry 经 collectFromSources 进入选择层 | phase6-context-engine 12/12 + phase6-context-engine-integration 3/3；全量 637/635pass/2skip | 本批次待提交 |
-| 6.3 Trace | 完成 | `server/trace.mjs` 新增 `buildUnifiedTrace`（稳定 traceId/spanId/parentSpanId/kind/attributes/links/incomplete），覆盖 model_generation/context_projection/action/approval/observation/interruption/resume/child_run/step/run；API trace 端点增 unifiedTrace 字段（旧字段不动） | phase6-trace-spans 8/8 + 旧 trace 测试 15/15；全量 645/643pass/2skip | 本批次待提交 |
+| 6.3 Trace | 完成 | `server/trace.mjs` 新增 `buildUnifiedTrace`（稳定 traceId/spanId/parentSpanId/kind/attributes/links/incomplete），覆盖 model_generation/context_projection/action/approval/observation/interruption/resume/child_run/step/run；API trace 端点增 unifiedTrace 字段（旧字段不动） | phase6-trace-spans 8/8 + 旧 trace 测试 15/15；全量 645/643pass/2skip | `2f1d45c`，CI Run 35 success |
 
 ## Phase 6.3 实施细节（本批次）
 
@@ -52,7 +52,31 @@
 ### 未解决 / 已知边界
 - step span 用通用 kind='step'（stepKind 保留原始类型），model_generation 专指模型生成事件 span。
 - policy_evaluation span 尚未单独生成（当前 approval 决策已含 policyVersion/fingerprint 属性）。
-| 6.4 Evaluation | 待实施 | — | — | — |
+| 6.4 Evaluation | 完成 | `kernel/evaluation/`（case/evaluator/cases/store/index）；22 个内置 Case（覆盖 7.5 全部场景含「声称完成但未完成」）；10 维度独立结论+证据；JSONL 隔离存储+回归对比；`npm run eval`；随 npm test 进 CI | phase6-evaluation 9/9；全量 654/652pass/2skip | 本批次待提交 |
+
+## Phase 6.4 实施细节（本批次）
+
+### 修改前状态
+- 无 evaluation 模块；benchmarks/ 只做性能测量；无任务级质量评测。
+
+### 解决的架构问题
+- 建立与 Benchmark 分离的任务级 Evaluation：Case 版本化、断言确定性、Evaluator 逐维度独立结论（不压成单一分数）、每条带证据引用。
+- 关键失败案例「Agent 声称完成但产物证明未完成」有专门断言 answer_contradicted。
+- 22 个内置 Case 覆盖指令 7.5 全部 20 类场景。
+- Result 用 JSONL 追加存储于独立目录，不写生产 Run Event Log，不覆盖历史，支持 base/target 回归对比。
+- Replay 区分：相同持久化快照 → 相同断言（确定性重放）；评测不重新请求模型，不伪装历史结果。
+- CI 安全：评测零网络请求，随 npm test 自动进入 CI；新增 npm run eval 独立入口。
+
+### 修改文件
+- 新增 `kernel/evaluation/{case,evaluator,cases,store,index}.mjs`、`tests/phase6-evaluation.test.mjs`；改 `package.json`。
+
+### 完整 npm test
+- 654 tests / 652 pass / 0 fail / 2 skipped / 87846ms（Windows 10 LTSC x64, node v26.13.1）。
+
+### 未解决 / 已知边界
+- Evaluator 消费的 record 目前由测试直接构造（真实领域快照形状）；未实现从真实 Run Event Log 到 record 的自动适配 CLI（可选后续）。
+- Human/Model Judge 未实现（可选，非 CI 必需，符合合同）。
+- Artifact Evaluator 通过 artifact_exists 断言覆盖，未单独成模块。
 
 ## Phase 6.2 实施细节（本批次）
 
