@@ -83,82 +83,96 @@ export function createChildRunManager({
     assertSessionId(parentSessionId);
     assertDomainId('run', parentRunId);
     assertDomainId('step', parentStepId);
-    const state = providedState ?? (providedPersistence
-      ? { ok: true, projection: providedPersistence.projection, run: providedPersistence.projection.run, persistence: providedPersistence }
-      : loadRunState({ memberDir, sessionId: parentSessionId, runId: parentRunId }));
-    if (!state.ok) throw runtimeError(state.code ?? 'PARENT_RUN_LOAD_FAILED', state.error ?? state.code);
-    const { persistence, projection } = state;
-    if (isTerminalRun(projection.run)) throw runtimeError('PARENT_RUN_TERMINAL', `父 Run 已是终态 ${projection.run.status}`);
-    if (projection.run.status !== 'running') throw runtimeError('PARENT_RUN_NOT_RUNNING', `父 Run 当前 ${projection.run.status}，不能委派子任务`);
-    if (projection.run.kind === 'child') throw runtimeError('CHILD_RUN_NESTING_FORBIDDEN', 'Child Run 不能再委派 Child Run');
-    if (projection.run.sessionId !== parentSessionId || projection.run.runId !== parentRunId) throw runtimeError('PARENT_RUN_MISMATCH', '父 Run 身份不匹配');
-    const step = projection.steps?.[parentStepId] ?? null;
-    if (!step || step.runId !== parentRunId) throw runtimeError('CHILD_PARENT_STEP_NOT_FOUND', `父 Step 不存在：${parentStepId}`);
-    if (['completed', 'failed', 'cancelled', 'skipped'].includes(step.status)) throw runtimeError('CHILD_PARENT_STEP_TERMINAL', `父 Step 已终态：${step.status}`);
-    const resolvedKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() !== ''
-      ? idempotencyKey.trim()
-      : (providerCallId ? `${parentRunId}:${providerCallId}` : null);
-    const existingReq = findRequestByContent(projection, { parentRunId, providerCallId, idempotencyKey: resolvedKey, requestId });
-    if (existingReq) {
-      const same = existingReq.objective === String(objective ?? '')
-        && sameJson(existingReq.input, input ?? {})
-        && sameJson(existingReq.contextRefs, Array.isArray(contextRefs) ? contextRefs : [])
-        && sameJson(existingReq.allowedCapabilities, Array.isArray(allowedCapabilities) ? allowedCapabilities : []);
-      if (!same) throw runtimeError('CHILD_REQUEST_CONFLICT', '重复 ChildRunRequest 内容不同');
-      const file = readChildRequestFile({ memberDir, sessionId: parentSessionId, runId: parentRunId, requestId: existingReq.requestId });
-      if (!file.ok) throw runtimeError(file.code ?? 'CHILD_REQUEST_FILE_INVALID', file.error ?? 'ChildRunRequest 文件缺失/损坏');
-      const childRunId = existingReq.childRunId ?? null;
-      if (schedule && childRunId) await scheduleChildRequests([existingReq.requestId]);
-      return { ok: true, duplicate: true, childRequest: existingReq, file: file.file, persistence, childRunId };
+    let persistence = providedPersistence ?? null;
+    if (!persistence) {
+      const loaded = providedState ?? loadRunState({ memberDir, sessionId: parentSessionId, runId: parentRunId });
+      if (!loaded.ok) throw runtimeError(loaded.code ?? 'PARENT_RUN_LOAD_FAILED', loaded.error ?? loaded.code);
+      persistence = loaded.persistence;
     }
-    const at = now ?? nowIso();
-    const reqId = requestId ?? newChildRequestId();
-    const childSessionId = `s-child-${reqId.slice(-12)}-${crypto.randomBytes(2).toString('hex')}`.slice(0, 120);
-    const baseInput = {
-      requestId: reqId, parentRunId, parentStepId,
-      objective: String(objective ?? ''),
-      input: input === undefined ? {} : input,
-      contextRefs: Array.isArray(contextRefs) ? contextRefs.map(String) : [],
-      expectedOutput: expectedOutput === undefined ? null : expectedOutput,
-      allowedCapabilities: Array.isArray(allowedCapabilities) ? allowedCapabilities.map(String) : [],
-      createdAt: at, status: 'requested',
-      parentSessionId, memberId: memberId ?? projection.memberId ?? null,
-      childSessionId,
-      metadata: {
-        providerCallId: providerCallId ?? null, modelStepId: modelStepId ?? null,
-        idempotencyKey: resolvedKey,
-      },
-    };
-    // 先校验纯领域规则（objective 非空/JSON/ID），再创建子 Run。
-    const validatedShape = createChildRunRequest(baseInput, { now: at });
-    const childText = childCapabilityPrompt(validatedShape);
-    const ownerForChild = owner ?? null;
-    const childAdmitted = await admitRun({
-      memberDir, memberId: validatedShape.memberId ?? projection.memberId, sessionId: childSessionId,
-      text: childText, attachments: [], mode: 'normal', researchStage: 'research',
-      taskId: projection.taskId ?? null, requestId: reqId, submissionId: '',
-      owner: ownerForChild, kind: 'child', parentRunId, parentStepId, childRequestId: reqId,
-      extraRequest: {
-        kind: 'child', parentRunId, parentStepId, parentSessionId, childRequestId: reqId,
-        objective: validatedShape.objective, childInput: validatedShape.input,
-        contextRefs: validatedShape.contextRefs, expectedOutput: validatedShape.expectedOutput,
-        allowedCapabilities: validatedShape.allowedCapabilities,
-        providerCallId: providerCallId ?? null, modelStepId: modelStepId ?? null,
-      },
+    // P0-1/P0-2：父 Run 状态/幂等检查、子 Run admission、ChildRunRequest 文件与父事件在同一父 Run 事务内完成，
+    // 并发同幂等键请求由父 Run 事件锁串行化，避免重复创建子 Run 或父子状态分裂。
+    let outcome = null;
+    let scheduleAfter = false;
+    await persistence.mutate(async (m) => {
+      const projection = m.projection;
+      if (isTerminalRun(projection.run)) throw runtimeError('PARENT_RUN_TERMINAL', `父 Run 已是终态 ${projection.run.status}`);
+      if (projection.run.status !== 'running') throw runtimeError('PARENT_RUN_NOT_RUNNING', `父 Run 当前 ${projection.run.status}，不能委派子任务`);
+      if (projection.run.kind === 'child') throw runtimeError('CHILD_RUN_NESTING_FORBIDDEN', 'Child Run 不能再委派 Child Run');
+      if (projection.run.sessionId !== parentSessionId || projection.run.runId !== parentRunId) throw runtimeError('PARENT_RUN_MISMATCH', '父 Run 身份不匹配');
+      const step = projection.steps?.[parentStepId] ?? null;
+      if (!step || step.runId !== parentRunId) throw runtimeError('CHILD_PARENT_STEP_NOT_FOUND', `父 Step 不存在：${parentStepId}`);
+      if (['completed', 'failed', 'cancelled', 'skipped'].includes(step.status)) throw runtimeError('CHILD_PARENT_STEP_TERMINAL', `父 Step 已终态：${step.status}`);
+      const resolvedKey = typeof idempotencyKey === 'string' && idempotencyKey.trim() !== ''
+        ? idempotencyKey.trim()
+        : (providerCallId ? `${parentRunId}:${providerCallId}` : null);
+      const existingReq = findRequestByContent(projection, { parentRunId, providerCallId, idempotencyKey: resolvedKey, requestId });
+      if (existingReq) {
+        const same = existingReq.objective === String(objective ?? '')
+          && sameJson(existingReq.input, input ?? {})
+          && sameJson(existingReq.contextRefs, Array.isArray(contextRefs) ? contextRefs : [])
+          && sameJson(existingReq.allowedCapabilities, Array.isArray(allowedCapabilities) ? allowedCapabilities : []);
+        if (!same) throw runtimeError('CHILD_REQUEST_CONFLICT', '重复 ChildRunRequest 内容不同');
+        const file = readChildRequestFile({ memberDir, sessionId: parentSessionId, runId: parentRunId, requestId: existingReq.requestId });
+        if (!file.ok) throw runtimeError(file.code ?? 'CHILD_REQUEST_FILE_INVALID', file.error ?? 'ChildRunRequest 文件缺失/损坏');
+        const childRunId = existingReq.childRunId ?? null;
+        scheduleAfter = Boolean(schedule && childRunId);
+        outcome = { ok: true, duplicate: true, childRequest: existingReq, file: file.file, persistence, childRunId, duplicateRequestId: existingReq.requestId };
+        return;
+      }
+      const at = now ?? nowIso();
+      const reqId = requestId ?? newChildRequestId();
+      const childSessionId = `s-child-${reqId.slice(-12)}-${crypto.randomBytes(2).toString('hex')}`.slice(0, 120);
+      const baseInput = {
+        requestId: reqId, parentRunId, parentStepId,
+        objective: String(objective ?? ''),
+        input: input === undefined ? {} : input,
+        contextRefs: Array.isArray(contextRefs) ? contextRefs.map(String) : [],
+        expectedOutput: expectedOutput === undefined ? null : expectedOutput,
+        allowedCapabilities: Array.isArray(allowedCapabilities) ? allowedCapabilities.map(String) : [],
+        createdAt: at, status: 'requested',
+        parentSessionId, memberId: memberId ?? projection.memberId ?? null,
+        childSessionId,
+        metadata: {
+          providerCallId: providerCallId ?? null, modelStepId: modelStepId ?? null,
+          idempotencyKey: resolvedKey,
+        },
+      };
+      // 先校验纯领域规则（objective 非空/JSON/ID），再创建子 Run。
+      const validatedShape = createChildRunRequest(baseInput, { now: at });
+      const childText = childCapabilityPrompt(validatedShape);
+      const ownerForChild = owner ?? null;
+      const childAdmitted = await admitRun({
+        memberDir, memberId: validatedShape.memberId ?? projection.memberId, sessionId: childSessionId,
+        text: childText, attachments: [], mode: 'normal', researchStage: 'research',
+        taskId: projection.taskId ?? null, requestId: reqId, submissionId: '',
+        owner: ownerForChild, kind: 'child', parentRunId, parentStepId, childRequestId: reqId,
+        extraRequest: {
+          kind: 'child', parentRunId, parentStepId, parentSessionId, childRequestId: reqId,
+          objective: validatedShape.objective, childInput: validatedShape.input,
+          contextRefs: validatedShape.contextRefs, expectedOutput: validatedShape.expectedOutput,
+          allowedCapabilities: validatedShape.allowedCapabilities,
+          providerCallId: providerCallId ?? null, modelStepId: modelStepId ?? null,
+        },
+      });
+      const childRequest = transitionChildRunRequest(createChildRunRequest({
+        ...baseInput,
+        childRunId: childAdmitted.runId,
+        status: 'requested',
+      }, { now: at }), 'scheduled', { at });
+      const file = writeChildRequestFile({ memberDir, sessionId: parentSessionId, runId: parentRunId, childRequest });
+      // 文件先落盘，再追加 Parent 事件；事件为提交点。
+      m.append({ type: 'child/requested', payload: { childRequest }, refs: { stepId: childRequest.parentStepId } });
+      outcome = {
+        ok: true, duplicate: false, childRequest: { ...childRequest, childRunId: childAdmitted.runId },
+        childRunId: childAdmitted.runId, childSessionId, file, persistence,
+        childAdmitted,
+      };
     });
-    const childRequest = transitionChildRunRequest(createChildRunRequest({
-      ...baseInput,
-      childRunId: childAdmitted.runId,
-      status: 'requested',
-    }, { now: at }), 'scheduled', { at });
-    const file = writeChildRequestFile({ memberDir, sessionId: parentSessionId, runId: parentRunId, childRequest });
-    // 文件先落盘，再追加 Parent 事件（使用 Coordinator 传入的 persistence 保持同 Run 写串行）。
-    await persistence.recordChildRequest(childRequest);
-    return {
-      ok: true, duplicate: false, childRequest: { ...childRequest, childRunId: childAdmitted.runId },
-      childRunId: childAdmitted.runId, childSessionId, file, persistence,
-      childAdmitted,
-    };
+    if (scheduleAfter && outcome?.duplicateRequestId) {
+      await scheduleChildRequests([outcome.duplicateRequestId]);
+    }
+    if (outcome) delete outcome.duplicateRequestId;
+    return outcome;
   }
 
   /** 把已持久化的 Child Run 交给 Host Scheduler/SessionActor（子 Session 独立 Actor，受总槽位约束）。 */
@@ -222,41 +236,84 @@ export function createChildRunManager({
     return withRunPhase5Lock({ memberDir, sessionId: parentInfo.parentSessionId, runId: parentInfo.parentRunId }, async () => {
       const parentState = loadRunState({ memberDir, sessionId: parentInfo.parentSessionId, runId: parentInfo.parentRunId });
       if (!parentState.ok) return { ok: false, code: parentState.code, error: parentState.error };
-      const reqId = childRequestId ?? parentInfo.request?.childRequestId ?? childRun.childRequestId ?? null;
-      const req = reqId ? parentState.projection.childRequests?.[reqId] ?? null : null;
-      if (!req) return { ok: false, code: 'CHILD_REQUEST_NOT_FOUND', childRequestId: reqId };
       const at = now ?? nowIso();
       const resultStatus = ['completed', 'failed', 'cancelled', 'waiting', 'outcome_unknown'].includes(status) ? status : 'failed';
-      const existingFile = readChildResultFile({ memberDir, sessionId: childSessionId, childRunId });
-      if (existingFile.ok) {
-        const existing = existingFile.result;
-        if (existing.status === resultStatus) {
-          const triggered = await maybeResolveParentWait({ parentSessionId: parentInfo.parentSessionId, parentRunId: parentInfo.parentRunId, reason: 'duplicate_child_result', _locked: true });
-          return { ok: true, duplicate: true, result: existing, parentResolution: triggered };
+      // P0-1/P0-2：Result 文件与 Parent child/result_recorded 事件在 Parent Run Mutation 事务内提交，
+      // 基于最新 Projection 检查重复/冲突，防止并发 ChildResult 重复注入或越界覆盖。
+      let outcome = null;
+      let shouldResolveWait = false;
+      let resolveReason = 'child_result';
+      await parentState.persistence.mutate(async (m) => {
+        const projection = m.projection;
+        const reqId = childRequestId ?? parentInfo.request?.childRequestId ?? childRun.childRequestId ?? null;
+        const req = reqId ? projection.childRequests?.[reqId] ?? null : null;
+        if (!req) {
+          outcome = { ok: false, code: 'CHILD_REQUEST_NOT_FOUND', childRequestId: reqId };
+          return;
         }
-        diag({ code: 'CHILD_RESULT_CONFLICT', childRunId, existingStatus: existing.status, incomingStatus: resultStatus });
-        return { ok: false, code: 'CHILD_RESULT_CONFLICT', childRunId };
-      }
-      const result = createChildResult({
-        childRunId, parentRunId: parentInfo.parentRunId, requestId: reqId, parentStepId: req.parentStepId,
-        status: resultStatus, summary: String(summary ?? '').slice(0, 8000), output: output === undefined ? null : output,
-        artifactRefs: Array.isArray(artifactRefs) ? artifactRefs : [], error: error === undefined ? null : error,
-        completedAt: at,
-      }, { now: at });
-      const childFile = writeChildResultFile({ memberDir, sessionId: childSessionId, childRunId, result });
-      if (isTerminalRun(parentState.run)) {
-        try {
-          await parentState.persistence.recordChildResult(result);
-        } catch (e) {
-          diag({ code: 'CHILD_PARENT_EVENT_FAILED', childRunId, error: String(e?.message ?? e) });
+        const existingFile = readChildResultFile({ memberDir, sessionId: childSessionId, childRunId });
+        if (existingFile.ok) {
+          const existing = existingFile.result;
+          if (existing.status === resultStatus) {
+            outcome = { ok: true, duplicate: true, result: existing };
+            shouldResolveWait = true;
+            resolveReason = 'duplicate_child_result';
+            return;
+          }
+          diag({ code: 'CHILD_RESULT_CONFLICT', childRunId, existingStatus: existing.status, incomingStatus: resultStatus });
+          outcome = { ok: false, code: 'CHILD_RESULT_CONFLICT', childRunId };
+          return;
         }
-        return { ok: true, duplicate: false, result, file: childFile, parentTerminal: true, parentResolution: { ok: false, code: 'PARENT_RUN_TERMINAL' } };
-      }
-      await parentState.persistence.recordChildResult(result);
-      const parentResolution = await maybeResolveParentWait({
-        parentSessionId: parentInfo.parentSessionId, parentRunId: parentInfo.parentRunId, reason: 'child_result', _locked: true,
+        const priorProjectionResult = projection.childResults?.[childRunId] ?? null;
+        if (priorProjectionResult) {
+          if (priorProjectionResult.status !== resultStatus) {
+            diag({ code: 'CHILD_RESULT_CONFLICT', childRunId, existingStatus: priorProjectionResult.status, incomingStatus: resultStatus });
+            outcome = { ok: false, code: 'CHILD_RESULT_CONFLICT', childRunId };
+            return;
+          }
+          // Event Log 已有结果但文件缺失：补写文件作为可校验副本，不重复追加事件。
+          try { writeChildResultFile({ memberDir, sessionId: childSessionId, childRunId, result: priorProjectionResult }); } catch { /* 诊断由后续读取给出 */ }
+          outcome = { ok: true, duplicate: true, result: priorProjectionResult };
+          shouldResolveWait = true;
+          resolveReason = 'duplicate_child_result';
+          return;
+        }
+        const result = createChildResult({
+          childRunId, parentRunId: parentInfo.parentRunId, requestId: reqId, parentStepId: req.parentStepId,
+          status: resultStatus, summary: String(summary ?? '').slice(0, 8000), output: output === undefined ? null : output,
+          artifactRefs: Array.isArray(artifactRefs) ? artifactRefs : [], error: error === undefined ? null : error,
+          completedAt: at,
+        }, { now: at });
+        const childFile = writeChildResultFile({ memberDir, sessionId: childSessionId, childRunId, result });
+        if (isTerminalRun(projection.run)) {
+          try {
+            m.append({
+              type: 'child/result_recorded',
+              payload: { childResult: result },
+              refs: { stepId: result.parentStepId ?? undefined },
+            });
+          } catch (e) {
+            diag({ code: 'CHILD_PARENT_EVENT_FAILED', childRunId, error: String(e?.message ?? e) });
+          }
+          outcome = { ok: true, duplicate: false, result, file: childFile, parentTerminal: true, parentResolution: { ok: false, code: 'PARENT_RUN_TERMINAL' }, skipResolve: true };
+          return;
+        }
+        m.append({
+          type: 'child/result_recorded',
+          payload: { childResult: result },
+          refs: { stepId: result.parentStepId ?? undefined },
+        });
+        outcome = { ok: true, duplicate: false, result, file: childFile };
+        shouldResolveWait = true;
       });
-      return { ok: true, duplicate: false, result, file: childFile, parentResolution };
+      if (!outcome || outcome.skipResolve || !shouldResolveWait) {
+        if (outcome) delete outcome.skipResolve;
+        return outcome;
+      }
+      const parentResolution = await maybeResolveParentWait({
+        parentSessionId: parentInfo.parentSessionId, parentRunId: parentInfo.parentRunId, reason: resolveReason, _locked: true,
+      });
+      return { ...outcome, parentResolution };
     });
   }
 
@@ -343,9 +400,21 @@ export function createChildRunManager({
     try {
       const current = loadRunState({ memberDir, sessionId: parentSessionId, runId: parentRunId });
       if (current.ok) {
-        const next = transitionChildRunRequest(current.projection.childRequests[childRequestId], 'cancelled', { at: now ?? nowIso() });
-        writeChildRequestFile({ memberDir, sessionId: parentSessionId, runId: parentRunId, childRequest: next });
-        await current.persistence.append('child/cancelled', { requestId: childRequestId, reason }, { turnId: current.run.turnId });
+        await current.persistence.mutate(async (m) => {
+          const cur = m.projection.childRequests?.[childRequestId];
+          if (!cur) return;
+          if (cur.status === 'cancelled') return;
+          if (['completed', 'failed'].includes(cur.status)) {
+            throw runtimeError('CHILD_REQUEST_TERMINAL', `ChildRequest 已终态：${cur.status}`);
+          }
+          const next = transitionChildRunRequest(cur, 'cancelled', { at: now ?? nowIso() });
+          writeChildRequestFile({ memberDir, sessionId: parentSessionId, runId: parentRunId, childRequest: next });
+          m.append({
+            type: 'child/cancelled',
+            payload: { requestId: childRequestId, reason },
+            refs: { turnId: m.projection.turnId ?? undefined },
+          });
+        });
       }
     } catch (e) { diag({ code: 'CHILD_CANCEL_EVENT_FAILED', childRequestId, error: String(e?.message ?? e) }); }
     return { ok: true, cancelled: true, childRunId, marked: true };

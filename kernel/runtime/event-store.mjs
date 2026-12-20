@@ -150,20 +150,22 @@ export function readRunEventLog({ memberDir, sessionId, runId, allowMissing = tr
   return report.events;
 }
 
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
+export function canonicalJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalJson);
   if (value && typeof value === 'object') {
     const out = {};
     for (const key of Object.keys(value).sort()) {
-      if (value[key] !== undefined) out[key] = canonical(value[key]);
+      if (value[key] !== undefined) out[key] = canonicalJson(value[key]);
     }
     return out;
   }
   return value;
 }
-function sameJson(a, b) { return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b)); }
+export function sameCanonicalJson(a, b) { return JSON.stringify(canonicalJson(a)) === JSON.stringify(canonicalJson(b)); }
+const canonical = canonicalJson;
+const sameJson = sameCanonicalJson;
 
-function appendLineDurable(file, line, io = fs) {
+export function appendLineDurable(file, line, io = fs) {
   io.mkdirSync(path.dirname(file), { recursive: true });
   const fd = io.openSync(file, 'a');
   try {

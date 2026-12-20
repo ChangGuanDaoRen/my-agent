@@ -239,46 +239,50 @@ export async function createCheckpointForRun({
   memberDir, sessionId, runId, persistence, snapshotData, reason = '', createdAt = null, io = fs, extraMetadata = {},
 } = {}) {
   if (!persistence) throw new Error('CHECKPOINT_PERSISTENCE_REQUIRED');
-  const projection = persistence.projection;
-  if (!projection?.run) throw new Error('CHECKPOINT_RUN_MISSING');
-  const checkpointId = newCheckpointId();
-  const at = createdAt ?? new Date().toISOString();
-  const eventSequence = projection.lastEventSequence;
-  const sequence = (projection.checkpoints?.length ?? 0) + 1;
-  const snapshot = buildCheckpointSnapshot({
-    ...(snapshotData ?? {}),
-    // Projection 是权威状态视图，优先于调用方可能传入的旧视图。
-    run: projection.run,
-    steps: Object.values(projection.steps ?? {}).sort((a, b) => a.sequence - b.sequence),
-    actions: Object.values(projection.actions ?? {}).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.actionId.localeCompare(b.actionId)),
-    observations: Object.values(projection.observations ?? {}),
-    interruptions: projection.interruptionOrder.map((id) => projection.interruptions[id]).filter(Boolean),
-    approvals: projection.approvalOrder.map((id) => projection.approvals[id]).filter(Boolean),
-    resumeRequests: projection.resumeRequestOrder.map((id) => projection.resumeRequests[id]).filter(Boolean),
-    childRequests: projection.childRequestOrder.map((id) => projection.childRequests[id]).filter(Boolean),
-    childResults: projection.childResultOrder.map((id) => projection.childResults[id]).filter(Boolean),
-    reason: reason || snapshotData?.reason || '',
+  if (typeof persistence.mutate !== 'function') throw new Error('CHECKPOINT_PERSISTENCE_REQUIRED');
+  // P0-1：快照与事件序号必须在 Run 事件事务内基于最新 Projection 生成，避免旧 Persistence 实例写入过期快照/序号。
+  return persistence.mutate(async (mutation) => {
+    const projection = mutation.projection;
+    if (!projection?.run) throw new Error('CHECKPOINT_RUN_MISSING');
+    const checkpointId = newCheckpointId();
+    const at = createdAt ?? new Date().toISOString();
+    const eventSequence = projection.lastEventSequence;
+    const sequence = (projection.checkpoints?.length ?? 0) + 1;
+    const snapshot = buildCheckpointSnapshot({
+      ...(snapshotData ?? {}),
+      // Projection 是权威状态视图，优先于调用方可能传入的旧视图。
+      run: projection.run,
+      steps: Object.values(projection.steps ?? {}).sort((a, b) => a.sequence - b.sequence),
+      actions: Object.values(projection.actions ?? {}).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.actionId.localeCompare(b.actionId)),
+      observations: Object.values(projection.observations ?? {}),
+      interruptions: projection.interruptionOrder.map((id) => projection.interruptions[id]).filter(Boolean),
+      approvals: projection.approvalOrder.map((id) => projection.approvals[id]).filter(Boolean),
+      resumeRequests: projection.resumeRequestOrder.map((id) => projection.resumeRequests[id]).filter(Boolean),
+      childRequests: projection.childRequestOrder.map((id) => projection.childRequests[id]).filter(Boolean),
+      childResults: projection.childResultOrder.map((id) => projection.childResults[id]).filter(Boolean),
+      reason: reason || snapshotData?.reason || '',
+    });
+    const baseCheckpoint = createCheckpoint({
+      checkpointId, runId, sequence, snapshotVersion: CHECKPOINT_SNAPSHOT_VERSION,
+      eventSequence, createdAt: at, storageRef: checkpointStorageRef(checkpointId),
+      metadata: { reason: reason || '', memberId: projection.memberId, ...extraMetadata },
+    }, { now: at });
+    const written = writeCheckpointSnapshot({ memberDir, sessionId, runId, checkpoint: baseCheckpoint, snapshot, io });
+    const checkpoint = createCheckpoint({
+      ...baseCheckpoint,
+      metadata: { ...(baseCheckpoint.metadata ?? {}), sha256: written.sha256, bytes: written.bytes },
+    });
+    try {
+      const committed = mutation.append({ type: 'checkpoint/created', payload: { checkpoint, reason: reason || '' } });
+      return { checkpoint, snapshot, file: written.file, storageRef: written.storageRef, sha256: written.sha256, bytes: written.bytes, event: committed.event };
+    } catch (error) {
+      const wrapped = new Error(`CHECKPOINT_EVENT_FAILED:${error?.message ?? error}`);
+      wrapped.code = 'CHECKPOINT_EVENT_FAILED';
+      wrapped.cause = error;
+      wrapped.orphanSnapshot = written.storageRef;
+      throw wrapped;
+    }
   });
-  const baseCheckpoint = createCheckpoint({
-    checkpointId, runId, sequence, snapshotVersion: CHECKPOINT_SNAPSHOT_VERSION,
-    eventSequence, createdAt: at, storageRef: checkpointStorageRef(checkpointId),
-    metadata: { reason: reason || '', memberId: projection.memberId, ...extraMetadata },
-  }, { now: at });
-  const written = writeCheckpointSnapshot({ memberDir, sessionId, runId, checkpoint: baseCheckpoint, snapshot, io });
-  const checkpoint = createCheckpoint({
-    ...baseCheckpoint,
-    metadata: { ...(baseCheckpoint.metadata ?? {}), sha256: written.sha256, bytes: written.bytes },
-  });
-  try {
-    const committed = await persistence.recordCheckpoint(checkpoint, { reason: reason || '' });
-    return { checkpoint, snapshot, file: written.file, storageRef: written.storageRef, sha256: written.sha256, bytes: written.bytes, event: committed.event };
-  } catch (error) {
-    const wrapped = new Error(`CHECKPOINT_EVENT_FAILED:${error?.message ?? error}`);
-    wrapped.code = 'CHECKPOINT_EVENT_FAILED';
-    wrapped.cause = error;
-    wrapped.orphanSnapshot = written.storageRef;
-    throw wrapped;
-  }
 }
 
 /** 列出 checkpoints 目录中所有 .json 文件状态；临时文件不识别。 */

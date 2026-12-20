@@ -10,7 +10,7 @@ import {
 import { newResumeRequestId } from '../domain/ids.mjs';
 import { loadRunState, isTerminalRun, withRunPhase5Lock } from './run-state.mjs';
 import {
-  resolveInterruptionWait, scanPendingInterruptions,
+  resolveInterruptionWait, resolveInterruptionWaitInMutation, scanPendingInterruptions,
 } from './interruption-runtime.mjs';
 import {
   readInterruptionFile, writeResumeRequestFile, readResumeRequestFile,
@@ -99,66 +99,81 @@ async function resolveRunInterruptionCore({
 } = {}) {
   const state = loadRunState({ memberDir, sessionId, runId });
   if (!state.ok) throw runtimeError(state.code ?? 'RUN_LOAD_FAILED', state.error ?? state.code);
-  if (isTerminalRun(state.run)) {
-    throw runtimeError('RUN_TERMINAL', `Run 已是终态 ${state.run.status}，不得被旧等待对象复活`);
-  }
-  const key = typeof idempotencyKey === 'string' && idempotencyKey.trim() !== ''
-    ? idempotencyKey.trim()
-    : `auto:${source}:${interruptionId ?? state.projection.pendingInterruptionId ?? runId}`;
-  const existing = findResumeByKey(state, key);
-  if (existing) {
-    if (interruptionId && existing.interruptionId !== interruptionId) throw runtimeError('RESUME_IDEMPOTENCY_CONFLICT', '同一幂等键对应不同 Interruption');
-    if (!sameCanonical(existing.resolution, resolution)) throw runtimeError('RESUME_IDEMPOTENCY_CONFLICT', '同一幂等键不同 resolution');
-    return {
-      ok: true, duplicate: true, resumeRequest: existing, status: existing.status,
-      run: state.run, interruption: state.projection.interruptions[existing.interruptionId] ?? null,
-    };
-  }
-  if (state.run.status !== 'waiting') throw runtimeError('RUN_NOT_WAITING', `Run 当前 ${state.run.status}，不是 waiting`);
-  const resolvedInterruptionId = interruptionId ?? state.projection.pendingInterruptionId;
-  if (!resolvedInterruptionId) throw runtimeError('INTERRUPTION_NOT_FOUND', 'Run 没有 pending Interruption');
-  const interruption = state.projection.interruptions?.[resolvedInterruptionId];
-  if (!interruption) throw runtimeError('INTERRUPTION_NOT_FOUND', `Interruption 不存在：${resolvedInterruptionId}`);
-  if (interruption.runId !== runId) throw runtimeError('INTERRUPTION_RUN_MISMATCH', 'Interruption 与 Run 不匹配');
-  if (interruption.status === 'cancelled') throw runtimeError('INTERRUPTION_CANCELLED', '等待对象已取消');
-  // 已解决但尚未建 ResumeRequest（处理解决后崩溃窗口）：允许使用同 resolution 继续建 Request。
-  if (interruption.status === 'resolved') {
-    if (!sameCanonical(interruption.resolution, resolution)) throw runtimeError('INTERRUPTION_ALREADY_RESOLVED', '等待对象已解决且 resolution 不同');
-    const prior = findResumeForInterruption(state, resolvedInterruptionId);
-    if (prior) return { ok: true, duplicate: true, resumeRequest: prior, status: prior.status, run: state.run, interruption };
-  } else {
-    if (interruption.interruptionId !== state.projection.pendingInterruptionId) throw runtimeError('INTERRUPTION_NOT_PENDING', '不是当前等待对象');
-    validateResolutionForInterruption({ state, interruption, resolution, allowOutcomeReconciliation });
-  }
-  let persistence = state.persistence;
-  let interruptionFinal = interruption;
-  if (interruption.status === 'pending') {
-    const resolved = await resolveInterruptionWait({
-      memberDir, sessionId, runId, interruptionId: resolvedInterruptionId, resolution, source,
-      allowOutcomeReconciliation, now,
+  const { persistence } = state;
+  // P0-1/P0-2：幂等键、等待/对象状态、resolution 校验、Interruption→ResumeRequest 双事件在同一个
+  // Run Mutation 事务内基于最新 Projection 完成；并发调用同一幂等键由锁串行化，不会重复建 Request。
+  let outcome = null;
+  await persistence.mutate(async (m) => {
+    const projection = m.projection;
+    const run = projection.run;
+    if (isTerminalRun(run)) {
+      throw runtimeError('RUN_TERMINAL', `Run 已是终态 ${run.status}，不得被旧等待对象复活`);
+    }
+    const key = typeof idempotencyKey === 'string' && idempotencyKey.trim() !== ''
+      ? idempotencyKey.trim()
+      : `auto:${source}:${interruptionId ?? projection.pendingInterruptionId ?? runId}`;
+    const existing = findResumeByKey({ projection }, key);
+    if (existing) {
+      if (interruptionId && existing.interruptionId !== interruptionId) throw runtimeError('RESUME_IDEMPOTENCY_CONFLICT', '同一幂等键对应不同 Interruption');
+      if (!sameCanonical(existing.resolution, resolution)) throw runtimeError('RESUME_IDEMPOTENCY_CONFLICT', '同一幂等键不同 resolution');
+      outcome = {
+        ok: true, duplicate: true, resumeRequest: existing, status: existing.status,
+        run, interruption: projection.interruptions[existing.interruptionId] ?? null,
+      };
+      return;
+    }
+    if (run.status !== 'waiting') throw runtimeError('RUN_NOT_WAITING', `Run 当前 ${run.status}，不是 waiting`);
+    const resolvedInterruptionId = interruptionId ?? projection.pendingInterruptionId;
+    if (!resolvedInterruptionId) throw runtimeError('INTERRUPTION_NOT_FOUND', 'Run 没有 pending Interruption');
+    const interruption = projection.interruptions?.[resolvedInterruptionId];
+    if (!interruption) throw runtimeError('INTERRUPTION_NOT_FOUND', `Interruption 不存在：${resolvedInterruptionId}`);
+    if (interruption.runId !== runId) throw runtimeError('INTERRUPTION_RUN_MISMATCH', 'Interruption 与 Run 不匹配');
+    if (interruption.status === 'cancelled') throw runtimeError('INTERRUPTION_CANCELLED', '等待对象已取消');
+    // 已解决但尚未建 ResumeRequest（处理解决后崩溃窗口）：允许使用同 resolution 继续建 Request。
+    if (interruption.status === 'resolved') {
+      if (!sameCanonical(interruption.resolution, resolution)) throw runtimeError('INTERRUPTION_ALREADY_RESOLVED', '等待对象已解决且 resolution 不同');
+      const prior = findResumeForInterruption({ projection }, resolvedInterruptionId);
+      if (prior) {
+        outcome = { ok: true, duplicate: true, resumeRequest: prior, status: prior.status, run, interruption };
+        return;
+      }
+    } else {
+      if (interruption.interruptionId !== projection.pendingInterruptionId) throw runtimeError('INTERRUPTION_NOT_PENDING', '不是当前等待对象');
+      validateResolutionForInterruption({ state: { projection }, interruption, resolution, allowOutcomeReconciliation });
+    }
+    let interruptionFinal = interruption;
+    if (interruption.status === 'pending') {
+      const resolved = await resolveInterruptionWaitInMutation(m, {
+        memberDir, sessionId, runId, interruptionId: resolvedInterruptionId, resolution, source,
+        allowOutcomeReconciliation, now,
+      });
+      interruptionFinal = resolved.interruption;
+    }
+    const at = now ?? nowIso();
+    const request = createResumeRequest({
+      resumeRequestId: newResumeRequestId(),
+      runId,
+      interruptionId: resolvedInterruptionId,
+      source,
+      resolution: clone(resolution),
+      idempotencyKey: key,
+      requestedBy,
+      status: 'pending',
+      createdAt: at,
+    }, { now: at });
+    writeResumeRequestFile({ memberDir, sessionId, runId, resumeRequest: request });
+    m.append({
+      type: 'run/resume_requested',
+      payload: { resumeRequest: request },
+      refs: { interruptionId: request.interruptionId },
     });
-    persistence = resolved.persistence;
-    interruptionFinal = resolved.interruption;
-  }
-  const at = now ?? nowIso();
-  const request = createResumeRequest({
-    resumeRequestId: newResumeRequestId(),
-    runId,
-    interruptionId: resolvedInterruptionId,
-    source,
-    resolution: clone(resolution),
-    idempotencyKey: key,
-    requestedBy,
-    status: 'pending',
-    createdAt: at,
-  }, { now: at });
-  writeResumeRequestFile({ memberDir, sessionId, runId, resumeRequest: request });
-  await persistence.recordResumeRequest(request, 'run/resume_requested');
-  return {
-    ok: true, duplicate: false, resumeRequest: request, status: 'pending',
-    run: loadRunState({ memberDir, sessionId, runId }).run ?? null,
-    interruption: interruptionFinal, persistence,
-  };
+    outcome = {
+      ok: true, duplicate: false, resumeRequest: request, status: 'pending',
+      run: m.projection.run,
+      interruption: interruptionFinal, persistence,
+    };
+  });
+  return outcome;
 }
 
 /** 拒绝一个 pending ResumeRequest（Run 已终态/权限不满足等），保留历史不物理删除。 */
@@ -172,15 +187,23 @@ async function rejectResumeRequestCore({
 } = {}) {
   const state = loadRunState({ memberDir, sessionId, runId });
   if (!state.ok) throw runtimeError(state.code ?? 'RUN_LOAD_FAILED', state.error ?? state.code);
-  const existing = state.projection.resumeRequests?.[resumeRequestId];
-  if (!existing) throw runtimeError('RESUME_REQUEST_NOT_FOUND', `ResumeRequest 不存在：${resumeRequestId}`);
-  if (existing.status === 'rejected') return { ok: true, duplicate: true, resumeRequest: existing };
-  if (existing.status !== 'pending') throw runtimeError('RESUME_TERMINAL', `ResumeRequest 已处于 ${existing.status}`);
-  const at = now ?? nowIso();
-  const rejected = transitionResumeRequest(existing, 'rejected', { at, error: String(error ?? 'RESUME_REJECTED') });
-  writeResumeRequestFile({ memberDir, sessionId, runId, resumeRequest: rejected });
-  await state.persistence.recordResumeRequest(rejected, 'run/resume_rejected');
-  return { ok: true, duplicate: false, resumeRequest: rejected };
+  let outcome = null;
+  await state.persistence.mutate(async (m) => {
+    const existing = m.projection.resumeRequests?.[resumeRequestId];
+    if (!existing) throw runtimeError('RESUME_REQUEST_NOT_FOUND', `ResumeRequest 不存在：${resumeRequestId}`);
+    if (existing.status === 'rejected') { outcome = { ok: true, duplicate: true, resumeRequest: existing }; return; }
+    if (existing.status !== 'pending') throw runtimeError('RESUME_TERMINAL', `ResumeRequest 已处于 ${existing.status}`);
+    const at = now ?? nowIso();
+    const rejected = transitionResumeRequest(existing, 'rejected', { at, error: String(error ?? 'RESUME_REJECTED') });
+    writeResumeRequestFile({ memberDir, sessionId, runId, resumeRequest: rejected });
+    m.append({
+      type: 'run/resume_rejected',
+      payload: { resumeRequest: rejected },
+      refs: { interruptionId: rejected.interruptionId },
+    });
+    outcome = { ok: true, duplicate: false, resumeRequest: rejected };
+  });
+  return outcome;
 }
 
 /** 标记 ResumeRequest 已被调度器接受（开始恢复）；之后崩溃由 Run Recovery 接管，不重复派发。 */
@@ -194,15 +217,23 @@ async function markResumeRequestAppliedCore({
 } = {}) {
   const state = loadRunState({ memberDir, sessionId, runId });
   if (!state.ok) throw runtimeError(state.code ?? 'RUN_LOAD_FAILED', state.error ?? state.code);
-  const existing = state.projection.resumeRequests?.[resumeRequestId];
-  if (!existing) throw runtimeError('RESUME_REQUEST_NOT_FOUND', `ResumeRequest 不存在：${resumeRequestId}`);
-  if (existing.status === 'applied') return { ok: true, duplicate: true, resumeRequest: existing };
-  if (existing.status !== 'pending') throw runtimeError('RESUME_TERMINAL', `ResumeRequest 已处于 ${existing.status}`);
-  const at = now ?? nowIso();
-  const applied = transitionResumeRequest(existing, 'applied', { at });
-  writeResumeRequestFile({ memberDir, sessionId, runId, resumeRequest: applied });
-  await state.persistence.recordResumeRequest(applied, 'run/resume_applied');
-  return { ok: true, duplicate: false, resumeRequest: applied };
+  let outcome = null;
+  await state.persistence.mutate(async (m) => {
+    const existing = m.projection.resumeRequests?.[resumeRequestId];
+    if (!existing) throw runtimeError('RESUME_REQUEST_NOT_FOUND', `ResumeRequest 不存在：${resumeRequestId}`);
+    if (existing.status === 'applied') { outcome = { ok: true, duplicate: true, resumeRequest: existing }; return; }
+    if (existing.status !== 'pending') throw runtimeError('RESUME_TERMINAL', `ResumeRequest 已处于 ${existing.status}`);
+    const at = now ?? nowIso();
+    const applied = transitionResumeRequest(existing, 'applied', { at });
+    writeResumeRequestFile({ memberDir, sessionId, runId, resumeRequest: applied });
+    m.append({
+      type: 'run/resume_applied',
+      payload: { resumeRequest: applied },
+      refs: { interruptionId: applied.interruptionId },
+    });
+    outcome = { ok: true, duplicate: false, resumeRequest: applied };
+  });
+  return outcome;
 }
 
 function canonicalSnapshotCheck(snapshot, projectionAtSeq) {

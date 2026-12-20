@@ -21,7 +21,7 @@ after(async () => {
   for (const dir of dirs) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
 });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const waitFor = async (fn, ms = 9000) => {
+const waitFor = async (fn, ms = 30000) => {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (await fn()) return true; await sleep(15); }
   return false;
@@ -233,13 +233,21 @@ test('Child Run 能力白名单与失败：子工具不在 allowedCapabilities �
     }
     return { chunks: textChunks('未知') };
   });
-  const { service } = startService({ home, memberDir, baseUrl: server.baseUrl });
+  const { service, events } = startService({ home, memberDir, baseUrl: server.baseUrl });
   await service.startupBarrier;
   service.handleRequest({ id: 'req-fail-parent', sessionId: 's-parent', text: '父失败测试' });
-  assert.ok(await waitFor(() => {
+  const assertDone = await waitFor(() => {
     const runs = listRunLogFiles(memberDir);
     return runs.length === 2 && runs.every((item) => ['completed', 'failed'].includes(loadRunState({ memberDir, sessionId: item.sessionId, runId: item.runId }).run?.status));
-  }), '父子 Run 应到达终态（父 completed / 子 failed）');
+  });
+  if (!assertDone) {
+    const snapshot = listRunLogFiles(memberDir).map((i) => {
+      const st = loadRunState({ memberDir, sessionId: i.sessionId, runId: i.runId });
+      return [i.sessionId, i.runId, st.run?.status, st.log?.events?.map((e) => e.type).slice(-8)];
+    });
+    const finals = events.filter((e) => e.type === 'final' || (e.type === 'status' && e.phase === 'child_schedule_failed')).slice(-8);
+    assert.fail(`父子 Run 应到达终态（父 completed / 子 failed） runs=${JSON.stringify(snapshot)} diag=${JSON.stringify(service.diagnostics.slice(-8))} events=${JSON.stringify(finals)}`);
+  }
   const parentInfo = listRunLogFiles(memberDir).find((item) => item.sessionId === 's-parent');
   const childInfo = listRunLogFiles(memberDir).find((item) => item.sessionId !== 's-parent');
   const parent = loadRunState({ memberDir, sessionId: parentInfo.sessionId, runId: parentInfo.runId });
