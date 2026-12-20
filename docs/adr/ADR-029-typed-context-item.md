@@ -5,3 +5,9 @@
 - 决定：定义 Context Item 领域合同：contextItemId、kind、source、scope、trustLevel、priority、createdAt/updatedAt、content 或 contentRef、tokenCost、compressionPolicy、retrievalPolicy、metadata。kind 至少 identity/session/task/working/historical/retrieved/runtime。
 - 结果：每个 Item 能说明来源、范围、信任、纳入原因、token 成本、可否压缩、可否重检索、是否有原始内容/Artifact 引用。
 - 兼容：不改变 Canonical History 存储；Source 的旧返回形状经 normalize 适配。
+
+## 实施状态（Phase 6.2）
+- `kernel/context/engine/items.mjs` 落地 createContextItem/stableContextItemId/fromSourceResult；完整字段 + schemaVersion=1 + 严格枚举校验（非法值抛 ContextItemError，不静默回退）。
+- 稳定 ID 优先显式 stableKey，否则按 source+kind+内容哈希，不依赖数组位置/随机值。
+- content 支持字符串与结构化对象/数组（图片 parts/附件），tokenCost 按 JSON 估算，不 String() 强转。
+- fromSourceResult 把外部检索结果固定为 external/droppable，不继承来源信任。

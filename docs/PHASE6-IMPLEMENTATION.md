@@ -27,10 +27,36 @@
 | 子阶段 | 状态 | 实际实现 | 测试 | 提交 |
 |---|---|---|---|---|
 | 6.0 审计与合同 | 完成 | PHASE6-ARCHITECTURE + 本文件初版 + ADR-026..037 | 基线 npm test | `26b679a` |
-| 6.1 Model Client | 完成 | `kernel/model-client/`（client/events/errors/index）；Agent Loop / Compressor / Narrate / SessionTitle 全部迁移；归一化事件（含 requestId/provider/model/at）、tool_call.completed、错误白名单、能力三态、generate 流式聚合 | model-client.test 18/18 + phase6-compressor 4/4 + 相关回归；全量 622/620pass/2skip | 本批次待提交 |
-| 6.2 Context Engine | 待实施 | — | — | — |
+| 6.1 Model Client | 完成 | `kernel/model-client/`（client/events/errors/index）；Agent Loop / Compressor / Narrate / SessionTitle 全部迁移；归一化事件（含 requestId/provider/model/at）、tool_call.completed、错误白名单、能力三态、generate 流式聚合 | model-client.test 18/18 + phase6-compressor 4/4 + 相关回归；全量 622/620pass/2skip | `3c53a35`，CI Run 33 success |
+| 6.2 Context Engine | 完成 | `kernel/context/engine/`（items/pipeline/projection/index）；接入 run-coordinator 真实路径，产出 `context/projection` 与 `model/generation` 关联事件；Source Registry 经 collectFromSources 进入选择层 | phase6-context-engine 12/12 + phase6-context-engine-integration 3/3；全量 637/635pass/2skip | 本批次待提交 |
 | 6.3 Trace | 待实施 | — | — | — |
 | 6.4 Evaluation | 待实施 | — | — | — |
+
+## Phase 6.2 实施细节（本批次）
+
+### 修改前状态
+- Context Manager / Budget / Compressor / Sources 各自存在，但 Sources 只有 re-export、无生产调用者；无 Typed Item / Pipeline / Projection。
+
+### 解决的架构问题
+- 建立与 Context Manager 职责分离的 Context Engine：只做选择+投影，不复制 History/压缩/Pin/Branch。
+- Typed Context Item 有完整字段、稳定 ID（不依赖数组位置/随机）、三态信任、kind 默认策略、结构化内容保真。
+- Pipeline 分步可测：collect→normalize→scope→trust→rank→conflict→budget→compress/retain→project；Scope 先于内容，Child 不读 Parent run/step 私有。
+- Projection 带稳定 fingerprint（有序 itemRefs+内容哈希+配置+版本），记录 selected/omitted reason、预算分解。
+- 真实接入：run-coordinator 从 Source Registry 收集外部上下文（默认无配置时行为不变），生成 `context/projection` 事件，model step 生成 `model/generation` 事件关联 requestId 与 projectionId。
+
+### 修改文件
+- 新增 `kernel/context/engine/{items,pipeline,projection,index}.mjs`；改 `kernel/runtime/run-coordinator.mjs`。
+- 新增 `tests/phase6-context-engine.test.mjs`（12 项）、`tests/phase6-context-engine-integration.test.mjs`（3 项）。
+
+### 复用旧模块
+- `budget.mjs` 的 evaluateRequestBudget 仍是最终门禁（Context Engine 的选择层预算不替代它）；`tokens.mjs` 估算；`sources.mjs` 的 Registry/project-docs Source 真正接入；`createContextItem` 复用 estimateTextTokens。
+
+### 完整 npm test
+- 第一次 637/634pass/1fail/2skip（phase5-child-advanced 公平时序抖动，单独跑 7/7 通过）；第二次 637/635pass/0fail/2skip。属既有全量并发抖动，未放宽任何断言。
+
+### 未解决 / 已知边界
+- Context Engine 选择层预算是独立分配（默认窗口 25%），最终仍由 evaluateRequestBudget 把关；两段预算口径需在后续统一文档中说明。
+- task item 目前只放 taskId 摘要，未读取 Goal/Strategy/Plan 正文（避免复制职责）；Phase 6.4 可按需扩展。
 
 ## Phase 6.1 实施细节（本批次）
 
@@ -61,6 +87,7 @@
 
 ### 完整 npm test
 - 622 tests / 620 pass / 0 fail / 2 skipped / 64451ms（Windows 10 LTSC x64, node v26.13.1）。
+- CI Run 33（github action `50597631372`）：`npm test` success，conclusion success（2026-12-20T07:42:40Z）。
 
 ### 未解决 / 已知边界
 - `response.failed` 的 HTTP 状态码未单独透传（保留在 error.message 中），如 Trace 需要可做后续增强。

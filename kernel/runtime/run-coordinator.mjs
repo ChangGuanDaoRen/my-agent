@@ -18,7 +18,11 @@ import { createToolJournal, UNSAFE_RECOVERY_STATES } from '../tool-journal.mjs';
 import {
   prepareActiveContext, buildContextBreakdown, estimateMessagesTokens,
   buildContextPlan, partsFromPromptSections, evaluateRequestBudget,
+  loadConfiguredContextSources, createContextSourceRegistry,
 } from '../context/index.mjs';
+import {
+  createContextItem, projectContext, collectFromSources,
+} from '../context/engine/index.mjs';
 import {
   createRun, transitionRun, createStep, transitionStep, createObservation,
 } from '../domain/index.mjs';
@@ -194,6 +198,7 @@ export async function runCoordinator(options = {}) {
   let contextEstimate = null;
   let budgetBreakdown = null;
   let contextPlan = null;
+  let contextProjection = null;
   let lastRequestBudget = null;
   let promptFingerprints = null;
   let messages = [];
@@ -609,6 +614,57 @@ export async function runCoordinator(options = {}) {
       }
     } catch { /* 分区计划失败不影响本轮 */ }
 
+    // Phase 6.2：Context Engine —— 从已配置 Source Registry 收集外部上下文，做 Scope/Trust 过滤与投影。
+    // 不碰 Canonical History / Pin / Prompt Composer；最终预算门禁仍由 enforceRequestBudget 负责。
+    // 无 context-sources.json 时 Source 列表为空，本轮行为与接入前一致。
+    try {
+      const sourcesResult = loadConfiguredContextSources(memberDir);
+      const registry = createContextSourceRegistry({ sources: sourcesResult.sources });
+      const collected = await collectFromSources(registry, typeof text === 'string' ? text : '', { signal, limit: 5 });
+      const rawContextItems = [...collected.items];
+      // 当前 Run 的运行时元数据作为 runtime item（step 私有，其他 Run 不可见）。
+      if (effectiveTaskId) {
+        rawContextItems.push(createContextItem({
+          kind: 'task', source: 'task', content: `当前任务 ID：${effectiveTaskId}。按已批准的计划推进，不要擅自扩大范围。`,
+          metadata: { taskId: effectiveTaskId, sessionId },
+        }));
+      }
+      const ctxBudget = {
+        maxTokens: Number(llm.contextWindow) > 0
+          ? Math.floor(Number(llm.contextWindow) * 0.25) // 只给「选择层」分配一部分窗口，主体仍留给 History/Input。
+          : 2000,
+        reserved: 0,
+      };
+      const projected = projectContext({
+        rawItems: rawContextItems,
+        access: { sessionId, taskId: effectiveTaskId, runId: run.runId, stepId: null, childOfRunId: run.kind === 'child' ? run.parentRunId ?? null : null },
+        sources: collected.refs,
+        config: { model: llm.model, provider: member?.model?.provider ?? null, contextWindow: llm.contextWindow, maxTokens: llm.maxTokens },
+        budget: ctxBudget,
+        runId: run.runId, stepId: null, requestId,
+      });
+      contextProjection = projected.projection;
+      // 外部参考资料以 reference 形式插在 system 消息之后；不进 Canonical History。
+      if (projected.messages.length > 0) {
+        const sysCount = messages.length > 0 && messages[0]?.role === 'system' ? 1 : 0;
+        const sanitized = projected.messages.map((m) => ({ role: m.role, content: m.content, _contextItemId: m._contextItemId }));
+        messages.splice(sysCount, 0, ...sanitized);
+      }
+      appendEvent(memberDir, sessionId, {
+        type: 'context/projection', turnId, runId: run.runId,
+        projectionId: contextProjection.projectionId, fingerprint: contextProjection.fingerprint,
+        selectedCount: contextProjection.itemRefs.length,
+        omittedCount: contextProjection.omittedItems.length,
+        estimatedTokens: contextProjection.estimatedTokens,
+        sourceErrors: collected.errors.length,
+        version: contextProjection.version,
+      });
+      adapter.emit({ type: 'context_projection', runId: run.runId, projectionId: contextProjection.projectionId, selected: contextProjection.itemRefs.length, omitted: contextProjection.omittedItems.length });
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      adapter.emit({ type: 'status', phase: 'context_engine_error', runId: run.runId, error: String(error?.message ?? error).slice(0, 300) });
+    }
+
     const collectObservation = (observation) => {
       if (!observation || typeof observation !== 'object') return;
       if (!observations.some((item) => item.observationId === observation.observationId)) {
@@ -922,6 +978,16 @@ export async function runCoordinator(options = {}) {
           run, step: modelStep, stepNumber: step, messages, tools: chatTools, llm, signal,
           emit: adapter.emit, turnId, startedAt,
         });
+        // Phase 6.2/6.3：把 Context Projection 与 Model requestId 关联到本步，供 Trace 重建。
+        try {
+          appendEvent(memberDir, sessionId, {
+            type: 'model/generation', turnId, runId: run.runId, stepId: modelStep.stepId, step,
+            modelRequestId: result.modelRequestId ?? null,
+            projectionId: contextProjection?.projectionId ?? null,
+            model: llm.model, provider: member?.model?.provider ?? null,
+            finishReason: result.finishReason, usage: result.usage ?? null,
+          });
+        } catch { /* 诊断事件失败不影响本轮 */ }
         assertOwnerCurrent();
         if (result.firstTokenAt && !firstTokenAt) firstTokenAt = result.firstTokenAt;
         if (result.usage) {
