@@ -6,6 +6,7 @@
 |---|---|
 | [中央委员会与多级智能组织体系基础架构研究](./20261220-myagent-central-committee-organization-architecture-research.md) | 现状审计矩阵、外部技术调研、领域模型、9 组关系图、状态机、治理矩阵、存储与 API 方案、差距报告、P0–P3 路线、待决问题 |
 | [会议制度设计](./20261220-myagent-meeting-system-design.md) | 会议定义与制度定位、类型与议事程序、法定人数与计票、决议效力、联席会议、AI 委员参会、同步/异步会议、崩溃恢复、25 项验收场景 |
+| [第二轮：组织宪制、权责体系与会议运行机制深化](./20261220-myagent-organization-constitution-and-governance-deep-dive.md) | 第一轮独立复核、Root Charter 与 SovereignDirective、最终领域与权责模型、可运行会议默认规则、20 个组织场景、P0/P1-A 实施蓝图、13 份 ADR 草案 |
 
 ## 阅读时注意
 
@@ -13,3 +14,4 @@
 - 审计基线为 `main@813304359048b18404809ef6d60ebdb71a194adb`（2026-12-20）。若此后代码有变更，涉及「现状」的判断需重新核对。
 - 现有实现中**没有** Committee、Membership、Meeting、Proposal、Vote、Decision 等持久组织实体；`AgentProfile.role='central'` 与四档 `permissionLevel` 都是执行维度字段，不能当作组织职务或治理权限。
 - 报告中的目录布局、事件信封与 API 均为目标合同草案，实施前需冻结 ADR 与非破坏性迁移方案。
+- 第二轮文档对第一轮作了独立复核与修正；若两份研究建议有差异，优先阅读第二轮的更新论证。它们都不是用户已经批准的正式宪制，也不是当前实现。
