@@ -131,8 +131,8 @@ test('MCP 路由：受限制只放读类，可执行另加注册工作区的 age
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__eval' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__launch' }, user), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__browser__eval' }, restricted), false);
-  assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_search_code' }, restricted), true);
-  assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_create_issue' }, restricted), false);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__github__search_code' }, restricted), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__github__issue_write' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, restricted), false);
   assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, executable), true);
   assert.equal(isToolAllowedForMember({ name: 'mcp__agent-toolkit__run_inline' }, user), true);

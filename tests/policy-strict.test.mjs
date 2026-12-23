@@ -17,8 +17,8 @@ test('伪装读工具名不能绕过 restricted 严格白名单', () => {
     assert.equal(isToolAllowedForMember({ name: `mcp__${server}__get_data` }, member('restricted')), false);
     assert.equal(isReadOnlyMcpTool(server, 'list'), false);
   }
-  assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_get_repo' }, member('restricted')), true);
-  assert.equal(isToolAllowedForMember({ name: 'mcp__github__github_delete_repo' }, member('restricted')), false);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__github__get_repo' }, member('restricted')), true);
+  assert.equal(isToolAllowedForMember({ name: 'mcp__github__delete_file' }, member('restricted')), false);
 });
 
 test('并行安全只认完全限定名精确白名单，未知工具默认串行', () => {

@@ -29,10 +29,10 @@ export const PLAN_ALLOWED_MCP = {
   search: new Set(['search', 'fetch']),
   machine: new Set(['machine_sections', 'machine_get', 'machine_search']),
   github: new Set([
-    'github_get_me', 'github_get_rate_limit', 'github_get_repo', 'github_list_repos',
-    'github_list_issues', 'github_get_issue', 'github_list_pull_requests', 'github_get_pull_request',
-    'github_search_code', 'github_search_repositories', 'github_search_issues', 'github_get_file',
-    'github_list_commits', 'github_list_branches',
+    'get_me', 'get_rate_limit', 'get_repo', 'list_repos',
+    'list_issues', 'issue_read', 'list_pull_requests', 'pull_request_read',
+    'search_code', 'search_repositories', 'search_issues', 'get_file_contents',
+    'list_commits', 'list_branches',
   ]),
   // 2026-12-18 委员长令：启动浏览器按任务需要自主，共享 Chrome 的 launch 对中央/受限委员与规划模式同样放行。
   browser: new Set(['doctor', 'tabs', 'launch']),
@@ -82,10 +82,10 @@ export const READ_ONLY_MCP = {
   search: new Set(['search', 'fetch']),
   machine: new Set(['machine_sections', 'machine_get', 'machine_search']),
   github: new Set([
-    'github_get_me', 'github_get_rate_limit', 'github_get_repo', 'github_list_repos',
-    'github_list_issues', 'github_get_issue', 'github_list_pull_requests', 'github_get_pull_request',
-    'github_search_code', 'github_search_repositories', 'github_search_issues', 'github_get_file',
-    'github_list_commits', 'github_list_branches',
+    'get_me', 'get_rate_limit', 'get_repo', 'list_repos',
+    'list_issues', 'issue_read', 'list_pull_requests', 'pull_request_read',
+    'search_code', 'search_repositories', 'search_issues', 'get_file_contents',
+    'list_commits', 'list_branches',
   ]),
   browser: new Set(['doctor', 'tabs']),
 };
